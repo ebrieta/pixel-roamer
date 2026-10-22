@@ -1,0 +1,378 @@
+{
+  "version": 3,
+  "fetchedAt": "2026-10-20T14:22:46.179341+00:00",
+  "provider": "Radio Browser",
+  "mirror": "de1.api.radio-browser.info",
+  "stations": [
+    {
+      "id": "5b42c7de-0774-4d6b-b2dc-3e41d7fc2daf",
+      "name": "AutoLife Radio Azerbaijan",
+      "displayName": "AUTOLIFE RADIO",
+      "country": "Azerbaijan",
+      "countryCode": "AZ",
+      "displayCountry": "AZERBAIJAN",
+      "genre": "POP",
+      "codec": "MP3",
+      "bitrate": 192,
+      "hasGeo": false,
+      "latitude": 0,
+      "longitude": 0,
+      "urls": [
+        "http://radio.autoliferadio.com:8090/radio"
+      ],
+      "homepage": "https://autoliferadio.com/",
+      "directoryCheckedAt": "2026-10-16T21:47:10Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "http://radio.autoliferadio.com:8090/radio",
+          "finalUrl": "http://radio.autoliferadio.com:8090/radio",
+          "bitrate": 192,
+          "seconds": 1.581,
+          "audioBytes": 2212
+        }
+      ],
+      "timezone": ""
+    },
+    {
+      "id": "960cf833-0601-11e8-ae97-52543be04c81",
+      "name": "SomaFM Groove Salad (128k MP3)",
+      "displayName": "SOMAFM GROOVE ",
+      "country": "The United States Of America",
+      "countryCode": "US",
+      "displayCountry": "THE UNITED STA",
+      "genre": "AMBIENT",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 37.809784,
+      "longitude": -121.286316,
+      "urls": [
+        "https://ice5.somafm.com/groovesalad-128-mp3",
+        "https://ice2.somafm.com/groovesalad-128-mp3"
+      ],
+      "homepage": "https://somafm.com/groovesalad/",
+      "directoryCheckedAt": "2026-10-17T00:41:04Z",
+      "routeSource": "https://somafm.com/groovesalad/directstreamlinks.html",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://ice5.somafm.com/groovesalad-128-mp3",
+          "finalUrl": "https://ice5.somafm.com/groovesalad-128-mp3",
+          "bitrate": 128,
+          "seconds": 1.926,
+          "audioBytes": 1254
+        },
+        {
+          "ok": true,
+          "url": "https://ice2.somafm.com/groovesalad-128-mp3",
+          "finalUrl": "https://ice2.somafm.com/groovesalad-128-mp3",
+          "bitrate": 128,
+          "seconds": 2.207,
+          "audioBytes": 1254
+        }
+      ],
+      "timezone": "America/Los_Angeles"
+    },
+    {
+      "id": "252e57f0-8ab5-45fe-be7e-9c7ebec06db8",
+      "name": "SomaFM Groove Salad Classic",
+      "displayName": "SOMAFM GROOVE ",
+      "country": "The United States Of America",
+      "countryCode": "US",
+      "displayCountry": "THE UNITED STA",
+      "genre": "AMBIENT",
+      "codec": "MP3",
+      "bitrate": 160,
+      "hasGeo": false,
+      "latitude": 0,
+      "longitude": 0,
+      "urls": [
+        "https://ice5.somafm.com/gsclassic-128-mp3"
+      ],
+      "homepage": "https://somafm.com/groovesalad/",
+      "directoryCheckedAt": "2026-10-17T18:17:50Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://ice5.somafm.com/gsclassic-128-mp3",
+          "finalUrl": "https://ice5.somafm.com/gsclassic-128-mp3",
+          "bitrate": 160,
+          "seconds": 1.525,
+          "audioBytes": 2090
+        }
+      ],
+      "timezone": ""
+    },
+    {
+      "id": "7a3a3989-8f26-44f7-9ae5-fa91e5cf4f9d",
+      "name": "RMC FR",
+      "displayName": "RMC FR",
+      "country": "France",
+      "countryCode": "FR",
+      "displayCountry": "FRANCE",
+      "genre": "FRANCE",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 43.577207144257144,
+      "longitude": 5.745849609375,
+      "urls": [
+        "https://audio.bfmtv.com/rmcradio_128.mp3"
+      ],
+      "homepage": "https://rmc.bfmtv.com/",
+      "directoryCheckedAt": "2026-10-17T22:00:15Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://audio.bfmtv.com/rmcradio_128.mp3",
+          "finalUrl": "https://audio.bfmtv.com/rmcradio_128.mp3",
+          "bitrate": 128,
+          "seconds": 2.585,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Europe/Paris"
+    },
+    {
+      "id": "1c3e8be2-5b14-4933-bad3-87cbc227cba4",
+      "name": "Deutschlandfunk | DLF | MP3 128k",
+      "displayName": "DEUTSCHLANDFUN",
+      "country": "Germany",
+      "countryCode": "DE",
+      "displayCountry": "GERMANY",
+      "genre": "CULTURE",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 52.4802578,
+      "longitude": 13.3347639,
+      "urls": [
+        "https://st01.sslstream.dlf.de/dlf/01/128/mp3/stream.mp3?aggregator=web"
+      ],
+      "homepage": "https://www.deutschlandfunk.de/",
+      "directoryCheckedAt": "2026-10-17T17:42:55Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://st01.sslstream.dlf.de/dlf/01/128/mp3/stream.mp3?aggregator=web",
+          "finalUrl": "https://f131.rndfnk.com/ard/dlf/01/mp3/128/stream.mp3?aggregator=web&cid=01FBPWZ12X2XN8SDSMBZ7X0ZTT&sid=3KxjXBa4CHDUyP0PQzG7DbW2kb9&token=YX_Y5aUfD8Ap0ySY14b4phdXhpqcUkB7ubE7TDYdcss&tvf=WQph7n1W4BhmMTMxLnJuZGZuay5jb20",
+          "bitrate": 128,
+          "seconds": 5.622,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Europe/Berlin"
+    },
+    {
+      "id": "b81c57c3-eb05-47ac-a0ea-eb01a6960cc4",
+      "name": "LOS 40 Principales España",
+      "displayName": "LOS 40 PRINCIP",
+      "country": "Spain",
+      "countryCode": "ES",
+      "displayCountry": "SPAIN",
+      "genre": "MUSIC",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 40.41182296033974,
+      "longitude": -3.7353515625,
+      "urls": [
+        "https://playerservices.streamtheworld.com/api/livestream-redirect/Los40.mp3"
+      ],
+      "homepage": "https://los40.com/",
+      "directoryCheckedAt": "2026-10-17T17:49:00Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://playerservices.streamtheworld.com/api/livestream-redirect/Los40.mp3",
+          "finalUrl": "https://29073.live.streamtheworld.com:443/LOS40.mp3",
+          "bitrate": 128,
+          "seconds": 7.187,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Europe/Madrid"
+    },
+    {
+      "id": "6b36ba4f-6d29-4272-b3c0-9aeeb64e61ec",
+      "name": "Mirchi Top 20",
+      "displayName": "MIRCHI TOP 20",
+      "country": "India",
+      "countryCode": "IN",
+      "displayCountry": "INDIA",
+      "genre": "BOLLYWOOD",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 19.030443953814757,
+      "longitude": 72.86956787109376,
+      "urls": [
+        "https://drive.uber.radio/uber/bollywoodnow/icecast.audio"
+      ],
+      "homepage": "http://mirchi.in/",
+      "directoryCheckedAt": "2026-10-17T17:18:27Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://drive.uber.radio/uber/bollywoodnow/icecast.audio",
+          "finalUrl": "https://drive.uber.radio/uber/bollywoodnow/icecast.audio",
+          "bitrate": 128,
+          "seconds": 2.364,
+          "audioBytes": 1254
+        }
+      ],
+      "timezone": "Asia/Kolkata"
+    },
+    {
+      "id": "09f4d466-1ab2-4b61-a180-96409adc5d80",
+      "name": "COPE + Sevilla",
+      "displayName": "COPE + SEVILLA",
+      "country": "Spain",
+      "countryCode": "ES",
+      "displayCountry": "SPAIN",
+      "genre": "LOCAL NEWS",
+      "codec": "MP3",
+      "bitrate": 96,
+      "hasGeo": true,
+      "latitude": 37.39296391002509,
+      "longitude": -5.995470719346408,
+      "urls": [
+        "http://wecast09-h-cloud.flumotion.com/copesedes/sevilla-mas.mp3"
+      ],
+      "homepage": "https://www.cope.es/directos/cope-mas-sevilla",
+      "directoryCheckedAt": "2026-10-12T08:32:57Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "http://wecast09-h-cloud.flumotion.com/copesedes/sevilla-mas.mp3",
+          "finalUrl": "http://wecast09-h-cloud.flumotion.com/copesedes/sevilla-mas.mp3",
+          "bitrate": 96,
+          "seconds": 2.727,
+          "audioBytes": 1744
+        }
+      ],
+      "timezone": "Europe/Madrid"
+    },
+    {
+      "id": "fd059cc5-b538-41c1-ae76-b8778a84c3db",
+      "name": "Radio 538",
+      "displayName": "RADIO 538",
+      "country": "The Netherlands",
+      "countryCode": "NL",
+      "displayCountry": "THE NETHERLAND",
+      "genre": "RADIO",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 52.38750942155053,
+      "longitude": 4.853210449218751,
+      "urls": [
+        "http://playerservices.streamtheworld.com/api/livestream-redirect/RADIO538.mp3"
+      ],
+      "homepage": "https://www.538.nl/",
+      "directoryCheckedAt": "2026-10-17T13:51:03Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "http://playerservices.streamtheworld.com/api/livestream-redirect/RADIO538.mp3",
+          "finalUrl": "http://29103.live.streamtheworld.com:80/RADIO538.mp3",
+          "bitrate": 128,
+          "seconds": 2.536,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Europe/Amsterdam"
+    },
+    {
+      "id": "e723f7f8-0db1-4bc5-a64c-64d8377f9f9a",
+      "name": "ORF Hitradio Ö3 | HQ",
+      "displayName": "ORF HITRADIO O",
+      "country": "Austria",
+      "countryCode": "AT",
+      "displayCountry": "AUSTRIA",
+      "genre": "ORF",
+      "codec": "MP3",
+      "bitrate": 192,
+      "hasGeo": true,
+      "latitude": 48.1776994,
+      "longitude": 16.2877707,
+      "urls": [
+        "https://orf-live.ors-shoutcast.at/oe3-q2a"
+      ],
+      "homepage": "http://oe3.orf.at/",
+      "directoryCheckedAt": "2026-10-17T12:50:34Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://orf-live.ors-shoutcast.at/oe3-q2a",
+          "finalUrl": "https://orf-live.ors-shoutcast.at/oe3-q2a",
+          "bitrate": 192,
+          "seconds": 2.706,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Europe/Vienna"
+    },
+    {
+      "id": "dd98c499-a0c4-4019-a35e-99caa6940407",
+      "name": "# TOP 100 CLUB CHARTS - DANCE & DJ MIX RADIO - 24 HOURS NON-STOP MUSIC @ TikTok Hits, Ibiza House, Sunset Lounge, Melodic Music, EDM, Deep House, Dance Music, T",
+      "displayName": "TOP 100 CLUB C",
+      "country": "Germany",
+      "countryCode": "DE",
+      "displayCountry": "GERMANY",
+      "genre": "RADIO",
+      "codec": "MP3",
+      "bitrate": 192,
+      "hasGeo": true,
+      "latitude": 51.25081368494548,
+      "longitude": 6.765383968319215,
+      "urls": [
+        "https://breakz-2012-high.rautemusik.fm/?ref=radiobrowser-top100-clubcharts"
+      ],
+      "homepage": "https://rm.fm/breakz/team",
+      "directoryCheckedAt": "2026-10-17T08:12:01Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://breakz-2012-high.rautemusik.fm/?ref=radiobrowser-top100-clubcharts",
+          "finalUrl": "https://rautemusik.stream25.radiohost.de/breakz?ref=radiobrowser-top100-clubcharts&upd-meta&upd-scheme=https&_art=dD0xNzkyNTA2NDU3JmQ9NDZiMjE5YjI0MzM4ZTMzMjE2YTE",
+          "bitrate": 192,
+          "seconds": 8.518,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Europe/Berlin"
+    },
+    {
+      "id": "9ae30654-b1a6-4eff-81f3-6400d105b340",
+      "name": "Rafi hit songs",
+      "displayName": "RAFI HIT SONGS",
+      "country": "India",
+      "countryCode": "IN",
+      "displayCountry": "INDIA",
+      "genre": "CLASSIC HITS 6",
+      "codec": "MP3",
+      "bitrate": 128,
+      "hasGeo": true,
+      "latitude": 21.152861400595693,
+      "longitude": 74.04238384692698,
+      "urls": [
+        "https://stream-143.zeno.fm/0zkr7x8ztm0uv?zs=WTPQx8TiQXSo11XU0iyTAQ"
+      ],
+      "homepage": "http://www.hitsofbollywood.com/",
+      "directoryCheckedAt": "2026-10-17T17:51:16Z",
+      "probe": [
+        {
+          "ok": true,
+          "url": "https://stream-143.zeno.fm/0zkr7x8ztm0uv?zs=WTPQx8TiQXSo11XU0iyTAQ",
+          "finalUrl": "https://stream-282.surfernetwork.com/0zkr7x8ztm0uv?zt=eyJhbGciOiJIUzI1NiJ9.eyJzdHJlYW0iOiIwemtyN3g4enRtMHV2IiwiaG9zdCI6InN0cmVhbS0yODIuc3VyZmVybmV0d29yay5jb20iLCJydHRsIjo1LCJqdGkiOiJieFpvbF82VVFoS0RIdnJaZVhycTNBIiwiaWF0IjoxNzkyNTA2MTU0LCJleHAiOjE3OTI1MDYyMTR9.eguyEVrnncNQysi4j0JkaVZNME9__B0ZT6fuRBrIh1g",
+          "bitrate": 128,
+          "seconds": 4.055,
+          "audioBytes": 2048
+        }
+      ],
+      "timezone": "Asia/Kolkata"
+    }
+  ]
+}
