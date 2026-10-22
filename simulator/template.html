@@ -1,0 +1,96 @@
+<div id="pixel-roamer-preview" class="viz-dotted-background">
+  <style>
+    #pixel-roamer-preview {padding:24px 8px;box-sizing:border-box;}
+    #pixel-roamer-preview .device {max-width:576px;margin:auto;padding:22px;background:#22292d;color:#dfe6de;border-radius:18px;box-shadow:0 7px 0 #11181e,0 14px 32px #0003;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;border:1px solid #41484a;box-sizing:border-box;}
+    #pixel-roamer-preview .top {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:16px;}
+    #pixel-roamer-preview .brand {font-weight:500;letter-spacing:2px;color:#ffb454;}
+    #pixel-roamer-preview .version {font-size:12px;color:#a5b2b7;}
+    #pixel-roamer-preview .glass {background:#080f1b;padding:4px;border:2px solid #11181e;border-radius:8px;display:flex;justify-content:center;overflow:hidden;}
+    #pixel-roamer-preview canvas {display:block;width:100%;max-width:480px;aspect-ratio:240/135;image-rendering:pixelated;touch-action:none;cursor:grab;}
+    #pixel-roamer-preview canvas:active {cursor:grabbing;}
+    #pixel-roamer-preview .meta {display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:14px 1px;color:#a8bbb7;font-size:12px;}
+    #pixel-roamer-preview .keys {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px;}
+    #pixel-roamer-preview button {font:inherit;color:#dfe6de;background:#303a40;border:1px solid #536066;border-bottom:3px solid #11191d;border-radius:5px;min-height:48px;padding:5px 2px;}
+    #pixel-roamer-preview button:active {transform:translateY(1px);border-bottom-width:2px;}
+    #pixel-roamer-preview button:focus-visible {outline:2px solid #ffb454;outline-offset:3px;}
+    #pixel-roamer-preview button[data-action="5"], #pixel-roamer-preview button[data-action="7"] {color:#ffb454;}
+    #pixel-roamer-preview button[data-action="8"][aria-pressed="true"] {background:#ffb454;color:#1b252b;}
+    #pixel-roamer-preview button small {display:block;font:11px/1.4 system-ui,sans-serif;color:inherit;}
+    #pixel-roamer-preview .footer {display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:16px;flex-wrap:wrap;}
+    #pixel-roamer-preview .status {font-size:12px;color:#a8bbb7;}
+    #pixel-roamer-preview .scale {min-height:44px;padding:5px 12px;font-size:12px;}
+    #pixel-roamer-preview .pin-station {margin-bottom:10px;padding:5px 12px;}
+    #pixel-roamer-preview .pin-station[aria-pressed="true"] {background:#ffb454;color:#17232f;}
+    #pixel-roamer-preview .now-playing {margin:8px 0;font-size:13px;}
+    #pixel-roamer-preview summary {cursor:pointer;padding:12px 0;color:#a8bbb7;}
+    #pixel-roamer-preview .error {color:#ffb454;}
+    #pixel-roamer-preview .radio-controls {display:grid;grid-template-columns:minmax(0,1fr);gap:8px;align-items:center;margin-bottom:14px;}
+    #pixel-roamer-preview .radio-controls > div {display:flex;gap:6px;flex-wrap:wrap;}
+    #pixel-roamer-preview .directory-info {margin:0;color:#667268;font-size:12px;}
+    #pixel-roamer-preview .station-picker, #pixel-roamer-preview .directory-search {min-width:0;width:100%;background:#17232f;color:#dfe6de;border:1px solid #536066;border-radius:4px;min-height:44px;padding:5px;font:inherit;}
+    #pixel-roamer-preview .location-note {grid-column:1/-1;color:#a8bbb7;font-size:12px;}
+    #pixel-roamer-preview .refresh {padding:5px 8px;font-size:12px;}
+    #pixel-roamer-preview .source-status {font:12px/1.6 system-ui,sans-serif;color:#ffb454;overflow-wrap:anywhere;min-height:38px;margin:12px 0 4px;}
+    #pixel-roamer-preview .volume-control {display:flex;gap:12px;align-items:center;font-size:12px;white-space:nowrap;}
+    #pixel-roamer-preview .volume {flex:1;width:0;min-width:0;accent-color:#ffb454;}
+    #pixel-roamer-preview .status {overflow-wrap:anywhere;}
+    @media(max-width:420px) {
+      #pixel-roamer-preview {padding:16px 0;}
+      #pixel-roamer-preview .device {padding:12px;border-radius:12px;}
+      #pixel-roamer-preview .glass {padding:4px;}
+      #pixel-roamer-preview .brand {letter-spacing:1px;}
+      #pixel-roamer-preview .version {font-size:11px;}
+      #pixel-roamer-preview .keys {gap:5px;}
+    }
+  </style>
+  <div class="device" tabindex="0" aria-label="Pixel Roamer 设备预览">
+    
+    <div class="glass">
+      <canvas tabindex="0" width="240" height="135" role="img" aria-label="240乘135像素的可旋转三维地球，含大陆轮廓和真实电台节点"></canvas>
+    </div>
+    <p class="now-playing" role="status" aria-live="polite">尚未播放</p>
+    <div style="display:flex;gap:10px;align-items:start">
+      <button type="button" data-action="10" class="cursor-interaction" aria-label="播放当前电台">SPACE<small>播放</small></button>
+    <button class="pin-station" type="button" aria-pressed="false">L · 固定当前电台</button></div>
+    <details class="help-panel"><summary>操作说明 · H / ?</summary>
+    <p>拖动或方向键移动地球，滚轮或 + / − 缩放，双击地点放大。Space 开始收听；播放后准星停稳会自动调台，L 固定当前收听。</p>
+    <p>白点代表目录中的实际电台；黄色为选中或准星候选电台。暗蓝空心点表示 10° 网格的电台密度，并非精确台址。电台能否播放仍取决于实时连接。LOCAL 为当前候选电台坐标对应的当地时间，按时区处理夏令时；未知显示 --:--。码率来自目录，不是实测网速。</p>
+    <p>设备固件空闲 1 分钟降低屏幕亮度，3 分钟关闭背光；黑屏时任意键仅唤醒，下一次按键才执行操作。音频连接和播放期间保持 Wi-Fi 低延迟设置。浏览器不会模拟硬件背光或 Wi-Fi 耗电。</p>
+    <p class="aim-status" role="status" aria-live="polite">中心准星定位 · 拖动地球寻找电台</p>
+    <div class="meta"><span>240 × 135 / 16 色</span><span class="catalogue-meta">真实电台目录</span></div>
+    <div class="keys" aria-label="设备控制">
+      <button type="button" data-action="1" class="cursor-interaction" aria-label="向左旋转">←<small>左转</small></button>
+      <button type="button" data-action="3" class="cursor-interaction" aria-label="向上旋转">↑<small>上转</small></button>
+      <button type="button" data-action="4" class="cursor-interaction" aria-label="向下旋转">↓<small>下转</small></button>
+      <button type="button" data-action="2" class="cursor-interaction" aria-label="向右旋转">→<small>右转</small></button>
+      <button type="button" data-action="11" class="cursor-interaction" aria-label="放大">+<small>放大</small></button>
+      <button type="button" data-action="12" class="cursor-interaction" aria-label="缩小">−<small>缩小</small></button>
+      <button type="button" data-action="6" class="cursor-interaction" aria-label="上一节点">P<small>上一站</small></button>
+      <button type="button" data-action="5" class="cursor-interaction" aria-label="下一节点">N<small>下一站</small></button>
+      <button type="button" data-action="7" class="cursor-interaction" aria-label="切换地球和星空">G<small>星空</small></button>
+      <button type="button" data-action="8" class="cursor-interaction" aria-label="收藏节点" aria-pressed="false">F<small>收藏</small></button>
+      <button type="button" data-action="9" class="cursor-interaction" aria-label="锁定最靠近视线中心的节点">↵<small>锁定</small></button>
+    </div>
+    </details>
+    <details class="directory-panel"><summary>搜索电台与目录</summary>
+    <div class="radio-controls">
+      <label for="station-picker">当前区域电台（每页 24 个）</label>
+      <input class="directory-search" aria-label="搜索全球电台" placeholder="搜索电台、国家或类型">
+      <div><button class="nearby">探索屏幕中心</button><button class="page-prev">上一页</button><button class="page-next">下一页</button></div>
+      <p class="directory-info">本地缓存目录</p>
+      <select id="station-picker" class="station-picker" aria-label="选择真实电台"></select>
+      <button type="button" class="refresh">刷新目录</button>
+      <span class="location-note"></span>
+    </div>
+    </details>
+    <p class="source-status" role="status" aria-live="polite">正在加载目录…</p>
+    <label class="volume-control">音量 <input class="volume" aria-label="音量" type="range" min="0" max="1" step="0.05" value="0.25"></label>
+    <details><summary>预览信息</summary><div class="footer">
+      <span class="status" role="status" aria-live="polite">正在启动…</span>
+      <button class="scale cursor-interaction" type="button" aria-pressed="false">1:1 像素</button>
+    </div></details>
+  </div>
+  <script id="station-data" type="application/json">__CATALOG_JSON__</script>
+  <script id="wasm-data" type="application/octet-stream">__WASM_BASE64__</script>
+  <script src="player.js"></script>
+</div>
