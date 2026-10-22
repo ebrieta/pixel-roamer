@@ -1,0 +1,10 @@
+.pio/
+.venv/
+build/
+__pycache__/
+.DS_Store
+include/secrets.h
+sdkconfig.*
+!sdkconfig.defaults
+
+assets/.directory-progress.json
