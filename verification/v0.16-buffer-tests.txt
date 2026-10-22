@@ -1,0 +1,17 @@
+PASS concurrent SPSC: 8 MiB byte-accurate, wrapping, backpressure
+PASS ICY metadata: 64 packet sizes, split length/payload, zero-length blocks
+PASS recovery gate: grace, hysteresis, EOF, clock wrap, bounded thresholds
+
+SIMULATED, not measured audible dropouts. 40 s run; supply normally 2x bitrate.
+capacity_bytes,kbps,stall_ms,startup_ms,rebuffer_events,input_paused_ms
+4096,128,3000,111,1,2873
+65536,128,3000,1535,0,0
+65536,128,6000,1535,1,3713
+65536,192,3000,1194,1,1481
+65536,320,2000,716,1,1096
+65536,128,500,1895,0,0
+65536,48,6000,4095,0,0
+65536,64,6000,3071,0,0
+65536,48,6000,8191,0,0
+65536,64,6000,6143,0,0
+65536,128,0,4095,2,9408

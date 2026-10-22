@@ -1,0 +1,2 @@
+PASS framed AAC: 130048 stereo samples identical with 1/7/23/512-byte reads and output backpressure; begin failure propagated
+PASS framed AAC: 90112 stereo samples identical with 1/7/23/512-byte reads and output backpressure; begin failure propagated

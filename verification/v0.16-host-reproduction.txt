@@ -1,0 +1,26 @@
+PROJECT_ROOT/.pio/libdeps/cardputer_adv_net/ESP8266Audio/src/libhelix-aac/sbr.c:109:51: warning: format specifies type 'int' but the argument has type 'unsigned long' [-Wformat]
+                printf("OOM in SBR, can't allocate %d bytes\n", sizeof(PSInfoSBR));
+                                                   ~~           ^~~~~~~~~~~~~~~~~
+                                                   %lu
+PROJECT_ROOT/.pio/libdeps/cardputer_adv_net/ESP8266Audio/src/libhelix-aac/sbr.c:129:65: warning: format specifies type 'int' but the argument has type 'unsigned long' [-Wformat]
+                printf("OOM in SBR, can't allocate %d bytes\n", sizeof(PSInfoSBR));
+                                                   ~~           ^~~~~~~~~~~~~~~~~
+                                                   %lu
+2 warnings generated.
+PASS AAC WORKSPACE/work/radio-research/aac/dlf48.aac: 127 frames, 0 errors, 24000 Hz, probe 55 kbps; shared arena canary intact
+PASS AAC WORKSPACE/work/radio-research/aac/soma64.aac: 88 frames, 0 errors, 22050 Hz, probe 70 kbps; shared arena canary intact
+PROJECT_ROOT/.pio/libdeps/cardputer_adv_net/ESP8266Audio/src/AudioGeneratorAAC.cpp:168:7: warning: 'sprintf' is deprecated: This function is provided for compatibility reasons only.  Due to security concerns inherent in the design of sprintf(3), it is highly recommended that you use snprintf(3) instead. [-Wdeprecated-declarations]
+      sprintf_P(buff, PSTR("AAC decode error %d"), ret);
+      ^
+PROJECT_ROOT/tests/host/Arduino.h:7:19: note: expanded from macro 'sprintf_P'
+#define sprintf_P sprintf
+                  ^
+/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/stdio.h:180:1: note: 'sprintf' has been explicitly marked deprecated here
+__deprecated_msg("This function is provided for compatibility reasons only.  Due to security concerns inherent in the design of sprintf(3), it is highly recommended that you use snprintf(3) instead.")
+^
+/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/cdefs.h:215:48: note: expanded from macro '__deprecated_msg'
+        #define __deprecated_msg(_msg) __attribute__((__deprecated__(_msg)))
+                                                      ^
+1 warning generated.
+PASS framed AAC: 130048 stereo samples identical with 1/7/23/512-byte reads and output backpressure; begin failure propagated
+PASS framed AAC: 90112 stereo samples identical with 1/7/23/512-byte reads and output backpressure; begin failure propagated
