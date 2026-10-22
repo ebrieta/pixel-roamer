@@ -1,0 +1,29 @@
+#pragma once
+#include <stdint.h>
+namespace radio {
+enum class State:int {Demo=0,Connecting,Prebuffer,Playing,Rebuffer,Retry,Stopped,Error};
+struct Stats {
+    State state;
+    uint32_t buffered,underruns,reconnects,received,pcmBlocks;
+    uint32_t minimumBuffered,networkGapsMs;
+    unsigned bitrate;
+    int error;
+    unsigned route,routeCount;
+    uint32_t pcmFrames,pcmMaxGapMs,pcmQueueDry;
+    unsigned pcmRate;
+    bool testing;
+    unsigned toneStage; // 0=none, 1=queued, 2=running, 3=finished, 4=failed
+    bool labStream;
+    bool aac;
+};
+bool begin();
+bool play(const char* url,unsigned bitrateHint=128);
+bool playStation(unsigned index);
+void stop();
+void setEconomy(bool enabled);
+bool testTone();
+bool testStream(const char* url);
+Stats stats();
+bool allowFrame();
+const char* stateName(State);
+}
