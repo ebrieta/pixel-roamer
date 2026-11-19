@@ -96,6 +96,9 @@ def fetch_catalog(limit=12):
         if any('/groovesalad-128-mp3' in u for u in station['urls']):
             station['urls']=list(dict.fromkeys(['https://ice5.somafm.com/groovesalad-128-mp3','https://ice2.somafm.com/groovesalad-128-mp3']+station['urls']))[:3]
             station['routeSource']='https://somafm.com/groovesalad/directstreamlinks.html'
+            station['displayName']='GROOVE SALAD'
+        elif any('/gsclassic-' in u for u in station['urls']):
+            station['displayName']='GROOVE CLASSIC'
     selected=[];countries={}
     for station in stations:
         cc=station['countryCode']

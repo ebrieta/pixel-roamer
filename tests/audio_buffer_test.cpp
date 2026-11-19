@@ -63,6 +63,14 @@ void gateTest() {
     assert(gate.poll(57344,false,128,900)==StarvationGate::Resumed);
     assert(BufferPolicy::target(48,false)==49152);
     assert(BufferPolicy::target(48,true)==57344);
+    // 8 ms packets at 128 kbps stay well below the old 64 ms low-water mark.
+    // They can feed every read without accumulating a recovery-sized reserve.
+    StarvationGate paced(0);
+    for(unsigned ms=0;ms<20000;ms+=8){
+        assert(paced.poll(128,false,128,ms,ms*48,48000)==StarvationGate::Ready);
+        assert(paced.poll(0,false,128,ms+1,ms*48,48000)==StarvationGate::Wait);
+    }
+    assert(paced.poll(0,false,128,20040)==StarvationGate::EnterRecovery);
     StarvationGate shortGap(0);
     assert(shortGap.poll(10,false,128,7)==StarvationGate::Ready);
     assert(!shortGap.recovering());
@@ -86,7 +94,7 @@ Result simulate(unsigned kbps,unsigned stallMs,bool jitter=false,unsigned supply
     SpscBuffer<Capacity> buffer;
     uint8_t bytes[128]={},sink[128];
     bool started=false;
-    unsigned startup=0,gaps=0,paused=0;
+    unsigned startup=0,gaps=0,paused=0,frames=0;
     StarvationGate gate(0,Capacity);
     unsigned networkKbps=supplyKbps?supplyKbps:kbps*2;
     // Deterministic 40 s experiment. Stalls begin after the buffer is full.
@@ -101,10 +109,11 @@ Result simulate(unsigned kbps,unsigned stallMs,bool jitter=false,unsigned supply
             if(buffer.size()>=BufferPolicy::target(kbps,false,Capacity)){started=true;startup=now;}
             else continue;
         }
-        auto decision=gate.poll(buffer.size(),false,kbps,now);
+        auto decision=gate.poll(buffer.size(),false,kbps,now,frames,48000);
         if(decision==StarvationGate::EnterRecovery)gaps++;
         if(decision==StarvationGate::Wait||decision==StarvationGate::EnterRecovery){paused++;continue;}
         size_t consumed=buffer.read(sink,kbps/8);
+        frames+=consumed*48/(kbps/8);
         if(consumed<kbps/8)paused++;
     }
     return {(unsigned)Capacity,kbps,stallMs,startup,gaps,paused};

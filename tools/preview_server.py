@@ -155,6 +155,8 @@ def stream(store,station,allow_private=False):
     raise catalog.SourceError('all compatible routes failed')
 
 def create_server(address,store,allow_private=False):
+    from build_preview import render_page
+    page=render_page().encode("utf-8")
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(catalog.ROOT/'simulator'),**kwargs)
         def json(self,data,status=200):
@@ -164,6 +166,10 @@ def create_server(address,store,allow_private=False):
             self.end_headers();self.wfile.write(body)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path in ("/","/index.html"):
+                self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
+                self.send_header("Content-Length",str(len(page)));self.end_headers()
+                self.wfile.write(page);return
             if path.path=='/api/explore':
                 try:
                     q=urllib.parse.parse_qs(path.query)

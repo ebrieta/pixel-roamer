@@ -27,7 +27,7 @@
     #pixel-roamer-preview .radio-controls {display:grid;grid-template-columns:minmax(0,1fr);gap:8px;align-items:center;margin-bottom:14px;}
     #pixel-roamer-preview .radio-controls > div {display:flex;gap:6px;flex-wrap:wrap;}
     #pixel-roamer-preview .directory-info {margin:0;color:#667268;font-size:12px;}
-    #pixel-roamer-preview .station-picker, #pixel-roamer-preview .directory-search {min-width:0;width:100%;background:#17232f;color:#dfe6de;border:1px solid #536066;border-radius:4px;min-height:44px;padding:5px;font:inherit;}
+    #pixel-roamer-preview .station-picker, #pixel-roamer-preview .preset-bank, #pixel-roamer-preview .directory-search {min-width:0;width:100%;background:#17232f;color:#dfe6de;border:1px solid #536066;border-radius:4px;min-height:44px;padding:5px;font:inherit;}
     #pixel-roamer-preview .location-note {grid-column:1/-1;color:#a8bbb7;font-size:12px;}
     #pixel-roamer-preview .refresh {padding:5px 8px;font-size:12px;}
     #pixel-roamer-preview .source-status {font:12px/1.6 system-ui,sans-serif;color:#ffb454;overflow-wrap:anywhere;min-height:38px;margin:12px 0 4px;}
@@ -51,9 +51,9 @@
     <p class="now-playing" role="status" aria-live="polite">尚未播放</p>
     <div style="display:flex;gap:10px;align-items:start">
       <button type="button" data-action="10" class="cursor-interaction" aria-label="播放当前电台">SPACE<small>播放</small></button>
-    <button class="pin-station" type="button" aria-pressed="false">L · 固定当前电台</button></div>
+    <button class="pin-station" type="button" aria-pressed="false">L · 开启自动调台</button></div>
     <details class="help-panel"><summary>操作说明 · H / ?</summary>
-    <p>拖动或方向键移动地球，滚轮或 + / − 缩放，双击地点放大。Space 开始收听；播放后准星停稳会自动调台，L 固定当前收听。</p>
+    <p>拖动或方向键移动地球，滚轮或 + / − 缩放，双击地点放大。N/P 或电台列表选择候选台，Space 确认切台。在当前收听台再按 Space 停止，或按 S 从任意候选台停止播放。L 可开启准星自动调台。</p>
     <p>白点代表目录中的实际电台；黄色为选中或准星候选电台。暗蓝空心点表示 10° 网格的电台密度，并非精确台址。电台能否播放仍取决于实时连接。LOCAL 为当前候选电台坐标对应的当地时间，按时区处理夏令时；未知显示 --:--。码率来自目录，不是实测网速。</p>
     <p>设备固件空闲 1 分钟降低屏幕亮度，3 分钟关闭背光；黑屏时任意键仅唤醒，下一次按键才执行操作。音频连接和播放期间保持 Wi-Fi 低延迟设置。浏览器不会模拟硬件背光或 Wi-Fi 耗电。</p>
     <p class="aim-status" role="status" aria-live="polite">中心准星定位 · 拖动地球寻找电台</p>
@@ -74,7 +74,9 @@
     </details>
     <details class="directory-panel"><summary>搜索电台与目录</summary>
     <div class="radio-controls">
-      <label for="station-picker">当前区域电台（每页 24 个）</label>
+      <label for="preset-bank">电台分类</label>
+      <select class="preset-bank station-bank-picker" id="preset-bank"></select>
+      <label for="station-picker">候选电台</label>
       <input class="directory-search" aria-label="搜索全球电台" placeholder="搜索电台、国家或类型">
       <div><button class="nearby">探索屏幕中心</button><button class="page-prev">上一页</button><button class="page-next">下一页</button></div>
       <p class="directory-info">本地缓存目录</p>

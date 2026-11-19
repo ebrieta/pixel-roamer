@@ -1,4 +1,8 @@
 #include "roamer.h"
+#include "station_catalog.h"
+#include "source_routes.h"
+#include <set>
+#include <string>
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -67,8 +71,27 @@ int main(int argc,char** argv) {
     roamer_network_status(1);roamer_render();assert(hash()!=setupHash);
     const auto joiningHash=hash();
     roamer_network_status(3);roamer_render();assert(hash()!=joiningHash);
-    roamer_network_status(2);roamer_render();assert(hash()==idleHash);
+    const auto offlineHash=hash();
+    roamer_network_status(2);roamer_render();assert(hash()!=offlineHash&&hash()!=joiningHash);
     roamer_network_status(-1);roamer_render();assert(hash()==idleHash);
+    roamer_network_status(2);roamer_render();
+    roamer_other_station("GROOVE SALAD");
+    roamer_audio_status(4,21,1);roamer_render_panel();
+    auto partial=hash();roamer_render();assert(hash()==partial);
+    std::set<std::string> ids;
+    for(unsigned bank=0;bank<catalog::bankCount();bank++){
+        catalog::selectBank(bank);
+        assert(catalog::count()>0&&catalog::count()<=24);
+        for(unsigned i=0;i<catalog::count();i++){
+            const auto& station=catalog::get(i);
+            assert(ids.insert(station.id).second);
+            assert(station.routeCount>0&&station.routeCount<=3);
+            for(unsigned route=0;route<station.routeCount;route++)
+                assert(radio::validStreamUrl(station.urls[route]));
+        }
+    }
+    printf("PASS: %zu unique presets in %u banks; panel and full frame match\n",ids.size(),catalog::bankCount());
+    roamer_init();roamer_render();
     printf("PASS: projection, culling, rotation, wrapping, favorites, modes, palette\n");
     printf("framebuffer=%u bytes; initial_hash=%08x\n",roamer_framebuffer_bytes(),hash());
     if(argc>1) {

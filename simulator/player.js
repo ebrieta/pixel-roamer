@@ -9,10 +9,13 @@
   const seed=JSON.parse(document.getElementById('station-data').textContent);
   const buttons=[...root.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);
   let catalogue=seed,core,audio=null,intended=false,actual=false,drag=null,generation=0,retries=0,retryTimer=null,healthTimer=null,connectTimer=null;
-  let aimMode=false,pinned=false,playingStation=null,dwellId=null,dwellTimer=null,dwellTick=null,dwellStarted=0;
+  let aimMode=false,pinned=true,playingStation=null,dwellId=null,dwellTimer=null,dwellTick=null,dwellStarted=0;
   let savedIds=new Set(),audioState=0,exploreToken=0,pageOffset=0,query='',total=seed.stations.length,matched=0,searchTimer;
   const search=root.querySelector('.directory-search'),directoryInfo=root.querySelector('.directory-info');
-  const decoder=new TextDecoder(),encoder=new TextEncoder();
+  const bankPicker=root.querySelector('.preset-bank');
+  const banks=[{name:'Originals',stations:seed.stations},...(seed.banks||[])];
+  let browsingRegion=live;
+  const encoder=new TextEncoder();
   const current=()=>catalogue.stations[core.roamer_selected()];
   const stateNames=['待播放','连接中','预缓冲','正在播放','重新缓冲','切换线路','已停止','连接失败'];
   const image=ctx.createImageData(240,135);
@@ -28,7 +31,7 @@
   }
   function cancelDwell(){clearTimeout(dwellTimer);clearInterval(dwellTick);dwellId=null;}
   function updateDwell(target){
-    const candidate=target>=0?catalogue.stations[target]:null;
+    const candidate=browsingRegion&&target>=0?catalogue.stations[target]:null;
     if(!aimMode||!intended||pinned||drag||!candidate||candidate.id===playingStation?.id){cancelDwell();return;}
     if(dwellId===candidate.id)return;
     cancelDwell();dwellId=candidate.id;dwellStarted=Date.now();
@@ -40,7 +43,7 @@
   }
   function render(announce=true){
     const target=core.roamer_target();
-    if(aimMode&&core.roamer_mode()===0&&target>=0)core.roamer_pick_target();
+    if(browsingRegion&&aimMode&&core.roamer_mode()===0&&target>=0)core.roamer_pick_target();
     const aim=root.querySelector('.aim-status');
     if(aim){
       const lon=core.roamer_longitude(),lat=core.roamer_latitude();
@@ -50,7 +53,7 @@
         const h=Math.sin((station.latitude-lat)*rad/2)**2+Math.cos(lat*rad)*Math.cos(station.latitude*rad)*Math.sin((station.longitude-lon)*rad/2)**2;
         const km=6371*2*Math.asin(Math.sqrt(Math.min(1,Math.max(0,h))));distance=`距准星 ${km<10?km.toFixed(1):Math.round(km)} km`;
       }
-      aim.textContent=core.roamer_mode()?'星空为艺术布局；切换地球可用地理准星定位':`准星 ${point} · `+(target>=0?`附近：${catalogue.stations[target].name} · ${distance} · ${pinned?"收听已固定":intended?"停稳片刻自动调台":"按 Space 开始收听"}`:'附近暂无电台，拖动或缩小继续寻找');
+      aim.textContent=core.roamer_mode()?'星空为艺术布局；切换地球可用地理准星定位':`准星 ${point} · `+(target>=0?`附近：${catalogue.stations[target].name} · ${distance} · ${pinned?"按 Space 确认收听":intended?"停稳片刻自动调台":"按 Space 开始收听"}`:'附近暂无电台，拖动或缩小继续寻找');
     }
     updateDwell(target);
     core.roamer_station_info(localMinute(current()),current().bitrate||0);
@@ -65,13 +68,14 @@
     }
     const nowPlaying=root.querySelector('.now-playing');
     if(nowPlaying)nowPlaying.textContent=playingStation?`${stateNames[audioState]}：${playingStation.name}${pinned?' · 已固定':''}`:'尚未播放';
-    const pin=root.querySelector('.pin-station');if(pin){pin.setAttribute('aria-pressed',String(pinned));pin.textContent=pinned?'L · 取消固定':'L · 固定当前电台';}
+    const pin=root.querySelector('.pin-station');if(pin){pin.setAttribute('aria-pressed',String(!pinned));pin.textContent=pinned?'L · 开启自动调台':'L · 关闭自动调台';}
 
     const s=current(),saved=savedIds.has(s.id);
     root.querySelector('[data-action="8"]').setAttribute('aria-pressed',String(saved));
     root.querySelector('[data-action="7"] small').textContent=core.roamer_mode()?'地球':'星空';
-    audioButton.querySelector('small').textContent=intended?'停止':'播放';
-    audioButton.setAttribute('aria-label',intended?'停止播放':'播放当前电台');
+    const same=intended&&s.id===playingStation?.id;
+    audioButton.querySelector('small').textContent=same?'停止':intended?'切台':'播放';
+    audioButton.setAttribute('aria-label',same?'停止播放':'播放当前电台');
     selector.value=s.id;canvas.style.maxWidth=actual?'240px':'480px';
     root.querySelector('.scale').textContent=actual?'放大预览':'1:1 像素';
     root.querySelector('.scale').setAttribute('aria-pressed',String(actual));
@@ -96,7 +100,7 @@
     const i=data.stations.findIndex(s=>s.id===preferred);core.roamer_select(i>=0?i:0);if(preserveCamera)core.roamer_orbit(oldLon-core.roamer_longitude(),oldLat-core.roamer_latitude());updateMask();render();
   }
   async function explore(offset=0){
-    if(!live)return;
+    if(!live||!browsingRegion)return;
     const token=++exploreToken;
     directoryInfo.textContent='加载当前区域…';
     try{
@@ -151,13 +155,14 @@
   function action(id){
     if([1,2,3,4,11,12].includes(id)){cancelDwell();aimMode=true;}
     if([5,6].includes(id))aimMode=false;
-    if(core.roamer_mode()===0&&core.roamer_target()<0&&(id===9||(id===10&&!intended&&aimMode))){detail.textContent='准星附近暂无候选电台，请拖动或缩小地图。';return;}
+    if(core.roamer_mode()===0&&core.roamer_target()<0&&id===9){detail.textContent='准星附近暂无候选电台，请拖动或缩小地图。';return;}
     const before=core.roamer_selected();
-    if(id===10){intended?stop():start();return;}
+    if(id===10){intended&&current().id===playingStation?.id?stop():start();return;}
     core.roamer_input(id);
     if(id===8){const s=current();if(savedIds.has(s.id))savedIds.delete(s.id);else savedIds.add(s.id);updateMask();}
     if(before!==core.roamer_selected()){
-      if(intended)start();else{audioState=0;detail.textContent='已选择真实电台，按播放开始收听。';}
+      if(!intended)audioState=0;
+      detail.textContent='已选中 '+current().name+'，按 Space 确认收听。';
     }
     render();persist();
     if(live&&[1,2,3,4,11,12].includes(id)){clearTimeout(searchTimer);searchTimer=setTimeout(()=>explore(0),450);}
@@ -173,7 +178,7 @@
     installCatalogue(seed,saved.id);detail.textContent=live?'目录已加载，按播放收听真实电台。':'缓存的真实电台目录；可直接播放，或启动本地服务获得源切换功能。';
     buttons.forEach(b=>b.disabled=false);refresh.disabled=!live;
     root.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>action(+b.dataset.action)));
-    selector.addEventListener('change',()=>{aimMode=false;const i=catalogue.stations.findIndex(s=>s.id===selector.value);core.roamer_select(i);intended?start():setState(0,'按播放收听当前电台。');render();persist();});
+    selector.addEventListener('change',()=>{cancelDwell();aimMode=false;const i=catalogue.stations.findIndex(s=>s.id===selector.value);core.roamer_select(i);detail.textContent='已选中 '+current().name+'，按 Space 确认收听。';render();persist();});
     refresh.addEventListener('click',async()=>{
       if(intended){detail.textContent='请先停止播放，再刷新目录。';return;}
       refresh.disabled=true;detail.textContent='正在刷新 Radio Browser 目录…';
@@ -181,8 +186,31 @@
       catch(error){detail.textContent=error.message||'刷新失败，保留缓存目录。';}
       finally{refresh.disabled=false;}
     });
+    if(bankPicker){
+      const options=banks.map((bank,i)=>{
+        const option=document.createElement('option');option.value=String(i);
+        option.textContent=bank.name+' · '+bank.stations.length;return option;
+      });
+      if(live){
+        const region=document.createElement('option');region.value='region';region.textContent='全球目录';options.unshift(region);
+      }
+      bankPicker.replaceChildren(...options);bankPicker.value=live?'region':'0';
+      bankPicker.addEventListener('change',()=>{
+        clearTimeout(searchTimer);++exploreToken;cancelDwell();aimMode=false;
+        browsingRegion=bankPicker.value==='region';
+        refresh.disabled=!browsingRegion;
+        if(search)search.disabled=!browsingRegion;
+        for(const key of ['.nearby','.page-prev','.page-next'])root.querySelector(key).disabled=!browsingRegion;
+        if(browsingRegion){explore(0);return;}
+        const bank=banks[Number(bankPicker.value)];
+        total=banks.reduce((n,b)=>n+b.stations.length,0);
+        installCatalogue(bank,current().id);
+        directoryInfo.textContent=bank.name+' · '+bank.stations.length+' 个预设';
+      });
+    }
     if(search){
       search.disabled=!live;
+      if(!live)for(const key of ['.nearby','.page-prev','.page-next'])root.querySelector(key).disabled=true;
       search.addEventListener('input',()=>{clearTimeout(searchTimer);query=search.value;searchTimer=setTimeout(()=>explore(0),350);});
       root.querySelector('.nearby').addEventListener('click',()=>explore(0));
       root.querySelector('.page-prev').addEventListener('click',()=>explore(Math.max(0,pageOffset-24)));
@@ -192,7 +220,7 @@
     root.querySelector('.volume').addEventListener('input',event=>{if(audio)audio.volume=+event.target.value;persist();});
     root.querySelector('.scale').addEventListener('click',()=>{actual=!actual;render();persist();});
     const keys={ArrowLeft:1,ArrowRight:2,ArrowUp:3,ArrowDown:4,n:5,p:6,g:7,f:8,Enter:9,' ':10,'+':11,'=':11,'-':12};
-    root.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.target.matches('input,select,textarea'))return;if(['h','?','Escape'].includes(e.key.toLowerCase()==='h'?'h':e.key)){const help=root.querySelector('.help-panel');if(help){e.preventDefault();help.open=e.key==='Escape'?false:!help.open;}return;}if(e.target.tagName==='BUTTON'&&(e.key==='Enter'||e.key===' '))return;if(e.key.toLowerCase()==='l'){e.preventDefault();pinned=!pinned;cancelDwell();render();return;}const id=keys[e.key]??keys[e.key.toLowerCase()];if(id){e.preventDefault();action(id);}});
+    root.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.target.matches('input,select,textarea'))return;if(['h','?','Escape'].includes(e.key.toLowerCase()==='h'?'h':e.key)){const help=root.querySelector('.help-panel');if(help){e.preventDefault();help.open=e.key==='Escape'?false:!help.open;}return;}if(e.target.tagName==='BUTTON'&&(e.key==='Enter'||e.key===' '))return;if(e.repeat&&!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-'].includes(e.key))return;if(e.key.toLowerCase()==='s'&&intended){e.preventDefault();stop();return;}if(e.key.toLowerCase()==='l'){e.preventDefault();pinned=!pinned;cancelDwell();render();return;}const id=keys[e.key]??keys[e.key.toLowerCase()];if(id){e.preventDefault();action(id);}});
     canvas.addEventListener('pointerdown',e=>{if(e.button!==0)return;canvas.focus();cancelDwell();aimMode=true;drag={x:e.clientX,y:e.clientY};canvas.setPointerCapture(e.pointerId);});
     canvas.addEventListener('pointermove',e=>{if(!drag)return;cancelDwell();const scale=240/canvas.getBoundingClientRect().width;core.roamer_orbit((drag.x-e.clientX)*scale*1.2/(1.6**core.roamer_zoom_level()),(e.clientY-drag.y)*scale*1.2/(1.6**core.roamer_zoom_level()));drag={x:e.clientX,y:e.clientY};scheduleRender();});
     ['pointerup','pointercancel','lostpointercapture'].forEach(name=>canvas.addEventListener(name,()=>{drag=null;render();if(live){clearTimeout(searchTimer);searchTimer=setTimeout(()=>explore(0),450);}}));

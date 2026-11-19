@@ -53,8 +53,14 @@ bool resolveStation(const char* uuid,SourceRoutes& routes,unsigned& bitrate) {
             if(!result&&doc.is<JsonArray>()&&doc.size()==1){
                 auto s=doc[0];const char* codec=s["codec"]|"";unsigned br=s["bitrate"]|0u;
                 if((!strcmp(codec,"MP3")||!strcmp(codec,"AAC")||!strcmp(codec,"AAC+"))&&(s["lastcheckok"]|0)==1&&!(s["hls"]|0)&&br>=32&&br<=192){
-                    SourceRoutes fresh;fresh.add(s["url_resolved"]|"");fresh.add(s["url"]|"");
-                    if(fresh.count){for(unsigned i=0;i<routes.count;i++)fresh.add(routes.urls[i],routes.hints[i]);routes=fresh;bitrate=br;success=true;}
+                    SourceRoutes fresh;
+                    if(routes.count)fresh.add(routes.at(0),routes.hints[0]);
+                    bool found=fresh.add(s["url_resolved"]|"",br);
+                    found=fresh.add(s["url"]|"",br)||found;
+                    if(found){
+                        for(unsigned i=1;i<routes.count;i++)fresh.add(routes.urls[i],routes.hints[i]);
+                        routes=fresh;bitrate=br;success=true;
+                    }
                 }
             }
         }
@@ -71,6 +77,11 @@ namespace {
 DynamicJsonDocument* activeDocument=nullptr;
 char lastCountry[3]="";unsigned lastOffset=0;
 char activeLabels[12][15]={};
+}
+void releaseDirectory(){
+    // Playback commands own their URLs and UUID, so releasing the old page
+    // also returns its JSON arena to the TLS heap while browsing presets.
+    activeCount=0;delete activeDocument;activeDocument=nullptr;
 }
 bool explore(float longitude,float latitude,bool nextPage){
     if(time(nullptr)<1700000000)return false;
@@ -117,7 +128,7 @@ bool explore(float longitude,float latitude,bool nextPage){
                 activeLabels[i][used]=0;if(!used)snprintf(activeLabels[i],15,"%s RADIO",country);
                 activeStations[i].displayName=activeLabels[i];
             }
-            strncpy(lastCountry,country,3);lastOffset=offset;return true;}
+            strncpy(lastCountry,country,3);lastOffset=offset;showDirectory();return true;}
         delete doc;
     }
     return false; // Keep the prior page, including when the next page is empty.

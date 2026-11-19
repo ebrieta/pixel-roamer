@@ -11,6 +11,7 @@ extern "C" float sinf(float), cosf(float), sqrtf(float), fmodf(float,float), ata
 
 namespace {
 bool stationAac=false;
+char otherStation[16]={};
 constexpr float PI=3.14159265358979323846f, RAD=PI/180;
 constexpr int W=ROAMER_WIDTH,H=ROAMER_HEIGHT,CX=67,CY=67;
 #ifdef ROAMER_PACKED_FRAMEBUFFER
@@ -271,7 +272,8 @@ void panel() {
     char clock[]="LOCAL --:--";
     if(localMinute>=0){int hour=localMinute/60,minute=localMinute%60;
         clock[6]='0'+hour/10;clock[7]='0'+hour%10;clock[9]='0'+minute/10;clock[10]='0'+minute%10;}
-    text(143,51,clock,localMinute>=0?14:10);
+    if(networkState>=0)text(143,51,otherStation[0]?otherStation:"C: STATION LIST",otherStation[0]?6:10);
+    else text(143,51,clock,localMinute>=0?14:10);
     text(143,68,s.genre,10);
     char quality[]="MP3 --- KBPS";
     if(stationAac){quality[0]='A';quality[1]='A';quality[2]='C';}
@@ -279,7 +281,7 @@ void panel() {
     text(143,82,quality,10);
     rect(143,96,89,1,3);
     static const char* states[]={"READY","CONNECTING","PREBUFFER","PLAYING","REBUFFER","RETRY","STOPPED","ERROR"};
-    const char* status=states[audioState];
+    const char* status=otherStation[0]?"SPACE TO TUNE":states[audioState];
     if(networkState==0)status="W: WIFI SETUP";
     if(networkState==1)status="WIFI JOINING";
     if(networkState==3)status="WIFI OFFLINE";
@@ -310,17 +312,19 @@ void focus() {
 
 extern "C" {
 void roamer_network_status(int state){networkState=state>=0&&state<=3?state:-1;}
+void roamer_other_station(const char* label){copyText(otherStation,label,sizeof(otherStation));}
 void roamer_audio_codec(int aac){stationAac=aac!=0;}
 void roamer_station_info(int minute,int bitrate){localMinute=minute>=0&&minute<1440?minute:-1;stationBitrate=bitrate>0&&bitrate<1000?bitrate:0;}
 void roamer_directory_notice(int state){directoryNotice=state;}
 void roamer_density_set(int cell,int count){if(cell>=0&&cell<648)density[cell]=count<0?0:count>65535?65535:count;}
 void roamer_init(){
-    directoryNotice=0;helpOpen=false;localMinute=-1;stationBitrate=0;networkState=-1;
+    otherStation[0]=0;directoryNotice=0;helpOpen=false;localMinute=-1;stationBitrate=0;networkState=-1;
     for(int i=0;i<648;i++)density[i]=DIRECTORY_DENSITY[i];
     lon=40;lat=22;zoom=1;selected=0;scene=0;favorites=0;audioNotice=false;audioState=0;audioPercent=-1;audioUnderruns=0;
-    COUNT=catalog::COUNT>MAX_STATIONS?MAX_STATIONS:catalog::COUNT;
+    catalog::selectBank(0);
+    COUNT=catalog::count()>MAX_STATIONS?MAX_STATIONS:catalog::count();
     for(int i=0;i<COUNT;i++){
-        const auto& s=catalog::get(i);setStation(i,s.displayName,s.country,s.genre,s.lon,s.lat,s.hasGeo);
+        const auto& s=catalog::get(i);setStation(i,catalog::label(s),s.country,s.genre,s.lon,s.lat,s.hasGeo);
     }
 }
 void roamer_catalog_begin(int n){COUNT=n<1?1:n>MAX_STATIONS?MAX_STATIONS:n;selected=0;favorites=0;localMinute=-1;stationBitrate=0;}
@@ -332,6 +336,12 @@ void roamer_render(){
     for(unsigned i=0;i<sizeof(frame);i++)frame[i]=0;
     camera();
     if(scene==0)globe();else sky();
+    roamer_render_panel();
+}
+
+// On a status tick the map and markers are identical to the previous frame.
+void roamer_render_panel(){
+    rect(135,0,W-135,H,0);
     panel();
     if(directoryNotice){rect(140,90,100,44,0);text(143,93,directoryNotice==1?"LOADING...":directoryNotice==2?"STOP AUDIO":directoryNotice==3?"CACHE KEPT":"PAGE READY",10);if(directoryNotice==2)text(143,106,"THEN B / V",10);}
     if(helpOpen){
@@ -342,7 +352,7 @@ void roamer_render(){
         text(18,51,"N/P STATION    G EARTH/SKY",6);
         text(18,62,"F SAVE        B/V DIRECTORY",6);
         text(18,78,networkState>=0?"W WIFI SETUP   D AUDIO DIAG":"WHITE DOT - STATION",7);
-        text(18,89,networkState>=0?"Q ECONOMY AUDIO":"DIM RING - AREA DENSITY",10);
+        text(18,89,networkState>=0?"C LIST   S STOP   Q ECONOMY":"DIM RING - AREA DENSITY",10);
     }
 }
 void roamer_orbit(float dx,float dy){

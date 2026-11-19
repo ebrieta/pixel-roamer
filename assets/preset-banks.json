@@ -1,0 +1,205 @@
+[
+  {
+    "name": "Classical",
+    "stations": [
+      {
+        "id": "136d2ab8-ffe2-4d17-ba04-c5ac65bc368c",
+        "label": "J.S. Bach"
+      },
+      {
+        "id": "5efeb09e-8103-4be4-bf05-247c7eb96715",
+        "label": "KBACH Phoenix"
+      },
+      {
+        "id": "6c1ed21c-bb69-4d0d-8640-802da635c003",
+        "label": "Bru Zane"
+      },
+      {
+        "id": "31e8808b-8b27-4ffd-b75a-d612aa70b56d",
+        "label": "Swiss Classic"
+      },
+      {
+        "id": "651effd2-e319-46fe-9ff4-4acf17fb3165",
+        "label": "24/7 Classical"
+      },
+      {
+        "id": "1dc6efa7-139b-4314-a990-dc954f55ed67",
+        "label": "Mozart"
+      }
+    ]
+  },
+  {
+    "name": "Chinese",
+    "stations": [
+      {
+        "id": "a7fab695-c64c-4513-834e-546eea499283",
+        "label": "Beijing Classic"
+      },
+      {
+        "id": "a6c46e5e-c56d-40bc-98b0-a0986e47414d",
+        "label": "Taipei Classic"
+      },
+      {
+        "id": "3b7e1d08-c979-40c1-9466-05db99ec72c0",
+        "label": "Shanghai 1940s"
+      },
+      {
+        "id": "7122f761-9a93-48be-834c-a3c718bb54f5",
+        "label": "YES 933"
+      },
+      {
+        "id": "a4f01a06-f04e-488e-9ede-17bb00091940",
+        "label": "JIA Cantopop"
+      },
+      {
+        "id": "ac0d34c3-748d-4d2f-aa42-7cfb07145ef8",
+        "label": "FRED Mandarin"
+      }
+    ]
+  },
+  {
+    "name": "Jazz",
+    "stations": [
+      {
+        "id": "62448837-cbcd-11e8-a54a-52543be04c81",
+        "label": "Swiss Jazz"
+      },
+      {
+        "id": "9638bd5f-0601-11e8-ae97-52543be04c81",
+        "label": "Fusion Jazz"
+      },
+      {
+        "id": "34a15ee8-a71b-4004-8fce-83650b46af66",
+        "label": "Acid Jazz"
+      },
+      {
+        "id": "1ea6b14f-a681-4af7-9bf2-5757af1df2b6",
+        "label": "Apa Bossa Jazz"
+      },
+      {
+        "id": "49cd80e2-1155-4ea9-a798-7c5b9c3003d4",
+        "label": "Akous Jazz In"
+      },
+      {
+        "id": "11c067d9-0f68-4773-9bc2-335072309c71",
+        "label": "24/7 Jazz"
+      }
+    ]
+  },
+  {
+    "name": "Ambient / Electro",
+    "stations": [
+      {
+        "id": "70bb22f0-8cd6-416f-ad17-54783844c7a4",
+        "label": "SciFi Radio"
+      },
+      {
+        "id": "02279184-b44e-47db-857d-06bd4c53a6ae",
+        "label": "Ambient Art"
+      },
+      {
+        "id": "c941f7c5-2bcb-4215-b0c6-ebba932898fd",
+        "label": "Ambient Chill"
+      },
+      {
+        "id": "1cc8e314-8a4f-4225-af5f-69e064fcb238",
+        "label": "Bloop London"
+      },
+      {
+        "id": "594154dd-a4f6-4dea-9173-52f85f4589d4",
+        "label": "EILO House"
+      },
+      {
+        "id": "e47d51c0-bb01-49f1-894b-903a2bf343aa",
+        "label": "Game Radio"
+      }
+    ]
+  },
+  {
+    "name": "Rock / Indie",
+    "stations": [
+      {
+        "id": "399ca326-0f67-4015-a51b-d7ba2bd4ebbe",
+        "label": "KEXP Seattle"
+      },
+      {
+        "id": "d608bb74-0740-47e3-a1e2-c11edfeec91f",
+        "label": "Rock Antenne"
+      },
+      {
+        "id": "dbb28050-c9f4-4f1a-a450-9410dac95ced",
+        "label": "Krautrockworld"
+      },
+      {
+        "id": "97ec5cf7-5423-4b76-952c-62e9e0c82762",
+        "label": "1055 Rock"
+      },
+      {
+        "id": "a34ae77a-ca82-4575-91c3-612b0477f0b2",
+        "label": "103.7 WMGM"
+      },
+      {
+        "id": "7afae7e3-8d06-42f5-b59e-a52d6e09e60e",
+        "label": "RdMix Classic"
+      }
+    ]
+  },
+  {
+    "name": "Folk / World",
+    "stations": [
+      {
+        "id": "a1dbd7d6-d0c7-4479-b91e-e44b64718d65",
+        "label": "BR Heimat"
+      },
+      {
+        "id": "eda8b900-0ac5-4248-8499-fe23c729ad9c",
+        "label": "Bossa Nova"
+      },
+      {
+        "id": "6620fd2a-f813-42fe-b605-b7d14cacfd9d",
+        "label": "WDVX Tennessee"
+      },
+      {
+        "id": "15d4642d-38af-4236-b9f3-caf6d6f247ae",
+        "label": "Desi World"
+      },
+      {
+        "id": "85600c22-79dd-465a-873a-bda637f95a8b",
+        "label": "Chinese Music"
+      },
+      {
+        "id": "c604b47f-138e-4a73-b905-32d27a713730",
+        "label": "COOLFM World"
+      }
+    ]
+  },
+  {
+    "name": "News / Talk",
+    "stations": [
+      {
+        "id": "a347209e-6ce6-4c94-81ed-003c1275188f",
+        "label": "BBC World Svc"
+      },
+      {
+        "id": "535d3971-0a8f-4ccd-9dbe-2444bc7d339b",
+        "label": "WNYC FM"
+      },
+      {
+        "id": "787eda99-1532-4ee0-b14e-fdb88ec71530",
+        "label": "BR24"
+      },
+      {
+        "id": "2a581de9-1eed-4d54-9108-a7486953e3be",
+        "label": "3AW Melbourne"
+      },
+      {
+        "id": "c2caa4e6-66a0-4363-9fd2-00d916b8f28e",
+        "label": "830 WEEU"
+      },
+      {
+        "id": "fd7898b9-e442-4824-a313-77f25cb59de1",
+        "label": "BBC Arabic"
+      }
+    ]
+  }
+]

@@ -41,9 +41,13 @@ std::atomic<unsigned> toneStage{0};
 std::atomic<unsigned> bitrate{128};
 std::atomic<bool> aacFormat{false},economyMode{true};
 std::atomic<int> errorCode{0};
-std::atomic<bool> fadeIn{true};
+bool fadeIn=true; // Only the decoder task reads and writes this flag.
 std::atomic<unsigned> routeIndex{0},routeCount{0};
-struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false;};
+// UI is the sole command producer. An old session may report Stopped/Error
+// while its replacement is still queued, especially during TLS teardown.
+uint32_t submitted=0;
+std::atomic<uint32_t> acknowledged{0};
+struct Command {uint32_t serial=0;SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false;};
 Mp3Probe streamProbe(true);
 QueueHandle_t commands=nullptr,jobs=nullptr;
 TaskHandle_t networkHandle=nullptr,decoderHandle=nullptr;
@@ -80,11 +84,14 @@ void networkTask(void*) {
     for(;;) {
         if(xQueueReceive(jobs,&job,portMAX_DELAY)!=pdTRUE)continue;
         SourceRoutes routes=job.routes;
-        if(job.uuid[0]) {
+        // The selected record already has direct stream URLs. Spend a second
+        // TLS handshake on directory recovery only after the first route fails.
+        if(job.attempt && job.uuid[0] && !cancel.load()) {
             if(strcmp(cachedId,job.uuid)||millis()-cachedAt>300000){
                 unsigned hint=job.bitrateHint;
-                resolveStation(job.uuid,routes,hint);bitrate=hint;
-                cached=routes;strcpy(cachedId,job.uuid);cachedAt=millis();
+                if(resolveStation(job.uuid,routes,hint)){
+                    cached=routes;strcpy(cachedId,job.uuid);cachedAt=millis();
+                }
             } else routes=cached;
         }
         if(economyMode.load())preferEconomy(job.uuid,routes);
@@ -102,7 +109,7 @@ void networkTask(void*) {
         if(client) {
             esp_http_client_set_header(client,"Icy-MetaData","0");
             esp_http_client_set_header(client,"Accept","audio/mpeg, audio/aac, audio/aacp, application/octet-stream");
-            esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.3");
+            esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.17");
             for(int redirect=0;redirect<4&&!cancel.load();redirect++) {
                 headers=Headers{};
                 int result=esp_http_client_open(client,0);
@@ -118,19 +125,23 @@ void networkTask(void*) {
                     uint8_t input[1024],audio[1024];
                     uint32_t lastByte=millis();
                     while(!cancel.load()) {
-                        size_t free=ring.free();
-                        if(!free) {vTaskDelay(pdMS_TO_TICKS(2));lastByte=millis();continue;}
-                        int want=(int)(free>sizeof(input)?sizeof(input):free);
-                        int n=esp_http_client_read(client,(char*)input,want);
+                        // Near a full ring the AAC decoder may free just a 7-byte
+                        // header. Wait for a packet-sized slot before calling TLS.
+                        if(ring.free()<sizeof(input)){
+                            vTaskDelay(pdMS_TO_TICKS(10));lastByte=millis();continue;
+                        }
+                        int n=esp_http_client_read(client,(char*)input,sizeof(input));
                         if(n>0) {
                             uint32_t gap=millis()-lastByte;lastByte=millis();
                             if(gap>maxGap.load())maxGap=gap;
-                            size_t clean=stripper.process(input,(size_t)n,audio);
+                            const uint8_t* payload=input;
+                            size_t clean=(size_t)n;
+                            if(headers.metaint){clean=stripper.process(input,clean,audio);payload=audio;}
                             if(cancel.load())break;
                             // Consumer only frees space: free observed above is a lower bound.
-                            const uint8_t* payload=audio;size_t payloadSize=clean;
+                            size_t payloadSize=clean;
                             if(!verified){
-                                int verdict=streamProbe.feed(audio,clean);
+                                int verdict=streamProbe.feed(payload,clean);
                                 if(verdict<0){errorCode=-16;break;}
                                 if(!verdict)continue;
                                 verified=true;payload=streamProbe.data();payloadSize=streamProbe.size();bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
@@ -182,7 +193,8 @@ public:
             if(!isOpen())return 0;
             const size_t available=ring.size();
             updateMinimum((uint32_t)available);
-            auto decision=gate_.poll(available,netDone.load(),bitrate.load(),millis());
+            auto decision=gate_.poll(available,netDone.load(),bitrate.load(),millis(),
+                                     pcmFrames.load(std::memory_order_relaxed),pcmRate.load(std::memory_order_relaxed));
             if(decision==StarvationGate::Ready||decision==StarvationGate::Resumed) {
                 if(decision==StarvationGate::Resumed&&available){recovery_.reset();state=State::Playing;fadeIn=true;}
                 uint32_t count=(uint32_t)ring.read((uint8_t*)destination,length);
@@ -263,10 +275,12 @@ public:
     }
     bool SetChannels(int ch) override {if(ch!=1&&ch!=2)return false;channels=ch;return true;}
     bool ConsumeSample(int16_t sample[2]) override {
-        if(!active_||failed_||interrupted())return false;
-        if(pending_.full()&&!queueBlock())return false;
+        if(!active_||failed_)return false;
+        // Check the command queue once per DMA submission (256 frames),
+        // including short-write retries, instead of entering it per sample.
+        if(pending_.full()&&(interrupted()||!queueBlock()))return false;
         MakeSampleStereo16(sample);
-        if(fadeIn.exchange(false))ramp_=0;
+        if(fadeIn){ramp_=0;fadeIn=false;}
         if(ramp_<256)ramp_++;
         // Duplicate mono into the two I2S slots; ES8311 receives native rate.
         // Conservative fixed quarter-scale gain, with a 256-sample fade-in.
@@ -316,7 +330,9 @@ void decoderTask(void*) {
     for(;;) {
         if(xQueueReceive(commands,&job,portMAX_DELAY)!=pdTRUE)continue;
         testing=false;labStream=job.lab;
-        if(job.stop){state=State::Stopped;continue;}
+        state=job.stop?State::Stopped:State::Connecting;
+        acknowledged.store(job.serial);
+        if(job.stop)continue;
         if(!job.test)toneStage=0;
         underruns=0;reconnects=0;received=0;blocks=0;minimum=BUFFER_CAPACITY;maxGap=0;
         pcmFrames=0;pcmMaxGap=0;pcmQueueDry=0;pcmRate=0;
@@ -424,10 +440,16 @@ bool begin() {
     }
     initialized=true;return true;
 }
+static bool submit(Command& job){
+    job.serial=submitted+1;
+    if(xQueueOverwrite(commands,&job)!=pdTRUE)return false;
+    submitted=job.serial;
+    return true;
+}
 bool play(const char* url,unsigned hint) {
     if(!initialized||!validStreamUrl(url))return false;
     Command job={};job.routes.add(url);job.bitrateHint=hint<32?32:hint>320?320:hint;
-    return xQueueOverwrite(commands,&job)==pdTRUE;
+    return submit(job);
 }
 bool playStation(unsigned index) {
     if(!initialized||index>=catalog::count())return false;
@@ -435,24 +457,25 @@ bool playStation(unsigned index) {
     Command job={};strcpy(job.uuid,station.id);job.bitrateHint=station.bitrate;
     for(unsigned i=0;i<station.routeCount;i++)job.routes.add(station.urls[i]);
     if(!job.routes.count)return false;
-    return xQueueOverwrite(commands,&job)==pdTRUE;
+    return submit(job);
 }
 void setEconomy(bool enabled){economyMode=enabled;}
 bool testTone(){
     if(!initialized)return false;
     Command cmd={};cmd.test=true;
     toneStage=1;
-    if(xQueueOverwrite(commands,&cmd)!=pdTRUE){toneStage=4;return false;}
+    if(!submit(cmd)){toneStage=4;return false;}
     return true;
 }
 bool testStream(const char* url){
     if(!initialized||!validStreamUrl(url))return false;
     Command cmd={};cmd.routes.add(url);cmd.bitrateHint=128;cmd.lab=true;
-    return xQueueOverwrite(commands,&cmd)==pdTRUE;
+    return submit(cmd);
 }
-void stop(){if(commands){Command cmd={};cmd.stop=true;xQueueOverwrite(commands,&cmd);}}
+void stop(){if(commands){Command cmd={};cmd.stop=true;submit(cmd);}}
 Stats stats() {
-    return {state.load(),(uint32_t)ring.size(),underruns.load(),reconnects.load(),
+    const bool pending=acknowledged.load()!=submitted;
+    return {pending?State::Connecting:state.load(),(uint32_t)ring.size(),underruns.load(),reconnects.load(),
             received.load(),blocks.load(),minimum.load(),maxGap.load(),bitrate.load(),errorCode.load(),routeIndex.load(),routeCount.load(),
             pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load()};
 }

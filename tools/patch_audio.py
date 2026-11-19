@@ -1,6 +1,8 @@
-"""Reproducible, version-checked Helix memory patch, before library compilation."""
+"""Prepare preset data and apply the version-checked Helix memory patch before building."""
 from pathlib import Path
+import runpy
 Import("env")
+runpy.run_path(str(Path(env.subst("$PROJECT_DIR"))/"tools/preset_banks.py"), run_name="__main__")
 root=Path(env.subst("$PROJECT_LIBDEPS_DIR"))/env.subst("$PIOENV")/"ESP8266Audio"/"src"/"libhelix-aac"
 for name,old,new in [
     ("aaccommon.h", "#ifndef ESP8266\n  #define AAC_ENABLE_SBR 1", "#if !defined(ESP8266) && !defined(ROAMER_AAC_NO_SBR)\n  #define AAC_ENABLE_SBR 1"),

@@ -8,3 +8,5 @@ sdkconfig.*
 !sdkconfig.defaults
 
 assets/.directory-progress.json
+
+/include/preset_banks.inc

@@ -76,28 +76,43 @@ class StarvationGate {
 public:
     enum Result {Ready,Wait,EnterRecovery,Resumed};
     explicit StarvationGate(uint32_t now,size_t capacity=BUFFER_CAPACITY):started_(now),capacity_(capacity){}
-    void reset(uint32_t now){started_=now;recovering_=below_=false;}
-    Result poll(size_t bytes,bool finished,unsigned kbps,uint32_t now) {
+    void reset(uint32_t now){started_=now;recovering_=below_=false;watchRate_=0;}
+    Result poll(size_t bytes,bool finished,unsigned kbps,uint32_t now,
+                uint32_t pcmFrames=0,unsigned sampleRate=0) {
         if(finished)return Ready;
         if(recovering_) {
             if(bytes>=BufferPolicy::target(kbps,true,capacity_)){
-                recovering_=below_=false;return Resumed;
+                recovering_=below_=false;watchRate_=0;return Resumed;
             }
             return Wait;
         }
-        // A normal packet boundary must not immediately stop a live decoder.
-        // Keep a short grace, then recover once instead of repeatedly dry-reading.
-        size_t low=BufferPolicy::bytesForMs(kbps,64);
-        if(low>capacity_/4)low=capacity_/4;
-        if(bytes>=low){below_=false;return Ready;}
+        // A small but steadily replenished queue still feeds the decoder.
+        // Start the grace timer only when a read actually has nothing to take.
+        // A trickle may never stay empty for 30 ms yet deliver too little
+        // PCM to sustain the hardware clock. Measure output only while the
+        // input stays low; isolated short reads do not force a refill.
+        if(bytes>=BufferPolicy::bytesForMs(kbps,64)||!sampleRate){
+            watchRate_=0;
+        }else if(watchRate_!=sampleRate){
+            watchRate_=sampleRate;watchStart_=now;watchFrames_=pcmFrames;
+        }else if(uint32_t(now-watchStart_)>=1000){
+            uint32_t elapsed=now-watchStart_,produced=pcmFrames-watchFrames_;
+            if(uint64_t(produced)*1000 < uint64_t(sampleRate)*elapsed*9/10){
+                recovering_=true;return EnterRecovery;
+            }
+            watchStart_=now;watchFrames_=pcmFrames;
+        }
+        if(bytes){below_=false;return Ready;}
         if(!below_){started_=now;below_=true;}
         if(uint32_t(now-started_)>=BufferPolicy::graceMs){
             recovering_=true;return EnterRecovery;
         }
-        return bytes?Ready:Wait;
+        return Wait;
     }
     bool recovering() const {return recovering_;}
 private:
+    uint32_t watchStart_=0,watchFrames_=0;
+    unsigned watchRate_=0;
     uint32_t started_;
     size_t capacity_;
     bool recovering_=false,below_=false;

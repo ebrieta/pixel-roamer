@@ -2,7 +2,32 @@
 
 M5Stack Cardputer ADV 全球电台探索与播放原型。
 
-## 当前状态 · 2026-10-22
+## v0.17 · Cardputer ADV 试听版
+
+[下载 Launcher 应用镜像](firmware/PixelRoamer-v0.17-Cardputer-Adv.bin) · [SHA-256](firmware/SHA256SUMS)
+
+按 **C** 打开台表。左右切换分类，上下或 N/P 浏览候选台，Enter 收听。浏览时当前节目继续播放。Space 可以切换到候选台，在同一台再次按下会停止；S 可以随时停止。F 收藏，C 返回地图。地球视图下 Enter 仍用于选中准星附近的台。
+
+| 内置台组 | 数量 | 示例 |
+| --- | ---: | --- |
+| Originals | 12 | Groove Salad、Deutschlandfunk |
+| Classical | 6 | J.S. Bach、KBACH、Bru Zane |
+| Chinese | 6 | 上海 1940s、YES 933、FRED Mandarin |
+| Jazz | 6 | Swiss Jazz、Fusion Jazz |
+| Ambient / Electro | 6 | Ambient Art、Bloop London |
+| Rock / Indie | 6 | KEXP、1055 Rock |
+| Folk / World | 6 | BR Heimat、WDVX |
+| News / Talk | 6 | BBC World Service、WNYC FM |
+
+54 个预设可离线浏览，播放需要联网。新增 42 台来自仓库内 Radio Browser 快照，目录标注码率为 32–128 kbps 筛选区间内的 MP3。实时可达性取决于广播方和收听网络。固件按台组读取 Flash，只把当前页交给地图。停止播放后，B/V 仍可联网获取地区台和下一页。浏览器预览也可选台组，准星自动切台默认关闭。
+
+音频端修复了连续小包供应时的误缓冲。旧版在缓冲低于低水位 30 ms 后就暂停；新版检测实际读空，也会在低水位持续一秒且 PCM 交付低于播放速度的 90% 时重新缓冲。解码任务每个 256 帧块检查一次切台命令。默认先连已存地址，直连失败后可刷新同台线路。播放状态更新只重绘右侧面板。
+
+构建命令为 `pio run -e cardputer_adv_net`。台组清单在 `assets/preset-banks.json`，PlatformIO 构建时自动生成台表，单独运行原生 C++ 测试前先执行 `python3 tools/preset_banks.py`。运行 `python3 tools/preview_server.py` 会在本机生成并提供新版预览。需要双击打开的离线页面时，运行 `python3 tools/build_preview.py --html-only` 即可从随附的 WASM 生成。
+
+主机回归覆盖连续小包、真实断流、持续供给不足、AAC 短读和 PCM 背压。实机连续收听仍待验证。对比两个版本时，可在同一 Wi-Fi、同一电台、相同 ECO 设置下各听十分钟，记录 D 页的 NET REBUF、MAX GAP 和听到的停顿。
+
+## v0.16 归档 · 2026-10-22
 
 - 当前归档版本：v0.16 播放优化版。
 - 用户最新实机反馈：仍有卡顿，连续播放问题尚未解决。
