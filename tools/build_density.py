@@ -45,9 +45,15 @@ def build(stations):
             countries.setdefault(cc, []).append((lon, lat))
     regions = list(CITY_ANCHORS)
     for cc, points in sorted(countries.items()):
-        vectors = [unit_vector(*point) for point in points]
-        center = [sum(v[i] for v in vectors) for i in range(3)]
-        best = max(range(len(points)), key=lambda n: sum(a*b for a, b in zip(vectors[n], center)))
+        # A single point wins outright. Two unit vectors tie by symmetry.
+        best = 0
+        if len(points) > 2:
+            vectors = [unit_vector(*point) for point in points]
+            center = tuple(math.fsum(axis)/len(points) for axis in zip(*vectors))
+            # Round the bounded scores so libm noise cannot decide symmetric
+            # ties. max() keeps the first catalog entry when scores tie.
+            best = max(range(len(points)), key=lambda n: round(
+                math.fsum(a*b for a, b in zip(vectors[n], center)), 12))
         regions.append((cc, *points[best]))
     return bins, regions
 
