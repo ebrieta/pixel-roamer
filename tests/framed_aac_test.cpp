@@ -34,10 +34,14 @@ int main(int argc,char** argv){
     radio::AdtsHeader h;unsigned start=0;
     while(start+7<bytes.size()&&!radio::adtsHeader(bytes.data(),bytes.size(),start,h))start++;
     bytes.erase(bytes.begin(),bytes.begin()+start);
+    // Insert junk and ID3v2 at a real frame boundary, after decoding begins.
+    assert(radio::adtsHeader(bytes.data(),bytes.size(),0,h)&&h.length<bytes.size());
+    auto tagged=bytes;
+    tagged.insert(tagged.begin()+h.length,{0x01,0xff,0x7e,'I','D','3',4,0,0,0,0,0,3,0xff,0xf1,0x50});
     std::vector<int16_t> baseline;
     for(unsigned chunk:{4096,1,7,23,512}){
         alignas(8) uint8_t arena[32768];
-        radio::FramedAAC decoder(arena,sizeof(arena));Memory source(bytes,chunk);Sink sink(chunk!=4096);
+        radio::FramedAAC decoder(arena,sizeof(arena));Memory source(chunk==4096?bytes:tagged,chunk);Sink sink(chunk!=4096);
         assert(decoder.begin(&source,&sink));unsigned calls=0;
         while(decoder.loop())assert(++calls<1000000);
         decoder.stop();assert(!sink.samples.empty());
@@ -46,5 +50,5 @@ int main(int argc,char** argv){
     alignas(8) uint8_t arena[32768];radio::FramedAAC decoder(arena,sizeof(arena));
     Memory source(bytes,1);Sink failed(false);failed.accept=false;
     assert(!decoder.begin(&source,&failed));
-    printf("PASS framed AAC: %zu stereo samples identical with 1/7/23/512-byte reads and output backpressure; begin failure propagated\n",baseline.size()/2);
+    printf("PASS framed AAC: %zu stereo samples identical after junk/ID3 resync with 1/7/23/512-byte reads and output backpressure; begin failure propagated\n",baseline.size()/2);
 }

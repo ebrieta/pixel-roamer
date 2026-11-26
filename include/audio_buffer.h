@@ -50,7 +50,7 @@ public:
 struct BufferPolicy {
     static constexpr unsigned graceMs=30;
     static constexpr unsigned startupMs=2500;
-    static constexpr unsigned recoveryMs=3000;
+    static constexpr unsigned recoveryMs=5000;
     static constexpr unsigned renderGuardMs=700;
     static size_t bytesForMs(unsigned kbps,unsigned ms) {
         if(kbps<32)kbps=32;
@@ -59,12 +59,11 @@ struct BufferPolicy {
     }
     static size_t target(unsigned kbps,bool recovery,size_t capacity=BUFFER_CAPACITY) {
         size_t n=bytesForMs(kbps,recovery?recoveryMs:startupMs);
-        // Low-rate streams use the available memory for additional coverage,
-        // rather than resuming with only 18 KiB for a 48 kbps stream.
-        size_t floor=recovery?56*1024:48*1024;
+        // Recovery leaves time for a live-rate refill within the 12 s deadline.
+        size_t floor=recovery?16*1024:48*1024;
         if(n<floor)n=floor;
         // Leave space for an in-flight network read; high rates cannot
-        // reserve 3 s in 64 KiB, so actual coverage is explicitly bounded.
+        // reserve 5 s in 64 KiB, so actual coverage is explicitly bounded.
         return n>capacity*7/8?capacity*7/8:n;
     }
     static size_t renderGuard(unsigned kbps) {

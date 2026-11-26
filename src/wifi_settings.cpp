@@ -1,4 +1,7 @@
 #include "wifi_settings.h"
+#include "network_clock.h"
+#include <time.h>
+#include <atomic>
 #include "wifi_validation.h"
 #include <M5Cardputer.h>
 #include <Preferences.h>
@@ -12,6 +15,7 @@ String ssid,password,inputSsid,inputPassword;
 bool known=false,editing=false,redraw=true;
 bool previousChars[128]={},previousEnter=false,previousDelete=false,previousTab=false;
 unsigned field=0;
+std::atomic<bool> clockSyncStarted{false};
 uint32_t connectingSince=0;
 const char* error="";
 
@@ -39,9 +43,24 @@ void begin(const char* defaultSsid,const char* defaultPassword) {
         WiFi.begin();connectingSince=millis();
     }
 }
+static void startClockSync(){
+    if(WiFi.status()==WL_CONNECTED&&!clockSyncStarted.exchange(true))
+        configTime(0,0,"pool.ntp.org","time.cloudflare.com");
+}
+bool ensureClockSynced(uint32_t timeoutMs,CancelCheck cancelled){
+    if(cancelled&&cancelled())return false;
+    startClockSync();
+    const uint32_t started=millis();
+    while(!(cancelled&&cancelled())){
+        if(time(nullptr)>=1700000000)return true;
+        if(WiFi.status()!=WL_CONNECTED||millis()-started>=timeoutMs)return false;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return false;
+}
 bool configured(){return known;}
 Status status(){
-    if(WiFi.status()==WL_CONNECTED)return Connected;
+    if(WiFi.status()==WL_CONNECTED){startClockSync();return Connected;}
     if(!known)return NeedsSetup;
     if(WiFi.status()==WL_CONNECT_FAILED||WiFi.status()==WL_NO_SSID_AVAIL||
        millis()-connectingSince>=25000)return Failed;

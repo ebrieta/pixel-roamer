@@ -8,6 +8,8 @@
 #include "route_health.h"
 #include "economy_routes.h"
 #include "framed_aac.h"
+#include "http_client_read.h"
+#include "network_clock.h"
 #include <new>
 #include <type_traits>
 #include <driver/i2s.h>
@@ -19,8 +21,6 @@
 #include <AudioOutput.h>
 #include <AudioGeneratorMP3.h>
 #include <esp_http_client.h>
-#include <errno.h>
-#include <time.h>
 #include <strings.h>
 // Arduino 2.x ships a different esp_crt_bundle.h that shadows the IDF header.
 // Use the documented IDF API and its embedded default CA bundle.
@@ -31,7 +31,7 @@ namespace {
 using namespace roamer_audio;
 SpscBuffer<BUFFER_CAPACITY> ring;
 std::atomic<State> state{State::Demo};
-std::atomic<bool> cancel{true},netIdle{true},netDone{true},headersReady{false};
+std::atomic<bool> cancel{true},netIdle{true},netDone{true},headersReady{false},decoderBusy{false};
 std::atomic<uint32_t> underruns{0},reconnects{0},received{0},blocks{0};
 std::atomic<uint32_t> minimum{BUFFER_CAPACITY},maxGap{0};
 std::atomic<uint32_t> pcmFrames{0},pcmMaxGap{0},pcmQueueDry{0};
@@ -54,7 +54,7 @@ void updateMinimum(uint32_t n) {
     uint32_t old=minimum.load();
     while(n<old&&!minimum.compare_exchange_weak(old,n)){}
 }
-struct Headers {uint32_t metaint=0;bool invalidType=false;};
+struct Headers {uint32_t metaint=0;bool invalidType=false,validLocation=false;};
 esp_err_t onHttp(esp_http_client_event_t* event) {
     if(event->event_id!=HTTP_EVENT_ON_HEADER)return ESP_OK;
     auto& h=*static_cast<Headers*>(event->user_data);
@@ -72,28 +72,43 @@ esp_err_t onHttp(esp_http_client_event_t* event) {
         h.invalidType=h.invalidType||(strncasecmp(type,"audio/mpeg",10)&&strncasecmp(type,"audio/mp3",9)
             &&strncasecmp(type,"audio/aac",9)&&strncasecmp(type,"application/octet-stream",24));
     }
+    if(!strcasecmp(event->header_key,"Location")){
+        const char* url=event->header_value;
+        // IDF's reconstructed URL omits user info and the query.
+        if(url[0]=='/'&&url[1]!='/'){
+            h.validLocation=strlen(url)<=383;
+            for(const char* p=url;*p&&h.validLocation;p++)if((unsigned char)*p<=32)h.validLocation=false;
+        } else h.validLocation=validStreamUrl(url);
+    }
     return ESP_OK;
 }
 void networkTask(void*) {
-    Command job;
-    SourceRoutes cached;char cachedId[37]={};uint32_t cachedAt=0;
+    static Command job;
+    static SourceRoutes cached,routes;
+    unsigned cachedBitrate=0;
+    static uint8_t input[512],audio[sizeof(input)];
+    char cachedId[37]={};uint32_t cachedAt=0;
     for(;;) {
         if(xQueueReceive(jobs,&job,portMAX_DELAY)!=pdTRUE)continue;
-        SourceRoutes routes=job.routes;
+        routes=job.routes;
         if(job.uuid[0]) {
             if(strcmp(cachedId,job.uuid)||millis()-cachedAt>300000){
                 unsigned hint=job.bitrateHint;
-                resolveStation(job.uuid,routes,hint);bitrate=hint;
-                cached=routes;strcpy(cachedId,job.uuid);cachedAt=millis();
-            } else routes=cached;
+                if(resolveStation(job.uuid,routes,hint,interrupted)){
+                    cached=routes;cachedBitrate=hint;strcpy(cachedId,job.uuid);cachedAt=millis();
+                }
+                bitrate=hint;
+            } else {routes=cached;bitrate=cachedBitrate;}
         }
+        if(interrupted()){netDone=true;netIdle=true;continue;}
         if(economyMode.load())preferEconomy(job.uuid,routes);
         if(routes.count&&routes.hints[job.attempt%routes.count])bitrate=routes.hints[job.attempt%routes.count];
         const char* sourceUrl=routes.at(job.attempt);
+        bool usedHttps=isHttps(sourceUrl);
         routeIndex=routes.count?job.attempt%routes.count+1:0;routeCount=routes.count;
         Headers headers;streamProbe.reset();bool verified=false;
         esp_http_client_config_t cfg={};
-        cfg.url=sourceUrl;cfg.timeout_ms=10000;cfg.buffer_size=2048;cfg.buffer_size_tx=512;
+        cfg.url=sourceUrl;cfg.timeout_ms=10000;cfg.disable_auto_redirect=true;cfg.buffer_size=2048;cfg.buffer_size_tx=512;
         cfg.event_handler=onHttp;cfg.user_data=&headers;
         cfg.crt_bundle_attach=esp_crt_bundle_attach;
         cfg.keep_alive_enable=true;
@@ -103,59 +118,68 @@ void networkTask(void*) {
             esp_http_client_set_header(client,"Icy-MetaData","0");
             esp_http_client_set_header(client,"Accept","audio/mpeg, audio/aac, audio/aacp, application/octet-stream");
             esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.3");
-            for(int redirect=0;redirect<4&&!cancel.load();redirect++) {
+            for(int redirect=0;redirect<4&&!interrupted();redirect++) {
+                if(usedHttps&&!network::ensureClockSynced(10000,interrupted)){
+                    if(!interrupted())errorCode=-11;
+                    break;
+                }
                 headers=Headers{};
                 int result=esp_http_client_open(client,0);
                 if(result!=ESP_OK){errorCode=result;break;}
                 opened=true;
+                if(interrupted())break;
                 if(esp_http_client_fetch_headers(client)<0){errorCode=-2;break;}
+                if(interrupted())break;
                 int code=esp_http_client_get_status_code(client);
                 if(code==200) {
                     if(headers.invalidType){errorCode=-3;break;}
-                    esp_http_client_set_timeout_ms(client,100);
+                    esp_http_client_set_timeout_ms(client,450);
                     headersReady=true;
                     IcyStripper stripper;stripper.reset(headers.metaint);
-                    uint8_t input[1024],audio[1024];
                     uint32_t lastByte=millis();
-                    while(!cancel.load()) {
+                    while(!interrupted()) {
                         size_t free=ring.free();
-                        if(!free) {vTaskDelay(pdMS_TO_TICKS(2));lastByte=millis();continue;}
+                        if(!free||(free<256&&ring.size()>8192)){
+                            vTaskDelay(pdMS_TO_TICKS(5));lastByte=millis();continue;
+                        }
                         int want=(int)(free>sizeof(input)?sizeof(input):free);
                         int n=esp_http_client_read(client,(char*)input,want);
-                        if(n>0) {
-                            uint32_t gap=millis()-lastByte;lastByte=millis();
-                            if(gap>maxGap.load())maxGap=gap;
-                            size_t clean=stripper.process(input,(size_t)n,audio);
-                            if(cancel.load())break;
-                            // Consumer only frees space: free observed above is a lower bound.
-                            const uint8_t* payload=audio;size_t payloadSize=clean;
-                            if(!verified){
-                                int verdict=streamProbe.feed(audio,clean);
-                                if(verdict<0){errorCode=-16;break;}
-                                if(!verdict)continue;
-                                verified=true;payload=streamProbe.data();payloadSize=streamProbe.size();bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
-                                if(aacFormat.load()&&routes.count&&routes.hints[job.attempt%routes.count])bitrate=routes.hints[job.attempt%routes.count];
-                            }
-                            size_t written=ring.write(payload,payloadSize);
-                            if(written!=payloadSize){errorCode=-4;break;}
-                            received.fetch_add((uint32_t)payloadSize);
-                        } else {
-                            if(esp_http_client_is_complete_data_received(client))break;
-                            int e=esp_http_client_get_errno(client);
-                            if(n<0&&e!=EAGAIN&&e!=EWOULDBLOCK&&e!=ETIMEDOUT) {
-                                errorCode=e?e:-5;break;
+                        if(interrupted())break;
+                        if(n<=0){
+                            auto result=httpClientReadResult(client,n);
+                            if(result.kind!=HttpRead::Timeout){
+                                if(result.error)errorCode=result.error;
+                                break;
                             }
                             if(millis()-lastByte>12000){errorCode=-6;break;}
-                            vTaskDelay(pdMS_TO_TICKS(5));
+                            vTaskDelay(pdMS_TO_TICKS(5));continue;
                         }
+                        uint32_t now=millis(),gap=now-lastByte;lastByte=now;
+                        if(gap>maxGap.load())maxGap=gap;
+                        size_t clean=stripper.process(input,(size_t)n,audio),consumed=0;
+                        if(!verified){
+                            int verdict=streamProbe.feed(audio,clean,consumed);
+                            if(verdict<0){errorCode=-16;break;}
+                            if(!verdict)continue;
+                            verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
+                            if(aacFormat.load()&&routes.count&&routes.hints[job.attempt%routes.count])bitrate=routes.hints[job.attempt%routes.count];
+                            size_t buffered=streamProbe.size();
+                            if(ring.write(streamProbe.data(),buffered)!=buffered){errorCode=-4;break;}
+                            received.fetch_add((uint32_t)buffered);
+                        }
+                        // Once verified, the consumer can only increase free space.
+                        size_t tail=clean-consumed;
+                        if(tail&&ring.write(audio+consumed,tail)!=tail){errorCode=-4;break;}
+                        received.fetch_add((uint32_t)tail);
                     }
                     break;
                 }
                 if(code<300||code>399){errorCode=code;break;}
-                if(redirect==3||esp_http_client_set_redirection(client)!=ESP_OK){errorCode=-7;break;}
-                char next[384]={};
-                esp_http_client_get_url(client,next,sizeof(next));
-                if(!strncmp(sourceUrl,"https://",8)&&strncmp(next,"https://",8)){errorCode=-8;break;}
+                if(redirect==3||!headers.validLocation||esp_http_client_set_redirection(client)!=ESP_OK){errorCode=-7;break;}
+                char next[385]={}; // Detect truncation past the 383-byte route limit.
+                if(esp_http_client_get_url(client,next,sizeof(next))!=ESP_OK){errorCode=-7;break;}
+                int redirectError=checkStreamRedirect(next,usedHttps);
+                if(redirectError){errorCode=redirectError;break;}
                 esp_http_client_close(client);opened=false;
             }
             if(opened)esp_http_client_close(client);
@@ -314,9 +338,16 @@ bool waitInterruptible(uint32_t duration) {
 void decoderTask(void*) {
     Command job;
     for(;;) {
-        if(xQueueReceive(commands,&job,portMAX_DELAY)!=pdTRUE)continue;
+        decoderBusy=false;
+        // Publish activity before removing the pending command from the queue.
+        if(xQueuePeek(commands,&job,portMAX_DELAY)!=pdTRUE)continue;
+        decoderBusy=true;
+        if(xQueueReceive(commands,&job,0)!=pdTRUE)continue;
         testing=false;labStream=job.lab;
-        if(job.stop){state=State::Stopped;continue;}
+        if(job.stop){
+            if(!uxQueueMessagesWaiting(commands))state=State::Stopped;
+            continue;
+        }
         if(!job.test)toneStage=0;
         underruns=0;reconnects=0;received=0;blocks=0;minimum=BUFFER_CAPACITY;maxGap=0;
         pcmFrames=0;pcmMaxGap=0;pcmQueueDry=0;pcmRate=0;
@@ -336,7 +367,8 @@ void decoderTask(void*) {
             }
             bool failed=output.failed()||errorCode.load()!=0;
             bool aborted=interrupted();
-            output.stop();cancel=true;testing=false;toneStage=failed?4:aborted?5:3;state=failed?State::Error:State::Stopped;
+            output.stop();cancel=true;testing=false;toneStage=failed?4:aborted?5:3;
+            if(!uxQueueMessagesWaiting(commands))state=failed?State::Error:State::Stopped;
             continue;
         }
         unsigned attempt=0,consecutiveFailures=0;
@@ -350,39 +382,37 @@ void decoderTask(void*) {
             if(uxQueueMessagesWaiting(commands))break;
             if(WiFi.status()!=WL_CONNECTED){errorCode=-10;state=State::Retry;}
             else {
-                if((job.uuid[0]||!strncmp(job.routes.at(0),"https://",8))&&time(nullptr)<1700000000) {
-                    configTime(0,0,"pool.ntp.org","time.cloudflare.com");
-                    uint32_t clockStart=millis();
-                    while(time(nullptr)<1700000000&&!uxQueueMessagesWaiting(commands)&&millis()-clockStart<10000)
-                        vTaskDelay(pdMS_TO_TICKS(50));
-                    if(uxQueueMessagesWaiting(commands))break;
-                    if(time(nullptr)<1700000000&&!strncmp(job.routes.at(0),"https://",8)){errorCode=-11;state=State::Error;break;}
-                }
                 ring.reset();source.reset();job.attempt=attempt;
                 bitrate=job.bitrateHint;aacFormat=false;errorCode=0;headersReady=false;
                 netDone=false;netIdle=false;cancel=false;
                 if(xQueueSend(jobs,&job,0)!=pdTRUE){netDone=true;netIdle=true;errorCode=-12;}
-                uint32_t prebufferStart=millis();
-                while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&
-                      ring.size()<BufferPolicy::target(bitrate.load(),false)&&
-                      millis()-prebufferStart<30000) {
-                    if(headersReady.load())state=State::Prebuffer;
+                uint32_t phaseStarted=millis();
+                while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&!headersReady.load()&&
+                      millis()-phaseStarted<45000)
                     vTaskDelay(pdMS_TO_TICKS(10));
+                if(headersReady.load()&&!uxQueueMessagesWaiting(commands)){
+                    state=State::Prebuffer;phaseStarted=millis();
+                    while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&
+                          ring.size()<BufferPolicy::target(bitrate.load(),false)&&millis()-phaseStarted<30000)
+                        vTaskDelay(pdMS_TO_TICKS(10));
                 }
                 bool ready=!uxQueueMessagesWaiting(commands)&&ring.size()>=BufferPolicy::target(bitrate.load(),false);
-                if(!ready&&!netDone.load()&&!uxQueueMessagesWaiting(commands))errorCode=-13;
+                if(!ready&&!netDone.load()&&!uxQueueMessagesWaiting(commands))
+                    errorCode=headersReady.load()?-13:-2;
                 uint32_t before=pcmFrames.load();
-                bool decoderAttempted=false;
+                bool decoderAttempted=false,played=false;
+                uint32_t playingSince=0,playingMs=0;
                 if(ready) {
                     decoderAttempted=true;
                     createDecoder(aacFormat.load());
                     if(decoder->begin(&source,&output)) {
-                        state=State::Playing;
+                        played=true;playingSince=millis();state=State::Playing;
                         while(decoder->isRunning()&&!output.failed()&&!uxQueueMessagesWaiting(commands)) {
                             if(!decoder->loop())break;
                             // i2s_write supplies hardware-clocked backpressure.
                             taskYIELD();
                         }
+                        playingMs=millis()-playingSince;
                     } else {if(!errorCode.load())errorCode=-14;fatal=true;}
                 }
                 // Stop producer, join it, then and only then reset the SPSC buffer.
@@ -392,18 +422,21 @@ void decoderTask(void*) {
                 output.stop();
                 while(!netIdle.load())vTaskDelay(pdMS_TO_TICKS(5));
                 ring.reset();
-                if(pcmFrames.load()-before>pcmRate.load()*45u){consecutiveFailures=0;acquisitionStarted=millis();}
-                else consecutiveFailures++;
+                unsigned rate=pcmRate.load();
+                if(played&&rate&&pcmFrames.load()-before>=rate*10u){
+                    consecutiveFailures=0;acquisitionStarted=millis();
+                } else {
+                    acquisitionStarted+=playingMs;consecutiveFailures++;
+                }
                 unsigned routesAvailable=routeCount.load();if(!routesAvailable)routesAvailable=job.routes.count;
-                if(consecutiveFailures>=routesAvailable*2||millis()-acquisitionStarted>60000)fatal=true;
+                if(consecutiveFailures>=routesAvailable*2)fatal=true;
             }
             if(uxQueueMessagesWaiting(commands))break;
-            if(fatal){state=State::Error;break;}
+            if(fatal||millis()-acquisitionStarted>60000){state=State::Error;break;}
             state=State::Retry;reconnects.fetch_add(1);
             unsigned shift=consecutiveFailures?consecutiveFailures-1:0;if(shift>3)shift=3;attempt++;
             if(!waitInterruptible(1000u<<shift))break;
         }
-        if(uxQueueMessagesWaiting(commands))state=State::Stopped;
     }
 }
 }
@@ -452,9 +485,13 @@ bool testStream(const char* url){
 }
 void stop(){if(commands){Command cmd={};cmd.stop=true;xQueueOverwrite(commands,&cmd);}}
 Stats stats() {
-    return {state.load(),(uint32_t)ring.size(),underruns.load(),reconnects.load(),
+    const bool pendingCommand=commands&&uxQueueMessagesWaiting(commands);
+    const bool idleTasks=!pendingCommand&&!decoderBusy.load()&&netIdle.load();
+    const State current=state.load();
+    const bool idle=idleTasks&&(current==State::Demo||current==State::Stopped||current==State::Error);
+    return {current,(uint32_t)ring.size(),underruns.load(),reconnects.load(),
             received.load(),blocks.load(),minimum.load(),maxGap.load(),bitrate.load(),errorCode.load(),routeIndex.load(),routeCount.load(),
-            pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load()};
+            pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load(),idle};
 }
 bool allowFrame() {
     return toneStage.load()==1||testing.load()||state.load()!=State::Playing||ring.size()>BufferPolicy::renderGuard(bitrate.load());

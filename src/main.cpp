@@ -200,9 +200,9 @@ void loop() {
     if(newlyPressed&(1u<<17)){diagnosticsOpen=!diagnosticsOpen;dirty=true;}
     if(newlyPressed&(1u<<15)){roamer_input(15);dirty=true;}
     if((newlyPressed&((1u<<13)|(1u<<14)))&&!manualMode){
-        auto state=radio::stats().state;
-        // No directory TLS while the audio pipeline is playing or still shutting down.
-        if(!audioRequested&&WiFi.status()==WL_CONNECTED&&(state==radio::State::Stopped||state==radio::State::Demo)){
+        auto s=radio::stats();
+        if(s.idle&&(!audioRequested||s.state==radio::State::Error)&&network::status()==network::Connected){
+            audioRequested=false;
             float lon=roamer_longitude(),lat=roamer_latitude();
             roamer_directory_notice(1);present();
             Serial.println("Loading directory page...");
@@ -243,7 +243,7 @@ void loop() {
         roamer_network_status(currentNetwork);
         if(previousNetwork!=currentNetwork){dirty=true;previousNetwork=currentNetwork;}
         auto s=radio::stats();
-        if(s.state==radio::State::Stopped)audioRequested=false;
+        if(s.idle&&(s.state==radio::State::Stopped||s.state==radio::State::Error))audioRequested=false;
         static uint32_t previousReceived=0,previousFrames=0;
         const uint32_t elapsed=now-lastStats;
         receiveKbps=s.received>=previousReceived?(uint64_t)(s.received-previousReceived)*8/elapsed:0;
@@ -258,9 +258,7 @@ void loop() {
         lastReportedRadioState=(int)s.state;
         lastStats=now;
     }
-    const auto radioState=audioConfigured?radio::stats().state:radio::State::Demo;
-    const bool streamBusy=(audioRequested&&radioState!=radio::State::Error)
-        ||(radioState!=radio::State::Demo&&radioState!=radio::State::Stopped&&radioState!=radio::State::Error);
+    const bool streamBusy=!radio::stats().idle;
     const auto powerState=power::decide(now-lastInteraction,streamBusy||network::status()==network::Connecting);
     if(currentBrightness!=powerState.brightness){
         currentBrightness=powerState.brightness;

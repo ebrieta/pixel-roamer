@@ -1,4 +1,5 @@
 #include "audio_buffer.h"
+#include "recovery_deadline.h"
 #include <algorithm>
 #include <assert.h>
 #include <cstdio>
@@ -62,7 +63,8 @@ void gateTest() {
     assert(gate.poll(57343,false,128,800)==StarvationGate::Wait);
     assert(gate.poll(57344,false,128,900)==StarvationGate::Resumed);
     assert(BufferPolicy::target(48,false)==49152);
-    assert(BufferPolicy::target(48,true)==57344);
+    // A five-second live refill at 48 kbps leaves room for the stall itself.
+    assert(BufferPolicy::target(48,true)==30000);
     StarvationGate shortGap(0);
     assert(shortGap.poll(10,false,128,7)==StarvationGate::Ready);
     assert(!shortGap.recovering());
@@ -78,6 +80,30 @@ void gateTest() {
     assert(packetGap.poll(1100,false,128,29)==StarvationGate::Ready);
     assert(!packetGap.recovering());
     printf("PASS recovery gate: grace, hysteresis, EOF, clock wrap, bounded thresholds\n");
+}
+
+void recoveryDeadlineTest() {
+    for(unsigned kbps:{32,48,64,128,320}){
+        for(unsigned mode:{0,1,2}){
+            StarvationGate gate(0);
+            RecoveryDeadline deadline;
+            bool resumed=false,expired=false;
+            for(uint32_t now=0;now<=13000;now++){
+                unsigned refillMs=now>4000?now-4000:0;
+                // Mode 0 refills at live rate, mode 1 is dead, mode 2 trickles.
+                size_t available=(size_t)refillMs*(mode==0?kbps:mode==1?0:1)/8;
+                auto decision=gate.poll(available,false,kbps,now);
+                if(decision==StarvationGate::EnterRecovery)deadline.start(now);
+                if(decision==StarvationGate::Resumed){
+                    assert(!deadline.expired(now)&&now<=9000);
+                    resumed=true;break;
+                }
+                if(deadline.expired(now)){assert(now==12030);expired=true;break;}
+            }
+            assert(resumed==(mode==0)&&expired==(mode!=0));
+        }
+    }
+    puts("PASS live recovery: 32/48/64/128/320 kbps resume after a 4 s stall; dead and trickling routes expire");
 }
 
 struct Result {unsigned capacity,kbps,stallMs,startupMs,gaps,pausedMs;};
@@ -110,7 +136,7 @@ Result simulate(unsigned kbps,unsigned stallMs,bool jitter=false,unsigned supply
     return {(unsigned)Capacity,kbps,stallMs,startup,gaps,paused};
 }
 int main() {
-    concurrentTest();metadataTest();gateTest();
+    concurrentTest();metadataTest();gateTest();recoveryDeadlineTest();
     auto small=simulate<4096>(128,3000);
     auto normal=simulate<65536>(128,3000);
     auto longGap=simulate<65536>(128,6000);

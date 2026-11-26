@@ -15,6 +15,7 @@ struct Stats {
     unsigned toneStage; // 0=none, 1=queued, 2=running, 3=finished, 4=failed
     bool labStream;
     bool aac;
+    bool idle;
 };
 bool begin();
 bool play(const char* url,unsigned bitrateHint=128);

@@ -32,7 +32,8 @@ public:
             curSample++;validSamples--;
         }
         AdtsHeader header;
-        if(!exact(buff,7)||!adtsHeader(buff,7,0,header)||!exact(buff+7,header.length-7)){
+        if(!readAdtsHeader(buff,header,[this](uint8_t* dest,unsigned size){return exact(dest,size);})
+           ||!exact(buff+7,header.length-7)){
             running=false;return false;
         }
         unsigned char* input=buff;int left=header.length;
