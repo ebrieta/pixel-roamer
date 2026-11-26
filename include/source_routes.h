@@ -24,6 +24,10 @@ inline int checkStreamRedirect(const char* url,bool& usedHttps) {
     return 0;
 }
 
+inline constexpr bool shouldResolveStation(unsigned attempt,unsigned initialRouteCount,bool alreadyResolved){
+    return !alreadyResolved&&attempt>=initialRouteCount;
+}
+
 struct SourceRoutes {
     char urls[3][384]={};unsigned hints[3]={};unsigned count=0;
     bool add(const char* url,unsigned hint=0) {

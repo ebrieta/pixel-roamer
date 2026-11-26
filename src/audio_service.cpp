@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include "audio_buffer.h"
+#include "volume_control.h"
 #include "station_catalog.h"
 #include "directory_resolver.h"
 #include "mp3_probe.h"
@@ -42,8 +43,11 @@ std::atomic<unsigned> bitrate{128};
 std::atomic<bool> aacFormat{false},economyMode{true};
 std::atomic<int> errorCode{0};
 std::atomic<bool> fadeIn{true};
+std::atomic<unsigned> volumeStep{defaultVolume};
+std::atomic<bool> mutedOutput{false};
+static_assert(decltype(volumeStep)::is_always_lock_free&&decltype(mutedOutput)::is_always_lock_free,"PCM controls must be lock-free");
 std::atomic<unsigned> routeIndex{0},routeCount{0};
-struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false;};
+struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false,economy=false;};
 Mp3Probe streamProbe(true);
 QueueHandle_t commands=nullptr,jobs=nullptr;
 TaskHandle_t networkHandle=nullptr,decoderHandle=nullptr;
@@ -84,28 +88,31 @@ esp_err_t onHttp(esp_http_client_event_t* event) {
 }
 void networkTask(void*) {
     static Command job;
-    static SourceRoutes cached,routes;
-    unsigned cachedBitrate=0;
-    static uint8_t input[512],audio[sizeof(input)];
-    char cachedId[37]={};uint32_t cachedAt=0;
+    static SourceRoutes routes;
+    static uint8_t input[1024];
+    bool alreadyResolved=false;
+    unsigned routeBase=0,resolvedBitrate=0;
     for(;;) {
         if(xQueueReceive(jobs,&job,portMAX_DELAY)!=pdTRUE)continue;
-        routes=job.routes;
-        if(job.uuid[0]) {
-            if(strcmp(cachedId,job.uuid)||millis()-cachedAt>300000){
-                unsigned hint=job.bitrateHint;
-                if(resolveStation(job.uuid,routes,hint,interrupted)){
-                    cached=routes;cachedBitrate=hint;strcpy(cachedId,job.uuid);cachedAt=millis();
-                }
-                bitrate=hint;
-            } else {routes=cached;bitrate=cachedBitrate;}
+        if(!job.attempt){routes=job.routes;alreadyResolved=false;routeBase=0;resolvedBitrate=0;}
+        const auto eco=job.economy?economyRoutes(job.uuid):EconomyRoutes{};
+        const unsigned initialCount=job.routes.count+eco.count;
+        if(job.uuid[0]&&shouldResolveStation(job.attempt,initialCount,alreadyResolved)){
+            alreadyResolved=true;
+            unsigned hint=job.bitrateHint;
+            if(resolveStation(job.uuid,routes,hint,interrupted)){
+                routeBase=job.attempt;resolvedBitrate=hint;
+            }
         }
         if(interrupted()){netDone=true;netIdle=true;continue;}
-        if(economyMode.load())preferEconomy(job.uuid,routes);
-        if(routes.count&&routes.hints[job.attempt%routes.count])bitrate=routes.hints[job.attempt%routes.count];
-        const char* sourceUrl=routes.at(job.attempt);
+        const unsigned ecoCount=resolvedBitrate?0:eco.count;
+        const unsigned count=routes.count+ecoCount;
+        const unsigned route=(job.attempt-routeBase)%count;
+        const char* sourceUrl=route<ecoCount?eco.entries[route].url:routes.urls[route-ecoCount];
+        const unsigned routeHint=route<ecoCount?eco.entries[route].bitrate:routes.hints[route-ecoCount];
+        if(routeHint||resolvedBitrate)bitrate=routeHint?routeHint:resolvedBitrate;
         bool usedHttps=isHttps(sourceUrl);
-        routeIndex=routes.count?job.attempt%routes.count+1:0;routeCount=routes.count;
+        routeIndex=route+1;routeCount=count;
         Headers headers;streamProbe.reset();bool verified=false;
         esp_http_client_config_t cfg={};
         cfg.url=sourceUrl;cfg.timeout_ms=10000;cfg.disable_auto_redirect=true;cfg.buffer_size=2048;cfg.buffer_size_tx=512;
@@ -156,20 +163,20 @@ void networkTask(void*) {
                         }
                         uint32_t now=millis(),gap=now-lastByte;lastByte=now;
                         if(gap>maxGap.load())maxGap=gap;
-                        size_t clean=stripper.process(input,(size_t)n,audio),consumed=0;
+                        size_t clean=stripper.process(input,(size_t)n,input),consumed=0;
                         if(!verified){
-                            int verdict=streamProbe.feed(audio,clean,consumed);
+                            int verdict=streamProbe.feed(input,clean,consumed);
                             if(verdict<0){errorCode=-16;break;}
                             if(!verdict)continue;
                             verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
-                            if(aacFormat.load()&&routes.count&&routes.hints[job.attempt%routes.count])bitrate=routes.hints[job.attempt%routes.count];
+                            if(aacFormat.load()&&(routeHint||resolvedBitrate))bitrate=routeHint?routeHint:resolvedBitrate;
                             size_t buffered=streamProbe.size();
                             if(ring.write(streamProbe.data(),buffered)!=buffered){errorCode=-4;break;}
                             received.fetch_add((uint32_t)buffered);
                         }
                         // Once verified, the consumer can only increase free space.
                         size_t tail=clean-consumed;
-                        if(tail&&ring.write(audio+consumed,tail)!=tail){errorCode=-4;break;}
+                        if(tail&&ring.write(input+consumed,tail)!=tail){errorCode=-4;break;}
                         received.fetch_add((uint32_t)tail);
                     }
                     break;
@@ -229,7 +236,7 @@ class PcmOutput:public AudioOutput {
     static constexpr i2s_port_t PORT=I2S_NUM_1;
     PcmPending pending_;
     bool active_=false,failed_=false,sent_=false;
-    unsigned ramp_=0;
+    VolumeSlew volumeSlew_;
     uint32_t lastQueued_=0;
     bool queueBlock() {
         if(pending_.empty())return true;
@@ -254,7 +261,7 @@ class PcmOutput:public AudioOutput {
 public:
     PcmOutput(){hertz=44100;channels=2;SetGain(1);}
     bool begin() override {
-        stop();pending_.reset();failed_=sent_=false;ramp_=0;fadeIn=true;
+        stop();pending_.reset();failed_=sent_=false;volumeSlew_.reset();fadeIn=true;
         // ES8311 setup from M5Unified's Cardputer ADV enable callback (MIT).
         static const uint8_t regs[][2]={{0x00,0x80},{0x01,0xB5},{0x02,0x18},{0x0D,0x01},
             {0x12,0x00},{0x13,0x10},{0x32,0xBF},{0x37,0x08}};
@@ -290,12 +297,10 @@ public:
         if(!active_||failed_||interrupted())return false;
         if(pending_.full()&&!queueBlock())return false;
         MakeSampleStereo16(sample);
-        if(fadeIn.exchange(false))ramp_=0;
-        if(ramp_<256)ramp_++;
-        // Duplicate mono into the two I2S slots; ES8311 receives native rate.
-        // Conservative fixed quarter-scale gain, with a 256-sample fade-in.
-        int32_t mono=((int32_t)sample[0]+sample[1])/2;
-        pending_.push(mono*ramp_/1024);
+        if(fadeIn.load(std::memory_order_relaxed)){fadeIn=false;volumeSlew_.reset();}
+        // Duplicate mono into the two I2S slots at the decoder's native rate.
+        const int16_t mono=(int32_t(sample[0])+sample[1])/2;
+        pending_.push(volumeSlew_.apply(mono,{volume(),muted()}));
         return true;
     }
     void flush() override {
@@ -348,6 +353,7 @@ void decoderTask(void*) {
             if(!uxQueueMessagesWaiting(commands))state=State::Stopped;
             continue;
         }
+        routeIndex=0;routeCount=0;
         if(!job.test)toneStage=0;
         underruns=0;reconnects=0;received=0;blocks=0;minimum=BUFFER_CAPACITY;maxGap=0;
         pcmFrames=0;pcmMaxGap=0;pcmQueueDry=0;pcmRate=0;
@@ -371,6 +377,8 @@ void decoderTask(void*) {
             if(!uxQueueMessagesWaiting(commands))state=failed?State::Error:State::Stopped;
             continue;
         }
+        job.economy=economyMode.load();
+        const unsigned initialRouteCount=job.routes.count+(job.economy?economyRoutes(job.uuid).count:0);
         unsigned attempt=0,consecutiveFailures=0;
         uint32_t acquisitionStarted=millis();
         bool fatal=false;
@@ -386,6 +394,7 @@ void decoderTask(void*) {
                 bitrate=job.bitrateHint;aacFormat=false;errorCode=0;headersReady=false;
                 netDone=false;netIdle=false;cancel=false;
                 if(xQueueSend(jobs,&job,0)!=pdTRUE){netDone=true;netIdle=true;errorCode=-12;}
+                else ++attempt;
                 uint32_t phaseStarted=millis();
                 while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&!headersReady.load()&&
                       millis()-phaseStarted<45000)
@@ -429,12 +438,13 @@ void decoderTask(void*) {
                     acquisitionStarted+=playingMs;consecutiveFailures++;
                 }
                 unsigned routesAvailable=routeCount.load();if(!routesAvailable)routesAvailable=job.routes.count;
-                if(consecutiveFailures>=routesAvailable*2)fatal=true;
+                const unsigned retryLimit=routesAvailable*2;
+                if(consecutiveFailures>=retryLimit&&attempt>initialRouteCount)fatal=true;
             }
             if(uxQueueMessagesWaiting(commands))break;
             if(fatal||millis()-acquisitionStarted>60000){state=State::Error;break;}
             state=State::Retry;reconnects.fetch_add(1);
-            unsigned shift=consecutiveFailures?consecutiveFailures-1:0;if(shift>3)shift=3;attempt++;
+            unsigned shift=consecutiveFailures?consecutiveFailures-1:0;if(shift>3)shift=3;
             if(!waitInterruptible(1000u<<shift))break;
         }
     }
@@ -470,6 +480,10 @@ bool playStation(unsigned index) {
     if(!job.routes.count)return false;
     return xQueueOverwrite(commands,&job)==pdTRUE;
 }
+void setVolume(uint8_t step){volumeStep.store(VolumeSetting::clampStep(step),std::memory_order_relaxed);}
+void setMuted(bool value){mutedOutput.store(value,std::memory_order_relaxed);}
+uint8_t volume(){return volumeStep.load(std::memory_order_relaxed);}
+bool muted(){return mutedOutput.load(std::memory_order_relaxed);}
 void setEconomy(bool enabled){economyMode=enabled;}
 bool testTone(){
     if(!initialized)return false;

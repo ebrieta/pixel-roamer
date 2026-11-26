@@ -112,7 +112,7 @@ public:
         interval_=audioLeft_=interval;metadataLeft_=0;lengthByte_=false;
     }
     size_t process(const uint8_t* input,size_t length,uint8_t* output) {
-        if(!interval_){memcpy(output,input,length);return length;}
+        if(!interval_){if(output!=input)memcpy(output,input,length);return length;}
         size_t used=0;
         for(size_t i=0;i<length;i++) {
             if(metadataLeft_) {
@@ -122,6 +122,7 @@ public:
                 lengthByte_=false;
                 if(!metadataLeft_)audioLeft_=interval_;
             } else {
+                // Every output byte comes from this position or an earlier one.
                 output[used++]=input[i];
                 if(--audioLeft_==0)lengthByte_=true;
             }

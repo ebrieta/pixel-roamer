@@ -1,8 +1,11 @@
 #include "stations_data.h"
+#ifdef ARDUINO
+#include "favorites_store.h"
+#endif
 namespace catalog {
 #ifdef ARDUINO
-extern Station activeStations[12];
-extern unsigned activeCount;
+Station activeStations[favorites::capacity];
+unsigned activeCount=0;
 #endif
 unsigned count(){
 #ifdef ARDUINO

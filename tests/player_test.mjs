@@ -12,7 +12,7 @@ class Element {
   querySelector(name){if(name==='small')return this.small;throw Error(name);}
   replaceChildren(...items){this.children=items;}
 }
-const selectors=['canvas','.status','.source-status','.station-picker','.refresh','.scale','.volume','.catalogue-meta','.location-note','.aim-status','.pin-station','.now-playing','.directory-search','.directory-info','.nearby','.page-prev','.page-next'];
+const selectors=['canvas','.status','.source-status','.station-picker','.refresh','.scale','.volume','.catalogue-meta','.location-note','.aim-status','.pin-station','.now-playing','.directory-search','.directory-info','.nearby','.page-prev','.page-next','.favorites-filter'];
 const elements=Object.fromEntries(selectors.map(s=>[s,new Element()]));elements['.volume'].value='0.25';
 const buttons=Array.from({length:12},(_,i)=>{let e=new Element();e.dataset={action:String(i+1)};return e;});
 const root=new Element();
@@ -39,14 +39,32 @@ const context={document,console,URLSearchParams,Uint8Array,Uint8ClampedArray,Uin
 vm.runInNewContext(readFileSync(new URL('simulator/player.js',base),'utf8'),context);
 const settle=()=>new Promise(resolve=>setTimeout(resolve,35));await settle();
 assert(elements['.aim-status'].textContent.includes('准星'));
+const press=(key,repeat=false)=>root.listeners.keydown({key,repeat,target:{matches:()=>false},preventDefault(){}});
+elements['.favorites-filter'].listeners.click();
+assert(elements['.directory-info'].textContent.includes('暂无收藏'));
 assert.equal(buttons[9].disabled,false);assert.equal(media.length,0,'never autoplay on page load');
 elements['.station-picker'].value=seed.stations[0].id;elements['.station-picker'].listeners.change();
 await buttons[9].listeners.click();await settle();
-assert(media.at(-1).src.endsWith('/stream/'+seed.stations[0].id));assert(elements['.status'].textContent.includes('正在播放'));
+assert(media.at(-1).src.endsWith('/stream/'+seed.stations[0].id));
+const initial=media.at(-1);
+assert.equal(initial.volume,0.25);
+press(']');press(']',true);assert.equal(initial.volume,430/1024);
+press('[');assert.equal(initial.volume,338/1024);
+press('M');press('m',true);assert.equal(initial.muted,true);
+assert.equal(initial.volume,338/1024);assert.equal(media.at(-1),initial);
+press('m');assert.equal(initial.muted,false);
+assert.equal(JSON.parse(stored.get('pixel-roamer-v3')).volumeStep,6);assert(elements['.status'].textContent.includes('正在播放'));
 buttons[4].listeners.click();await settle();
 assert.equal(media.length,2);assert.equal(media[0].src,'');assert(media[1].src.endsWith(seed.stations[1].id));
 buttons[7].listeners.click();const selectedId=seed.stations[1].id;
 assert(JSON.parse(stored.get('pixel-roamer-v3')).savedIds.includes(selectedId));
+elements['.favorites-filter'].listeners.click();
+assert.equal(elements['.favorites-filter'].attributes['aria-pressed'],'true');
+assert.deepEqual(elements['.station-picker'].children.map(option=>option.value),[selectedId]);
+assert.equal(media.length,2,'favorites view keeps the current stream alive');
+elements['.favorites-filter'].listeners.click();await settle();
+assert.equal(elements['.favorites-filter'].attributes['aria-pressed'],'false');
+assert.equal(elements['.station-picker'].children.length,seed.stations.length);
 await elements['.refresh'].listeners.click();assert.equal(refreshes,0,'do not refresh the directory while playing');
 buttons[9].listeners.click();assert.equal(media.at(-1).src,'');
 await elements['.refresh'].listeners.click();await settle();
@@ -68,4 +86,4 @@ const dwell=[...timers.values()].find(t=>t.ms===900);assert(dwell);dwell.fn();aw
 assert(media.at(-1).src.endsWith(seed.stations[2].id),'dwell tunes the new candidate');
 buttons[9].listeners.click();assert(elements['.status'].textContent.includes('已停止'));
 assert(elements['.catalogue-meta'].textContent.includes('12000'));
-console.log('PASS player controller: real WASM, no autoplay, station retune, stop, UUID favorites after refresh, bounded retry');
+console.log('PASS player controller: real WASM, no autoplay, station retune, stop, volume and mute, favorites filter and UUIDs after refresh, bounded retry');

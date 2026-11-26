@@ -11,6 +11,9 @@ void roamer_audio_codec(int aac);
 void roamer_directory_notice(int state);
 void roamer_density_set(int cell,int count);
 void roamer_render();
+void roamer_invalidate_scene();
+int roamer_dirty_x(); // Left edge of the region updated by the last render.
+void roamer_volume(int percent,int muted);
 void roamer_catalog_begin(int count);
 void roamer_station_set(int index,const char* name,const char* country,const char* genre,float longitude,float latitude,int hasGeo);
 char* roamer_scratch();

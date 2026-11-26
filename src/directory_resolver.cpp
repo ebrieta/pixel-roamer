@@ -4,7 +4,8 @@
 #include <esp_http_client.h>
 #include "http_client_read.h"
 #include "station_catalog.h"
-#include "directory_density.h"
+#include "favorites_store.h"
+#include "directory_country.h"
 #include <math.h>
 extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
 namespace radio {
@@ -47,14 +48,10 @@ public:
     void flush()override{}
     size_t write(uint8_t)override{return 0;}
 };
-bool validId(const char* id){
-    if(!id||strlen(id)!=36)return false;
-    for(unsigned i=0;i<36;i++)if(!((id[i]>='0'&&id[i]<='9')||(id[i]>='a'&&id[i]<='f')||id[i]=='-'))return false;
-    return true;
-}
+
 }
 bool resolveStation(const char* uuid,SourceRoutes& routes,unsigned& bitrate,network::CancelCheck cancelled) {
-    if(!validId(uuid)||!network::ensureClockSynced(10000,cancelled))return false;
+    if(!favorites::validId(uuid)||!network::ensureClockSynced(10000,cancelled))return false;
     const char* mirrors[]={"de1.api.radio-browser.info","nl1.api.radio-browser.info"};
     for(auto host:mirrors){
         if(cancelled&&cancelled())return false;
@@ -88,52 +85,90 @@ bool resolveStation(const char* uuid,SourceRoutes& routes,unsigned& bitrate,netw
 }
 
 namespace catalog {
-Station activeStations[12];unsigned activeCount=0;
+extern Station activeStations[favorites::capacity];
+extern unsigned activeCount;
 namespace {
 struct StationText {
-    char id[37],name[96],country[3],label[15],urls[2][384];
+    char id[37],name[64],country[16],label[15],genre[15],urls[2][384];
 };
-StationText activeText[12];
-char lastCountry[3]="";unsigned lastOffset=0;
+StationText activeText[favorites::capacity];
+char lastCountry[3]="";
+unsigned currentOffset=0,nextOffset=0,priorCount=0,priorOffsets[8];
 
-void copyName(char (&dest)[96],const char* name){
-    size_t len=strnlen(name,sizeof(dest));
-    if(len==sizeof(dest)){
-        len=sizeof(dest)-1;
-        while(len&&((unsigned char)name[len]&0xc0)==0x80)len--;
+void copyTag(char (&dest)[15],const char* tags){
+    strcpy(dest,"RADIO");
+    while(*tags){
+        const char* end=tags+strcspn(tags,",");
+        while(tags<end&&*tags==' ')++tags;
+        while(end>tags&&end[-1]==' ')--end;
+        bool clean=end>tags;
+        for(const char* p=tags;p<end;++p)if(*p<32||*p>126||*p=='|')clean=false;
+        if(clean){
+            unsigned count=end-tags;
+            if(count>=sizeof(dest))count=sizeof(dest)-1;
+            for(unsigned i=0;i<count;++i){
+                const char c=tags[i];
+                dest[i]=c>='a'&&c<='z'?c-32:c;
+            }
+            dest[count]=0;
+            return;
+        }
+        tags+=strcspn(tags,",");
+        if(*tags)++tags;
     }
-    memcpy(dest,name,len);dest[len]=0;
 }
+
+
 }
-bool explore(float longitude,float latitude,bool nextPage){
+void useSeeds(){activeCount=0;lastCountry[0]=0;priorCount=0;}
+bool addFavorite(const favorites::Record& record){
+    if(activeCount>=favorites::capacity)return false;
+    for(unsigned i=0;i<activeCount;i++)
+        if(favorites::sameId(activeStations[i].id,record.id))return false;
+    auto& text=activeText[activeCount];
+    strcpy(text.id,record.id);
+    strcpy(text.name,record.displayName);
+    strcpy(text.country,record.country);
+    strcpy(text.genre,record.genre);
+    Station station={text.id,text.name,text.name,text.country,text.genre,record.lon,
+                     record.lat,record.hasGeo!=0,record.bitrate,record.routeCount,{}};
+    for(unsigned i=0;i<record.routeCount;++i){
+        strcpy(text.urls[i],record.urls[i]);station.urls[i]=text.urls[i];
+    }
+    activeStations[activeCount++]=station;
+    return true;
+}
+bool explore(float longitude,float latitude,DirectoryPage page){
+    if(page==DirectoryPage::Previous&&!priorCount)return false;
     if(!network::ensureClockSynced(10000))return false;
-    const char* country=nullptr;float best=-2;
-    const float rad=0.01745329252f;
-    for(const auto& region:DIRECTORY_REGIONS){
-        float score=sinf(latitude*rad)*sinf(region.lat*rad)+cosf(latitude*rad)*cosf(region.lat*rad)*cosf((longitude-region.lon)*rad);
-        if(score>best){best=score;country=region.code;}
-    }
+    const bool continuing=page!=DirectoryPage::First&&lastCountry[0];
+    const char* country=continuing?lastCountry:directoryCountry(longitude,latitude);
     if(!country)return false;
-    unsigned offset=nextPage&&!strcmp(lastCountry,country)?lastOffset+12:0;
+    const unsigned offset=page==DirectoryPage::Previous?priorOffsets[priorCount-1]:continuing?nextOffset:0;
+    unsigned consumed=0;
     const char* mirrors[]={"de1.api.radio-browser.info","nl1.api.radio-browser.info"};
     for(auto host:mirrors){
-        char url[300];snprintf(url,sizeof(url),"https://%s/json/stations/search?countrycode=%s&hidebroken=true&bitrateMax=128&limit=12&offset=%u&order=name",host,country,offset);
+        char url[300];snprintf(url,sizeof(url),"https://%s/json/stations/search?countrycode=%s&hidebroken=true&bitrateMax=128&limit=24&offset=%u&order=clickcount&reverse=true",host,country,offset);
         esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=5000;cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
         auto client=esp_http_client_init(&cfg);if(!client)continue;
         esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.4");
-        unsigned n=0;
+        unsigned n=0,raw=0;
         if(esp_http_client_open(client,0)==ESP_OK&&esp_http_client_fetch_headers(client)>=0&&esp_http_client_get_status_code(client)==200){
             DynamicJsonDocument doc(18000);
             StaticJsonDocument<768> filter;auto f=filter[0];
-            for(auto key:{"stationuuid","name","countrycode","codec","lastcheckok","hls","bitrate","url_resolved","url","geo_lat","geo_long"})f[key]=true;
+            for(auto key:{"stationuuid","name","countrycode","codec","lastcheckok","hls","bitrate","url_resolved","url","geo_lat","geo_long","tags"})f[key]=true;
             radio::BoundedHttpStream stream(client);
             auto error=deserializeJson(doc,stream,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(8));
             if(!error&&doc.is<JsonArray>())for(auto item:doc.as<JsonArray>()){
-                if(n>=12)break;
+                if(n>=favorites::capacity)break;
+                ++raw;
                 unsigned br=item["bitrate"]|0u;
                 const char* codec=item["codec"]|"";
                 const char* id=item["stationuuid"]|"";
-                if((strcmp(codec,"MP3")&&strcmp(codec,"AAC")&&strcmp(codec,"AAC+"))||(item["lastcheckok"]|0)!=1||(item["hls"]|0)||br<32||br>192||!radio::validId(id))continue;
+                if((strcmp(codec,"MP3")&&strcmp(codec,"AAC")&&strcmp(codec,"AAC+"))||(item["lastcheckok"]|0)!=1||(item["hls"]|0)||br<32||br>192||!favorites::validId(id))continue;
+                bool duplicate=false;
+                for(unsigned i=0;i<n;++i)if(favorites::sameId(activeStations[i].id,id))duplicate=true;
+                if(duplicate)continue;
                 const char* urls[]={item["url_resolved"]|"",item["url"]|""};
                 const char* name=item["name"]|"RADIO";
                 const char* code=item["countrycode"]|"??";
@@ -146,7 +181,10 @@ bool explore(float longitude,float latitude,bool nextPage){
                 }
                 if(!candidate.routeCount)continue;
                 // JSON parsing has succeeded. Copy only rows that will be published.
-                strcpy(text.id,id);copyName(text.name,name);
+                strcpy(text.id,id);
+                size_t length=strnlen(name,sizeof(text.name)-1);
+                while(length&&((unsigned char)name[length]&0xc0)==0x80)--length;
+                memcpy(text.name,name,length);text.name[length]=0;
                 strcpy(text.country,strlen(code)==2?code:"??");
                 unsigned used=0;
                 for(const unsigned char* p=(const unsigned char*)name;*p&&used<14;p++)
@@ -154,15 +192,31 @@ bool explore(float longitude,float latitude,bool nextPage){
                 text.label[used]=0;
                 if(!used)snprintf(text.label,sizeof(text.label),"%s RADIO",country);
                 candidate.id=text.id;candidate.name=text.name;candidate.displayName=text.label;
-                candidate.country=text.country;candidate.genre="RADIO";candidate.bitrate=br;
+                copyTag(text.genre,item["tags"]|"");
+                candidate.country=text.country;candidate.genre=text.genre;candidate.bitrate=br;
                 candidate.hasGeo=!item["geo_long"].isNull()&&!item["geo_lat"].isNull();
                 candidate.lon=item["geo_long"]|0.f;candidate.lat=item["geo_lat"]|0.f;
+                candidate.hasGeo=candidate.hasGeo&&favorites::validGeo(candidate.lon,candidate.lat);
                 activeStations[n++]=candidate;
             }
         }
         esp_http_client_close(client);esp_http_client_cleanup(client);
-        if(n){activeCount=n;strcpy(lastCountry,country);lastOffset=offset;return true;}
+        if(raw>consumed)consumed=raw;
+        if(n){
+            if(!continuing){strcpy(lastCountry,country);priorCount=0;}
+            else if(page==DirectoryPage::Previous)--priorCount;
+            else {
+                if(priorCount==sizeof(priorOffsets)/sizeof(*priorOffsets)){
+                    memmove(priorOffsets,priorOffsets+1,sizeof(priorOffsets)-sizeof(*priorOffsets));
+                    --priorCount;
+                }
+                priorOffsets[priorCount++]=currentOffset;
+            }
+            activeCount=n;currentOffset=offset;nextOffset=offset+raw;
+            return true;
+        }
     }
+    if(continuing&&page==DirectoryPage::Next)nextOffset=offset+consumed;
     return false; // Keep the prior page, including when the next page is empty.
 }
 }

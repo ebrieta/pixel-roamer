@@ -12,7 +12,10 @@ extern "C" float sinf(float), cosf(float), sqrtf(float), fmodf(float,float), ata
 namespace {
 bool stationAac=false;
 constexpr float PI=3.14159265358979323846f, RAD=PI/180;
-constexpr int W=ROAMER_WIDTH,H=ROAMER_HEIGHT,CX=67,CY=67;
+constexpr int W=ROAMER_WIDTH,H=ROAMER_HEIGHT,CX=67,CY=67,PANEL_X=135;
+bool sceneDirty=true;
+uint8_t dirtyX=0,volumePercent=50;
+bool volumeMuted=false;
 #ifdef ROAMER_PACKED_FRAMEBUFFER
 uint8_t frame[(W*H+1)/2];
 #else
@@ -52,11 +55,11 @@ bool audioNotice=false,helpOpen=false;
 int audioState=0,audioPercent=0,audioUnderruns=0;
 int networkState=-1;
 int localMinute=-1,stationBitrate=0;
-uint32_t favorites=0;
+uint32_t savedMask=0;
 float sl,cl,sp,cp;
 
 // Compact original 5x7 bitmap alphabet; row bits, top to bottom.
-const char glyphChars[]="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-+./:<>? ";
+const char glyphChars[]="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-+./:<>? []";
 const uint8_t glyphs[][7]={
 {14,17,17,31,17,17,17},{30,17,17,30,17,17,30},{14,17,16,16,16,17,14},
 {30,17,17,17,17,17,30},{31,16,16,30,16,16,31},{31,16,16,30,16,16,16},
@@ -73,7 +76,8 @@ const uint8_t glyphs[][7]={
 {14,17,17,15,1,1,14},
 {0,0,0,31,0,0,0},{0,4,4,31,4,4,0},{0,0,0,0,0,6,6},
 {1,2,2,4,8,8,16},{0,6,6,0,6,6,0},{2,4,8,16,8,4,2},
-{8,4,2,1,2,4,8},{14,17,1,2,4,0,4},{0,0,0,0,0,0,0}
+{8,4,2,1,2,4,8},{14,17,1,2,4,0,4},{0,0,0,0,0,0,0},
+{14,8,8,8,8,8,14},{14,2,2,2,2,2,14}
 };
 bool globeClip=false;
 void pixel(int x,int y,int c) {
@@ -193,12 +197,20 @@ void globe() {
         pixel(px(CX+p.x*r),px(CY-p.y*r),p.z>.35f?6:5);
     }
     // Fixed 1.3 KiB geographic density layer: directory size never affects frame cost.
-    for(int i=0;i<648;i++)if(zoom<2&&density[i]){
-        V p=rotate(sphere((i%36)*10.f-175.f,(i/36)*10.f-85.f));
-        if(p.z>.05f){int x=px(CX+p.x*r),y=px(CY-p.y*r);
-            // Muted hollow density marks are regions, never selectable stations.
-            pixel(x,y,11);
-            if(density[i]>10){pixel(x,y,0);pixel(x-1,y,11);pixel(x+1,y,11);pixel(x,y-1,11);pixel(x,y+1,11);}
+    if(zoom<2){
+        struct Trig {float s,c;};
+        Trig longitude[36],latitude[18];
+        for(int i=0;i<36;i++){float a=(i*10.f-175.f)*RAD;longitude[i]={sinf(a),cosf(a)};}
+        for(int i=0;i<18;i++){float a=(i*10.f-85.f)*RAD;latitude[i]={sinf(a),cosf(a)};}
+        for(int i=0;i<648;i++)if(density[i]){
+            const auto lo=longitude[i%36],la=latitude[i/36];
+            V p=rotate({la.c*lo.s,la.s,la.c*lo.c});
+            if(p.z>.05f){
+                int x=px(CX+p.x*r),y=px(CY-p.y*r);
+                // Muted hollow density marks are regions, never selectable stations.
+                pixel(x,y,11);
+                if(density[i]>10){pixel(x,y,0);pixel(x-1,y,11);pixel(x+1,y,11);pixel(x,y-1,11);pixel(x,y+1,11);}
+            }
         }
     }
     // Suppress overlapping unselected markers in 7px screen cells.
@@ -215,7 +227,7 @@ void globe() {
         rect(x-1,y-1,3,3,0);
         pixel(x,y,i==selected?8:7);
         if(i==selected){pixel(x-2,y,8);pixel(x+2,y,8);}
-        else if(favorites&(1u<<i))pixel(x+1,y,8);
+        else if(savedMask&(1u<<i))pixel(x+1,y,8);
     }
     // Reticle is fixed to the geographic camera center, never to a station marker.
     int target=aimTarget();
@@ -261,7 +273,7 @@ void sky() {
     globeClip=false;
 }
 void panel() {
-    rect(135,0,1,H,3);
+    rect(PANEL_X,0,1,H,3);
     const Station& s=stations[selected];
     char title[16];copyText(title,s.name,16);
     text(143,10,title,8);
@@ -272,7 +284,14 @@ void panel() {
     if(localMinute>=0){int hour=localMinute/60,minute=localMinute%60;
         clock[6]='0'+hour/10;clock[7]='0'+hour%10;clock[9]='0'+minute/10;clock[10]='0'+minute%10;}
     text(143,51,clock,localMinute>=0?14:10);
-    text(143,68,s.genre,10);
+    text(143,69,s.genre,10);
+    char volume[]="VOL 000";
+    int digit=4;
+    if(volumePercent==100)volume[digit++]='1';
+    if(volumePercent>=10)volume[digit++]='0'+volumePercent/10%10;
+    volume[digit++]='0'+volumePercent%10;
+    volume[digit]=0;
+    text(143,59,volumeMuted?"MUTE":volume,volumeMuted?8:10);
     char quality[]="MP3 --- KBPS";
     if(stationAac){quality[0]='A';quality[1]='A';quality[2]='C';}
     if(stationBitrate>0){quality[4]='0'+stationBitrate/100;quality[5]='0'+stationBitrate/10%10;quality[6]='0'+stationBitrate%10;if(quality[4]=='0')quality[4]=' ';}
@@ -289,7 +308,7 @@ void panel() {
     if(online&&audioState&&audioPercent>=0){rect(143,115,89,2,2);rect(143,115,89*audioPercent/100,2,6);}
     const char* scales[]={"1.0X","1.5X","2.6X","4.1X","6.6X","10X","17X","27X"};
     text(143,124,scene?"SKY":scales[zoom],10);
-    if(favorites&(1u<<selected))text(197,124,"SAVED",8);
+    if(savedMask&(1u<<selected))text(197,124,"SAVED",8);
 }
 void focus() {
     if(scene==0){if(stations[selected].hasGeo){lon=stations[selected].lon;lat=stations[selected].lat;
@@ -313,60 +332,83 @@ void roamer_network_status(int state){networkState=state>=0&&state<=3?state:-1;}
 void roamer_audio_codec(int aac){stationAac=aac!=0;}
 void roamer_station_info(int minute,int bitrate){localMinute=minute>=0&&minute<1440?minute:-1;stationBitrate=bitrate>0&&bitrate<1000?bitrate:0;}
 void roamer_directory_notice(int state){directoryNotice=state;}
-void roamer_density_set(int cell,int count){if(cell>=0&&cell<648)density[cell]=count<0?0:count>65535?65535:count;}
+void roamer_volume(int percent,int muted){
+    volumePercent=percent<0?0:percent>100?100:percent;volumeMuted=muted!=0;
+}
+void roamer_density_set(int cell,int count){
+    if(cell>=0&&cell<648){density[cell]=count<0?0:count>65535?65535:count;sceneDirty=true;}
+}
 void roamer_init(){
+    sceneDirty=true;stationAac=false;roamer_volume(50,0);
     directoryNotice=0;helpOpen=false;localMinute=-1;stationBitrate=0;networkState=-1;
     for(int i=0;i<648;i++)density[i]=DIRECTORY_DENSITY[i];
-    lon=40;lat=22;zoom=1;selected=0;scene=0;favorites=0;audioNotice=false;audioState=0;audioPercent=-1;audioUnderruns=0;
+    lon=40;lat=22;zoom=1;selected=0;scene=0;savedMask=0;audioNotice=false;audioState=0;audioPercent=-1;audioUnderruns=0;
     COUNT=catalog::COUNT>MAX_STATIONS?MAX_STATIONS:catalog::COUNT;
     for(int i=0;i<COUNT;i++){
         const auto& s=catalog::get(i);setStation(i,s.displayName,s.country,s.genre,s.lon,s.lat,s.hasGeo);
     }
 }
-void roamer_catalog_begin(int n){COUNT=n<1?1:n>MAX_STATIONS?MAX_STATIONS:n;selected=0;favorites=0;localMinute=-1;stationBitrate=0;}
-void roamer_station_set(int i,const char* name,const char* country,const char* genre,float lo,float la,int geo){setStation(i,name,country,genre,lo,la,geo);}
+void roamer_catalog_begin(int n){sceneDirty=true;COUNT=n<1?1:n>MAX_STATIONS?MAX_STATIONS:n;selected=0;savedMask=0;localMinute=-1;stationBitrate=0;}
+void roamer_station_set(int i,const char* name,const char* country,const char* genre,float lo,float la,int geo){sceneDirty=true;setStation(i,name,country,genre,lo,la,geo);}
 char* roamer_scratch(){return scratch;}
 int roamer_has_geo(int i){return stations[((i%COUNT)+COUNT)%COUNT].hasGeo;}
 
+void roamer_invalidate_scene(){sceneDirty=true;}
+int roamer_dirty_x(){return dirtyX;}
 void roamer_render(){
-    for(unsigned i=0;i<sizeof(frame);i++)frame[i]=0;
-    camera();
-    if(scene==0)globe();else sky();
+    dirtyX=sceneDirty||helpOpen?0:PANEL_X;
+    if(dirtyX==0){
+        for(unsigned i=0;i<sizeof(frame);i++)frame[i]=0;
+        camera();
+        if(scene==0)globe();else sky();
+        sceneDirty=false;
+    }else rect(PANEL_X,0,W-PANEL_X,H,0);
     panel();
-    if(directoryNotice){rect(140,90,100,44,0);text(143,93,directoryNotice==1?"LOADING...":directoryNotice==2?"STOP AUDIO":directoryNotice==3?"CACHE KEPT":"PAGE READY",10);if(directoryNotice==2)text(143,106,"THEN B / V",10);}
+    static const char* notices[]={"","LOADING...","STOP AUDIO","CACHE KEPT","PAGE READY",
+                                  "NO FAVORITES","BANK FULL","SAVE FAILED","FAVORITES","SEED STATIONS"};
+    if(directoryNotice>0&&directoryNotice<int(sizeof(notices)/sizeof(*notices))){
+        rect(140,92,100,29,0);text(143,96,notices[directoryNotice],10);
+        if(directoryNotice==2)text(143,106,"THEN B / V",10);
+    }
     if(helpOpen){
-        rect(10,7,220,100,0);rect(10,7,220,1,3);
+        rect(10,7,220,108,0);rect(10,7,220,1,3);
         text(18,14,"HELP                     H CLOSE",7);
         text(18,29,"ARROWS MOVE    +/- ZOOM",6);
         text(18,40,"SPACE PLAY     ENTER FOCUS",6);
         text(18,51,"N/P STATION    G EARTH/SKY",6);
         text(18,62,"F SAVE        B/V DIRECTORY",6);
-        text(18,78,networkState>=0?"W WIFI SETUP   D AUDIO DIAG":"WHITE DOT - STATION",7);
-        text(18,89,networkState>=0?"Q ECONOMY AUDIO":"DIM RING - AREA DENSITY",10);
+        text(18,73,"[ ] VOLUME    M MUTE",6);
+        text(18,84,networkState>=0?"W WIFI SETUP   D AUDIO DIAG":"WHITE DOT - STATION",7);
+        text(18,95,networkState>=0?"K SEED/SAVED  Q ECONOMY":"DIM RING - AREA DENSITY",10);
+        if(networkState>=0)text(18,106,"SHIFT+V PREV PAGE",10);
     }
 }
 void roamer_orbit(float dx,float dy){
     if(!isfinite(dx)||!isfinite(dy))return;
+    sceneDirty=true;
     lon=fmodf(lon+dx,360.f);
     if(lon>=180)lon-=360;
     if(lon< -180)lon+=360;
     lat+=dy;if(lat>80)lat=80;if(lat<-80)lat=-80;
 }
 int roamer_target(){camera();return aimTarget();}
-int roamer_pick_target(){camera();int target=aimTarget();if(target>=0)selected=target;return target;}
+int roamer_pick_target(){camera();int target=aimTarget();if(target>=0&&target!=selected){selected=target;sceneDirty=true;}return target;}
 int roamer_zoom_level(){return zoom;}
-void roamer_zoom(int delta){zoom+=delta;if(zoom<0)zoom=0;if(zoom>7)zoom=7;}
-void roamer_select(int i){selected=((i%COUNT)+COUNT)%COUNT;localMinute=-1;stationBitrate=0;audioNotice=false;focus();}
+void roamer_zoom(int delta){
+    const int next=delta< -zoom?0:delta>7-zoom?7:zoom+delta;
+    if(next!=zoom){zoom=next;sceneDirty=true;}
+}
+void roamer_select(int i){sceneDirty=true;selected=((i%COUNT)+COUNT)%COUNT;localMinute=-1;stationBitrate=0;audioNotice=false;focus();}
 void roamer_input(int action) {
-    if(action==15){helpOpen=!helpOpen;return;}
-    helpOpen=false;
+    if(action==15){helpOpen=!helpOpen;sceneDirty=true;return;}
+    if(helpOpen){helpOpen=false;sceneDirty=true;}
     const float step=39.f/radius();
     switch(action) {
         case LEFT:roamer_orbit(-8*step,0);break;case RIGHT:roamer_orbit(8*step,0);break;
         case UP:roamer_orbit(0,6*step);break;case DOWN:roamer_orbit(0,-6*step);break;
         case NEXT:roamer_select(selected+1);break;case PREVIOUS:roamer_select(selected-1);break;
-        case TOGGLE_SCENE:scene=1-scene;focus();break;
-        case FAVORITE:favorites^=1u<<selected;break;
+        case TOGGLE_SCENE:sceneDirty=true;scene=1-scene;focus();break;
+        case FAVORITE:sceneDirty=true;savedMask^=1u<<selected;break;
         case FOCUS:{
             if(scene==0){camera();int target=aimTarget();if(target>=0)roamer_select(target);break;}
             camera();float score=-100;int best=selected;
@@ -382,13 +424,16 @@ void roamer_input(int action) {
         case ZOOM_IN:roamer_zoom(1);break;case ZOOM_OUT:roamer_zoom(-1);break;
     }
 }
-void roamer_set_favorites(uint32_t m){favorites=m&((1u<<COUNT)-1);}
+void roamer_set_favorites(uint32_t m){
+    m&=(1u<<COUNT)-1;
+    if(m!=savedMask){savedMask=m;sceneDirty=true;}
+}
 void roamer_audio_status(int s,int p,int u){
     audioState=s<0?0:s>7?7:s;
     audioPercent=p<0?-1:p>100?100:p;
     audioUnderruns=u<0?0:u;
 }
-uint32_t roamer_favorites(){return favorites;}
+uint32_t roamer_favorites(){return savedMask;}
 int roamer_selected(){return selected;}
 int roamer_mode(){return scene;}
 int roamer_count(){return COUNT;}

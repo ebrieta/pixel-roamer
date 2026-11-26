@@ -1,8 +1,30 @@
 """Scale and geographic edge cases; no network required."""
-import sys,pathlib,unittest,copy
+import json,re,sys,pathlib,unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'tools'))
 from preview_server import Store
+from build_density import build,unit_vector
 class ExploreTests(unittest.TestCase):
+    def test_firmware_country_anchors(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        header=(root/'include/directory_density.h').read_text()
+        anchors=[(cc,float(lon),float(lat)) for cc,lon,lat in re.findall(
+            r'\{"([A-Z]{2})",([-\d.]+)f,([-\d.]+)f\}',header)]
+        _,generated=build(json.loads((root/'assets/global-catalog.json').read_text())['stations'])
+        self.assertEqual(anchors,[(cc,round(lon,6),round(lat,6)) for cc,lon,lat in generated])
+        self.assertNotIn('UM',{cc for cc,_,_ in anchors})
+        self.assertTrue(all(lon< -168 and lat< -10 for code,lon,lat in anchors if code=='AS'))
+        for city,code,lon,lat in [
+            ('Washington DC','US',-77.01,38.89),('Denver','US',-104.98,39.75),
+            ('Amsterdam','NL',4.92,52.36),('Beijing','CN',116.42,39.91),
+            ('Shanghai','CN',121.46,31.22),('Berlin','DE',13.40,52.51),
+            ('Tokyo','JP',139.70,35.68),('London','GB',-0.12,51.50),
+        ]:
+            point=unit_vector(lon,lat)
+            closest=max(anchors,key=lambda a:sum(x*y for x,y in zip(point,unit_vector(a[1],a[2]))))
+            with self.subTest(city=city):self.assertEqual(closest[0],code)
+        self.assertTrue(all(lat>18 for code,_,lat in anchors if code=='CN'))
+        self.assertTrue(all(lon< -62 for code,lon,_ in anchors if code=='BQ'))
+
     def test_scale_pages_and_dateline(self):
         stations=[dict(id=str(i),name='Station '+str(i),country='Test',genre='JAZZ',hasGeo=True,latitude=(i%170)-85,longitude=(i%360)-180,urls=['https://example.com/live']) for i in range(20000)]
         stations.extend([dict(stations[0],id='east',longitude=179.9,latitude=0),dict(stations[0],id='west',longitude=-179.9,latitude=0),dict(stations[0],id='unknown',hasGeo=False)])

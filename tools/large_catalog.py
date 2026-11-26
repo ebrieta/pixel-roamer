@@ -5,10 +5,13 @@ def fetch():
     records=[];host='';complete=False
     import concurrent.futures,time
     progress=catalog.ROOT/'assets/.directory-progress.json'
-    if progress.exists():records=json.loads(progress.read_text())
+    if progress.exists():
+        checkpoint=json.loads(progress.read_text())
+        if isinstance(checkpoint,dict) and checkpoint.get('version')==2:
+            records=checkpoint['records']
     def page_at(offset):
         for attempt in range(3):
-            try:return catalog.directory(dict(codec='MP3',hidebroken='true',bitrateMax=192,limit=200,offset=offset,order='name'))
+            try:return catalog.directory(dict(hidebroken='true',bitrateMax=192,limit=200,offset=offset,order='name'))
             except catalog.SourceError:
                 if attempt==2:raise
                 time.sleep(1+attempt)
@@ -16,7 +19,7 @@ def fetch():
         for start in range(len(records),60000,600):
             for page,host in pool.map(page_at,range(start,start+600,200)):
                 records.extend(page)
-                progress.write_text(json.dumps(records,ensure_ascii=False))
+                progress.write_text(json.dumps(dict(version=2,records=records),ensure_ascii=False))
                 print(f'Directory records: {len(records)}',flush=True)
                 if len(page)<200:complete=True;break
             if complete:break

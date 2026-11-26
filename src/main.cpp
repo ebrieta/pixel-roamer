@@ -10,6 +10,8 @@
 #include "display_color.h"
 #include "network_tuning.h"
 #include "control_key.h"
+#include "favorites_store.h"
+#include "volume_control.h"
 #include "lab_stream.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -18,10 +20,10 @@
 #endif
 
 Preferences prefs;
-// Only one RGB565 scanline is allocated, alongside the 32,400-byte palette buffer.
+// Use one RGB565 scanline alongside the packed framebuffer.
 // An explicit pixel type makes M5GFX convert native RGB565 to LCD wire order.
 // uint16_t* defaults to already-swapped pixels and corrupts every palette color.
-display::Pixel scanline[ROAMER_WIDTH];
+display::Pixel scanline[ROAMER_WIDTH],palette565[16];
 bool dirty=true;
 uint32_t lastRepeat=0;
 uint32_t previousKeys=0;
@@ -34,27 +36,145 @@ bool audioReady=false;
 bool diagnosticsOpen=false;
 unsigned receiveKbps=0,pcmPerSecond=0;
 bool manualMode=false,economyMode=true;
+enum class CatalogView : uint8_t {Seed,Directory,Favorites};
+CatalogView catalogView=CatalogView::Seed;
 int lastReportedRadioState=-1;
 const char* selectedId(){return manualMode?"manual":catalog::get(roamer_selected()).id;}
 bool startSelected(){
     return manualMode?radio::play(ROAMER_STREAM_URL,ROAMER_BITRATE_HINT):radio::playStation(roamer_selected());
 }
-void saveFavorites(){
-    String saved=prefs.getString("savedIds","|");
-    for(int i=0;i<roamer_count();i++){
-        String key="|";key+=manualMode?"manual":catalog::get(i).id;key+='|';
-        saved.replace(key,"|");
-        if(roamer_favorites()&(1u<<i)){saved+=manualMode?"manual":catalog::get(i).id;saved+='|';}
+struct FavoritesNvs {
+    Preferences& prefs;
+    unsigned count() const{return prefs.getUChar("n",0);}
+    bool setCount(unsigned n){return prefs.putUChar("n",n)==1;}
+    static void slotKey(unsigned slot,char (&key)[4]){
+        key[0]='f';
+        if(slot<10){key[1]='0'+slot;key[2]=0;}
+        else{key[1]='1';key[2]='0'+(slot-10);key[3]=0;}
     }
-    prefs.putString("savedIds",saved);
-}
-void loadFavorites(){
-    String saved=prefs.getString("savedIds","");uint32_t mask=0;
-    for(int i=0;i<roamer_count();i++){
-        String key="|";key+=manualMode?"manual":catalog::get(i).id;key+='|';
-        if(saved.indexOf(key)>=0)mask|=1u<<i;
+    bool read(unsigned slot,favorites::Record& record) const{
+        char key[4];slotKey(slot,key);
+        return prefs.getBytes(key,&record,sizeof(record))==sizeof(record);
+    }
+    bool write(unsigned slot,const favorites::Record& record){
+        char key[4];slotKey(slot,key);
+        return prefs.putBytes(key,&record,sizeof(record))==sizeof(record);
+    }
+    void erase(unsigned slot){
+        char key[4];slotKey(slot,key);prefs.remove(key);
+    }
+};
+using FavoriteBank=favorites::Store<FavoritesNvs>;
+
+void loadFavoriteBadges(FavoriteBank& bank){
+    if(manualMode){
+        roamer_set_favorites(prefs.getBool("manualFavorite",false));
+        return;
+    }
+    uint32_t mask=0;
+    favorites::Record record;
+    for(unsigned slot=0,n=bank.slots();slot<n;++slot){
+        if(!bank.read(slot,record))continue;
+        for(unsigned i=0;i<catalog::count();++i)
+            if(favorites::sameId(record.id,catalog::get(i).id))mask|=1u<<i;
     }
     roamer_set_favorites(mask);
+}
+void loadFavoriteBadges(){
+    Preferences storage;
+    if(!storage.begin("roamerfav",false))return;
+    FavoritesNvs adapter{storage};
+    FavoriteBank bank(adapter);
+    loadFavoriteBadges(bank);
+}
+void installCatalog(const char* preferred,int fallback=0){
+    roamer_catalog_begin(catalog::count());
+    int selected=fallback;
+    for(unsigned i=0;i<catalog::count();++i){
+        const auto& s=catalog::get(i);
+        roamer_station_set(i,s.displayName,s.country,s.genre,s.lon,s.lat,s.hasGeo);
+        if(*preferred&&favorites::sameId(s.id,preferred))selected=i;
+    }
+    roamer_select(selected);
+    loadFavoriteBadges();
+}
+bool loadFavoriteView(){
+    Preferences storage;
+    if(!storage.begin("roamerfav",false))return false;
+    FavoritesNvs adapter{storage};
+    FavoriteBank bank(adapter);
+    favorites::Record record;
+    bool loaded=false;
+    for(unsigned i=0,n=bank.slots();i<n;++i){
+        if(!bank.read(i,record))continue;
+        if(!loaded){catalog::useSeeds();loaded=true;}
+        catalog::addFavorite(record);
+    }
+    if(loaded)catalogView=CatalogView::Favorites;
+    return loaded;
+}
+void migrateFavoriteBadges(){
+    if(prefs.getBool("favoritesV1",false))return;
+    const String saved=prefs.getString("savedIds","");
+    if(saved.indexOf("|manual|")>=0)prefs.putBool("manualFavorite",true);
+    if(!saved.length()){prefs.putBool("favoritesV1",true);return;}
+    Preferences storage;
+    if(!storage.begin("roamerfav",false))return;
+    FavoritesNvs adapter{storage};
+    FavoriteBank bank(adapter);
+    for(unsigned i=0;i<catalog::COUNT;++i){
+        const auto& station=catalog::STATIONS[i];
+        char key[40];snprintf(key,sizeof(key),"|%s|",station.id);
+        if(saved.indexOf(key)>=0&&bank.find(station.id)<0){
+            const auto result=bank.toggle(station);
+            if(result==favorites::Result::WriteFailed)return;
+        }
+    }
+    prefs.putBool("favoritesV1",true);
+}
+void toggleFavorite(){
+    if(manualMode){
+        roamer_input(FAVORITE);
+        prefs.putBool("manualFavorite",(roamer_favorites()&1)!=0);
+        return;
+    }
+    char previous[37];strcpy(previous,selectedId());
+    const int previousIndex=roamer_selected();
+    favorites::Result result=favorites::Result::WriteFailed;
+    {
+        Preferences storage;
+        if(storage.begin("roamerfav",false)){
+            FavoritesNvs adapter{storage};
+            FavoriteBank bank(adapter);
+            result=bank.toggle(catalog::get(previousIndex));
+        }
+    }
+    if(result==favorites::Result::Full){roamer_directory_notice(6);return;}
+    if(result!=favorites::Result::Added&&result!=favorites::Result::Removed){roamer_directory_notice(7);return;}
+    if(catalogView==CatalogView::Favorites&&result==favorites::Result::Removed){
+        if(!loadFavoriteView()){catalog::useSeeds();catalogView=CatalogView::Seed;roamer_directory_notice(5);}
+        const int fallback=previousIndex<int(catalog::count())?previousIndex:catalog::count()-1;
+        installCatalog(previous,fallback);
+        prefs.putString("stationId",selectedId());
+        if(audioRequested)audioRequested=startSelected();
+    }else{
+        roamer_input(FAVORITE);
+        loadFavoriteBadges();
+    }
+}
+void toggleFavoriteView(){
+    char previous[37];strcpy(previous,selectedId());
+    if(catalogView!=CatalogView::Seed){
+        catalog::useSeeds();catalogView=CatalogView::Seed;roamer_directory_notice(9);
+    }else{
+        if(!loadFavoriteView()){roamer_directory_notice(5);return;}
+        roamer_directory_notice(8);
+    }
+    installCatalog(previous);
+    if(!favorites::sameId(previous,selectedId())){
+        prefs.putString("stationId",selectedId());
+        if(audioRequested)audioRequested=startSelected();
+    }
 }
 
 static void present() {
@@ -64,7 +184,10 @@ static void present() {
         d.setTextColor(0xffb454u,0x080f1bu);d.setCursor(5,5);
         d.printf("v0.16 %s %s CPU%u",economyMode?"ECO":"STD",s.aac?"AAC":"MP3",ESP.getCpuFreqMHz());
         d.setTextColor(0xe7eddau,0x080f1bu);d.setCursor(5,20);
-        d.printf("%s   WIFI %d dBm",s.toneStage==1?"TEST WAIT":s.testing?"TEST TONE":radio::stateName(s.state),WiFi.RSSI());
+        d.printf("%s WIFI %d",s.toneStage==1?"TEST WAIT":s.testing?"TEST TONE":radio::stateName(s.state),WiFi.RSSI());
+        d.setCursor(174,20);
+        if(radio::muted())d.print("MUTE");
+        else d.printf("VOL %u",unsigned(radio::volume())*10);
         d.setCursor(5,33);d.printf("BUFFER %u/%u KB  MIN %u",s.buffered/1024,64,s.minimumBuffered/1024);
         d.setCursor(5,46);d.printf("RX %u Kbps  NEED ~%u",receiveKbps,s.bitrate);
         d.setCursor(5,59);d.printf("NET REBUF %u  MAX GAP %u ms",s.underruns,s.networkGapsMs);
@@ -73,7 +196,7 @@ static void present() {
         d.setCursor(5,98);d.printf("HEAP %u  MAX %u",ESP.getFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         d.setCursor(5,111);d.printf("ERROR %d  ROUTE %u/%u",s.error,s.route,s.routeCount);
         d.setTextColor(0x667e89u,0x080f1bu);d.setCursor(5,124);static const char* toneLabels[]={"", "T: STOPPING RADIO...", "T: 440Hz TEST RUNNING", "T: FINISHED / L: LAN MP3", "T: FAILED - SEE ERROR", "T: CANCELED"};
-        d.print(s.toneStage?toneLabels[s.toneStage]:s.labStream?"LAN MP3 - 192.168.10.102":roamer_name(roamer_selected()));
+        d.print(s.toneStage?toneLabels[s.toneStage]:s.labStream?ROAMER_LAB_STREAM_URL:roamer_name(roamer_selected()));
         d.endWrite();return;
     }
     // Runtime directory has no timezone rules yet; never invent a local time.
@@ -82,16 +205,16 @@ static void present() {
     roamer_station_info(-1,active?audio.bitrate:manualMode?ROAMER_BITRATE_HINT:catalog::get(roamer_selected()).bitrate);
     roamer_audio_codec(active&&audio.aac);
     roamer_render();
-    const auto* palette=roamer_palette();
-    M5Cardputer.Display.startWrite();
+    const int dirtyX=roamer_dirty_x(),width=ROAMER_WIDTH-dirtyX;
+    auto& display=M5Cardputer.Display;
+    display.startWrite();
+    display.setAddrWindow(dirtyX,0,width,ROAMER_HEIGHT);
     for(int y=0;y<ROAMER_HEIGHT;y++) {
-        for(int x=0;x<ROAMER_WIDTH;x++) {
-            uint32_t rgb=palette[roamer_pixel_at(y*ROAMER_WIDTH+x)];
-            scanline[x]=display::fromRgb(rgb);
-        }
-        M5Cardputer.Display.pushImage(0,y,ROAMER_WIDTH,1,scanline);
+        for(int x=0;x<width;x++)
+            scanline[x]=palette565[roamer_pixel_at(y*ROAMER_WIDTH+dirtyX+x)];
+        display.writePixels(scanline,width);
     }
-    M5Cardputer.Display.endWrite();
+    display.endWrite();
 }
 void setup() {
     setCpuFrequencyMhz(240);
@@ -104,20 +227,42 @@ void setup() {
     M5Cardputer.Display.setBrightness(power::ACTIVE_BRIGHTNESS);
     lastInteraction=millis();
     roamer_init();
+    for(unsigned i=0;i<16;++i)palette565[i]=display::fromRgb(roamer_palette()[i]);
     manualMode=strlen(ROAMER_STREAM_URL)>0;
     if(manualMode){roamer_catalog_begin(1);roamer_station_set(0,"TEST STREAM","LOCAL TEST","MP3",0,0,0);}
     prefs.begin("pixelroamer",false);
     economyMode=prefs.getBool("economy",true);radio::setEconomy(economyMode);
-    loadFavorites();
-    String last=prefs.getString("stationId","");
-    if(!manualMode)for(unsigned i=0;i<catalog::count();i++)if(last==catalog::get(i).id){roamer_select(i);break;}
+    radio::setVolume(prefs.getUChar("volume",roamer_audio::defaultVolume));
+    roamer_volume(radio::volume()*10,radio::muted());
+    migrateFavoriteBadges();
+    loadFavoriteBadges();
+    const String last=prefs.getString("stationId","");
+    if(!manualMode&&last.length()){
+        bool seedFound=false;
+        for(unsigned i=0;i<catalog::count();i++){
+            if(!favorites::sameId(last.c_str(),catalog::get(i).id))continue;
+            roamer_select(i);seedFound=true;break;
+        }
+        if(!seedFound){
+            bool saved=false;
+            {
+                Preferences storage;
+                if(storage.begin("roamerfav",false)){
+                    FavoritesNvs adapter{storage};
+                    FavoriteBank bank(adapter);
+                    saved=bank.find(last.c_str())>=0;
+                }
+            }
+            if(saved&&loadFavoriteView())installCatalog(last.c_str());
+        }
+    }
     Serial.begin(115200);
     audioReady=radio::begin();
     network::begin(ROAMER_WIFI_SSID,ROAMER_WIFI_PASSWORD);
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.println("Pixel Roamer 0.16: T local tone; L LAN MP3; W Wi-Fi; D audio diagnostics; Space play/stop; H help. No credentials are logged.");
+    Serial.println("Pixel Roamer 0.16: T local tone; L LAN MP3; W Wi-Fi; D audio diagnostics; K favorites; Space play/stop; H help. No credentials are logged.");
 }
 void loop() {
     M5Cardputer.update();
@@ -127,6 +272,7 @@ void loop() {
     if(network::update()){
         releaseSettingsKeys=true;
         lastInteraction=now;screenOff=false;dirty=true;previousKeys=0;
+        roamer_invalidate_scene();
         currentBrightness=power::ACTIVE_BRIGHTNESS;
         M5Cardputer.Display.setBrightness(currentBrightness);
         audioConfigured=network::configured();
@@ -159,19 +305,23 @@ void loop() {
         if(kb.isKeyPressed('=')||kb.isKeyPressed('+'))keys|=1u<<ZOOM_IN;
         if(kb.isKeyPressed('-'))keys|=1u<<ZOOM_OUT;
         if(letterPressed('b'))keys|=1u<<13;
-        if(letterPressed('v'))keys|=1u<<14;
+        if(letterPressed('v'))keys|=1u<<(state.shift?25:14);
         if(letterPressed('h'))keys|=1u<<15;
         if(letterPressed('w'))keys|=1u<<16;
         if(letterPressed('d'))keys|=1u<<17;
         if(letterPressed('t'))keys|=1u<<18;
         if(letterPressed('l'))keys|=1u<<19;
         if(letterPressed('q'))keys|=1u<<20;
+        if(kb.isKeyPressed('['))keys|=1u<<21;
+        if(kb.isKeyPressed(']'))keys|=1u<<22;
+        if(letterPressed('m'))keys|=1u<<23;
+        if(letterPressed('k'))keys|=1u<<24;
     }
     const uint32_t newlyPressed=keys&~previousKeys;
     // A key wakes the display first; it cannot also change station or start audio.
     if(keys&&screenOff){
         lastInteraction=now;
-        screenOff=false;
+        screenOff=false;dirty=true;
         currentBrightness=power::ACTIVE_BRIGHTNESS;
         M5Cardputer.Display.setBrightness(currentBrightness);
         if(wifiDozing){WiFi.setSleep(false);wifiDozing=false;}
@@ -197,24 +347,37 @@ void loop() {
         audioRequested=radio::testStream(ROAMER_LAB_STREAM_URL);diagnosticsOpen=true;dirty=true;
     }
     if(newlyPressed&(1u<<18)){audioRequested=radio::testTone();diagnosticsOpen=true;dirty=true;}
-    if(newlyPressed&(1u<<17)){diagnosticsOpen=!diagnosticsOpen;dirty=true;}
+    if(newlyPressed&(1u<<17)){diagnosticsOpen=!diagnosticsOpen;roamer_invalidate_scene();dirty=true;}
     if(newlyPressed&(1u<<15)){roamer_input(15);dirty=true;}
-    if((newlyPressed&((1u<<13)|(1u<<14)))&&!manualMode){
+    if((newlyPressed&((1u<<13)|(1u<<14)|(1u<<25)))&&!manualMode){
         auto s=radio::stats();
         if(s.idle&&(!audioRequested||s.state==radio::State::Error)&&network::status()==network::Connected){
             audioRequested=false;
             float lon=roamer_longitude(),lat=roamer_latitude();
             roamer_directory_notice(1);present();
             Serial.println("Loading directory page...");
-            if(catalog::explore(lon,lat,(newlyPressed&(1u<<14))!=0)){
-                roamer_catalog_begin(catalog::count());
-                for(unsigned i=0;i<catalog::count();i++){auto& s=catalog::get(i);roamer_station_set(i,s.displayName,s.country,s.genre,s.lon,s.lat,s.hasGeo);}
-                loadFavorites();roamer_directory_notice(4);Serial.printf("Directory page: %u stations. N/P choose, Space play.\n",catalog::count());
+            const auto page=newlyPressed&(1u<<25)?catalog::DirectoryPage::Previous:
+                newlyPressed&(1u<<14)?catalog::DirectoryPage::Next:catalog::DirectoryPage::First;
+            if(catalog::explore(lon,lat,page)){
+                catalogView=CatalogView::Directory;
+                installCatalog("");roamer_directory_notice(4);Serial.printf("Directory page: %u stations. N/P choose, Space play.\n",catalog::count());
             }else {roamer_directory_notice(3);Serial.println("Directory unavailable or end of pages; previous page retained.");}
             dirty=true;
         }else {roamer_directory_notice(2);dirty=true;Serial.println("Stop audio and wait for Wi-Fi before B/V directory browsing.");}
     }
+    if((newlyPressed&(1u<<24))&&!manualMode){toggleFavoriteView();dirty=true;}
     const bool repeat=now-lastRepeat>=90;
+    const uint32_t volumeKeys=(newlyPressed|(repeat?keys:0))&((1u<<21)|(1u<<22));
+    if(volumeKeys){
+        const int step=radio::volume()+bool(volumeKeys&(1u<<22))-bool(volumeKeys&(1u<<21));
+        if(step>=0&&step<=roamer_audio::maxVolume&&step!=radio::volume()){
+            radio::setVolume(step);
+            prefs.putUChar("volume",radio::volume());
+            dirty=true;
+        }
+    }
+    if(newlyPressed&(1u<<23)){radio::setMuted(!radio::muted());dirty=true;}
+    roamer_volume(radio::volume()*10,radio::muted());
     for(int action=LEFT;action<=ZOOM_OUT;action++) {
         if((newlyPressed&(1u<<action))||
            (action<=DOWN&&repeat&&(keys&(1u<<action)))) {
@@ -223,14 +386,17 @@ void loop() {
             if(action==AUDIO_NOTICE) {
                 if(audioRequested&&radio::stats().state!=radio::State::Error){radio::stop();audioRequested=false;}
                 else if(network::status()!=network::Connected){network::open();network::render();}
-                else if(audioReady)audioRequested=startSelected();
+                else if(audioReady){
+                    audioRequested=startSelected();
+                    if(audioRequested)prefs.putString("stationId",selectedId());
+                }
                 else roamer_audio_status(7,0,0);
-            } else roamer_input(action);
+            } else if(action==FAVORITE){toggleFavorite();dirty=true;continue;}
+            else roamer_input(action);
             if(roamer_selected()!=before){
                 prefs.putString("stationId",selectedId());
                 if(audioRequested)audioRequested=startSelected();
             }
-            if(action==FAVORITE)saveFavorites();
             dirty=true;
         }
     }

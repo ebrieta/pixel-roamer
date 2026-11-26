@@ -40,10 +40,15 @@ void metadataTest() {
         for(int j=0;j<units*16;j++)input.push_back((uint8_t)(j+block));
     }
     for(size_t chunk=1;chunk<65;chunk++) {
-        IcyStripper parser;parser.reset(7);
+        IcyStripper parser,inPlace;parser.reset(7);inPlace.reset(7);
         std::vector<uint8_t> actual;uint8_t output[64];
         for(size_t pos=0;pos<input.size();pos+=chunk){
-            size_t n=parser.process(input.data()+pos,std::min(chunk,input.size()-pos),output);
+            uint8_t overlapping[64];
+            const size_t length=std::min(chunk,input.size()-pos);
+            memcpy(overlapping,input.data()+pos,length);
+            size_t n=parser.process(input.data()+pos,length,output);
+            assert(inPlace.process(overlapping,length,overlapping)==n);
+            assert(!memcmp(output,overlapping,n));
             actual.insert(actual.end(),output,output+n);
         }
         assert(actual==expected);
@@ -51,7 +56,8 @@ void metadataTest() {
     IcyStripper pass;pass.reset(0);
     uint8_t output[4],data[]={0,255,7,1};
     assert(pass.process(data,4,output)==4&&memcmp(data,output,4)==0);
-    printf("PASS ICY metadata: 64 packet sizes, split length/payload, zero-length blocks\n");
+    assert(pass.process(data,4,data)==4&&memcmp(data,output,4)==0);
+    printf("PASS in-place and out-of-place ICY metadata: 64 packet sizes, split length/payload, zero-length blocks\n");
 }
 
 void gateTest() {

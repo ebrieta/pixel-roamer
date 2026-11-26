@@ -117,19 +117,24 @@ class Store:
             h=self.health.setdefault(uid,{})
             h.update(state='switching',reason=str(reason)[:180],failures=h.get('failures',0)+1)
 
-def stream(store,station,allow_private=False):
+def stream(store,station,allow_private=False,on_format=None):
     uid=station['id'];last='no routes';received=0
-    routes=store.routes(station);refreshed=False
+    routes=store.routes(station);refreshed=False;codec=None
     for attempt,url in enumerate(routes):
         response=None
         try:
             store.set_health(uid,state='connecting',route=attempt+1,routeCount=len(routes))
             response,parser,prefix,bitrate=catalog.verified_stream(url,10,allow_private)
+            if codec and parser.codec!=codec:
+                raise catalog.SourceError('audio format changed during relay')
+            if not codec:
+                codec=parser.codec
+                if on_format:on_format(codec)
             # Independent read timeout after the slower DNS/TLS/header phase.
             try:response.fp.raw._sock.settimeout(12)
             except AttributeError:pass
             store.promote(uid,url)
-            store.set_health(uid,state='receiving',source=url,bitrate=bitrate,readTimeoutSeconds=12)
+            store.set_health(uid,state='receiving',source=url,bitrate=bitrate,codec=codec,readTimeoutSeconds=12)
             received+=len(prefix);store.set_health(uid,bytes=received)
             yield prefix
             while True:
@@ -188,10 +193,14 @@ def create_server(address,store,allow_private=False):
             if path.path.startswith('/stream/'):
                 station=store.station(path.path.rsplit('/',1)[-1])
                 if station is None:self.json({'error':'Unknown station'},404);return
-                generator=stream(store,station,allow_private)
+                content_type='audio/mpeg'
+                def set_format(codec):
+                    nonlocal content_type
+                    content_type='audio/aac' if codec=='AAC' else 'audio/mpeg'
+                generator=stream(store,station,allow_private,set_format)
                 try:first=next(generator)
                 except Exception:self.json({'error':'当前电台的所有兼容线路均连接失败，请重试或换台。'},502);return
-                self.send_response(200);self.send_header('Content-Type','audio/mpeg')
+                self.send_response(200);self.send_header('Content-Type',content_type)
                 self.send_header('Cache-Control','no-store');self.send_header('Connection','close');self.end_headers()
                 self.close_connection=True
                 try:
