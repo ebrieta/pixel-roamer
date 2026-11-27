@@ -12,5 +12,5 @@
     "CONFIG_ESP32S3_DEFAULT_CPU_FREQ_MHZ": 240
   },
   "networkArchive": "esp-idf/lwip/liblwip.a",
-  "appBytes": 1345648
+  "appBytes": 1345632
 }

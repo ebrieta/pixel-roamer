@@ -138,9 +138,9 @@ void initSdAndOptionalRelayConfig() {
     if(!SD.begin(SD_CS_PIN,sdSpi,20000000,"/sd",3)){
         return;
     }
-    // Optional zero-recompile companion relay config: /roamer-relay.txt on SD card.
+    // Optional zero-recompile companion relay config: /relay.txt (strict 8.3 for FATFS_LFN_NONE).
     if(!relayBaseUrl[0]){
-        int rfd=::open("/sd/roamer-relay.txt",O_RDONLY);
+        int rfd=::open("/sd/relay.txt",O_RDONLY);
         if(rfd>=0){
             char line[192]={};
             ssize_t n=::read(rfd,line,sizeof(line)-1);

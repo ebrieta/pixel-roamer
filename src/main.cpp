@@ -362,7 +362,7 @@ void loop() {
             prefs.putBool("relay",relayPreferred);
             if(audioRequested)audioRequested=startSelected();
         } else if(Serial){
-            Serial.println("Relay not configured: put URL in /roamer-relay.txt on SD or ROAMER_RELAY_URL.");
+            Serial.println("Relay not configured: put URL in /relay.txt on SD or ROAMER_RELAY_URL.");
         }
         dirty=true;
     }
