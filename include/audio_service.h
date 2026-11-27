@@ -18,6 +18,9 @@ struct Stats {
     bool idle;
     bool relayActive;
     unsigned playoutPermille;
+    uint32_t bufferCapacity;
+    uint32_t sdBuffered;
+    bool sdActive;
 };
 bool begin();
 bool play(const char* url,unsigned bitrateHint=128);
@@ -29,6 +32,7 @@ uint8_t volume();
 bool muted();
 void setEconomy(bool enabled);
 void setRelay(const char* baseUrl,bool enabled);
+bool relayConfigured();
 bool relayEnabled();
 bool testTone();
 bool testStream(const char* url);

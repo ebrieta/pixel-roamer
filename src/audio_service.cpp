@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include "audio_buffer.h"
+#include "tiered_buffer.h"
 #include "adaptive_playout.h"
 #include "http_stream_parser.h"
 #include "volume_control.h"
@@ -18,6 +19,9 @@
 #include <math.h>
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
+#include <SPI.h>
+#include <SD.h>
 #include <M5Cardputer.h>
 #include <AudioFileSource.h>
 #include <AudioOutput.h>
@@ -27,7 +31,9 @@
 #include <esp_transport_ssl.h>
 #include <esp_tls.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <strings.h>
+#include <unistd.h>
 // Arduino 2.x ships a different esp_crt_bundle.h that shadows the IDF header.
 // Use the documented IDF API and its embedded default CA bundle.
 extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
@@ -35,11 +41,63 @@ extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
 namespace radio {
 namespace {
 using namespace roamer_audio;
-SpscBuffer<BUFFER_CAPACITY> ring;
+
+constexpr size_t INGRESS_RAM_BYTES=16*1024;
+constexpr size_t EGRESS_RAM_BYTES=32*1024;
+constexpr size_t SD_RING_BYTES=1024*1024; // 1 MiB sequential ring file on MicroSD
+constexpr size_t SD_ADAPTIVE_CUSHION=160*1024; // Gently build ~88 KiB cushion on SD
+constexpr size_t RAM_ADAPTIVE_CUSHION=INGRESS_RAM_BYTES+EGRESS_RAM_BYTES;
+
+// Cardputer ADV onboard MicroSD uses dedicated SPI3 (HSPI), completely separate
+// from the ST7789 LCD on SPI2 (FSPI), I2S1 (41-43), and I2C (8-9).
+constexpr int SD_SCK_PIN=40,SD_MISO_PIN=39,SD_MOSI_PIN=14,SD_CS_PIN=12;
+SPIClass sdSpi(HSPI);
+
+class PosixSdBacking final : public RingBackingStore {
+    int fd_=-1;
+public:
+    bool openFile(const char* path) {
+        closeFile();
+        fd_=::open(path,O_RDWR|O_CREAT|O_TRUNC,0666);
+        return fd_>=0;
+    }
+    void closeFile() {
+        if(fd_>=0){::close(fd_);fd_=-1;}
+    }
+    bool writeAt(uint32_t offset,const uint8_t* data,size_t length) override {
+        if(fd_<0)return false;
+        if(::lseek(fd_,static_cast<off_t>(offset),SEEK_SET)<0)return false;
+        size_t done=0;
+        while(done<length){
+            ssize_t w=::write(fd_,data+done,length-done);
+            if(w<=0)return false;
+            done+=static_cast<size_t>(w);
+        }
+        return true;
+    }
+    bool readAt(uint32_t offset,uint8_t* data,size_t length) override {
+        if(fd_<0)return false;
+        if(::lseek(fd_,static_cast<off_t>(offset),SEEK_SET)<0)return false;
+        size_t done=0;
+        while(done<length){
+            ssize_t r=::read(fd_,data+done,length-done);
+            if(r<=0)return false;
+            done+=static_cast<size_t>(r);
+        }
+        return true;
+    }
+    void reset() override {
+        if(fd_>=0)::lseek(fd_,0,SEEK_SET);
+    }
+};
+
+PosixSdBacking sdBacking;
+TieredAudioBuffer<INGRESS_RAM_BYTES,EGRESS_RAM_BYTES,SD_RING_BYTES> ring;
 std::atomic<State> state{State::Demo};
 std::atomic<bool> cancel{true},netIdle{true},netDone{true},headersReady{false},decoderBusy{false};
+std::atomic<bool> storagePause{false},storagePaused{false};
 std::atomic<uint32_t> underruns{0},reconnects{0},received{0},blocks{0};
-std::atomic<uint32_t> minimum{BUFFER_CAPACITY},maxGap{0};
+std::atomic<uint32_t> minimum{INGRESS_RAM_BYTES+EGRESS_RAM_BYTES},maxGap{0};
 std::atomic<uint32_t> pcmFrames{0},pcmMaxGap{0},pcmQueueDry{0};
 std::atomic<unsigned> pcmRate{0};
 std::atomic<bool> testing{false},labStream{false};
@@ -58,13 +116,72 @@ char relayBaseUrl[192]={};
 struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false,economy=false,useRelay=false;};
 Mp3Probe streamProbe(true);
 QueueHandle_t commands=nullptr,jobs=nullptr;
-TaskHandle_t networkHandle=nullptr,decoderHandle=nullptr;
+TaskHandle_t networkHandle=nullptr,storageHandle=nullptr,decoderHandle=nullptr;
 bool initialized=false;
 
 bool interrupted(){return cancel.load(std::memory_order_relaxed)||(commands&&uxQueueMessagesWaiting(commands));}
 void updateMinimum(uint32_t n) {
     uint32_t old=minimum.load(std::memory_order_relaxed);
     while(n<old&&!minimum.compare_exchange_weak(old,n,std::memory_order_relaxed)){}
+}
+
+// Quiesce storageTask before resetting all three tiers so SD/RAM indices never race.
+void resetTieredBuffer() {
+    storagePause.store(true,std::memory_order_release);
+    while(storageHandle&&!storagePaused.load(std::memory_order_acquire))vTaskDelay(pdMS_TO_TICKS(2));
+    ring.reset();
+    storagePause.store(false,std::memory_order_release);
+}
+
+void initSdAndOptionalRelayConfig() {
+    sdSpi.begin(SD_SCK_PIN,SD_MISO_PIN,SD_MOSI_PIN,SD_CS_PIN);
+    if(!SD.begin(SD_CS_PIN,sdSpi,20000000,"/sd",3)){
+        return;
+    }
+    // Optional zero-recompile companion relay config: /roamer-relay.txt on SD card.
+    if(!relayBaseUrl[0]){
+        int rfd=::open("/sd/roamer-relay.txt",O_RDONLY);
+        if(rfd>=0){
+            char line[192]={};
+            ssize_t n=::read(rfd,line,sizeof(line)-1);
+            ::close(rfd);
+            if(n>0){
+                line[n]=0;
+                char* nl=strpbrk(line,"\r\n");
+                if(nl)*nl=0;
+                char* start=line;
+                while(*start==' '||*start=='\t')start++;
+                size_t len=strlen(start);
+                while(len>0&&(start[len-1]==' '||start[len-1]=='\t'))start[--len]=0;
+                ParsedUrl parsed;
+                if(len&&parseStreamUrl(start,parsed,sizeof(relayBaseUrl)-1)&&!strchr(start,'?')&&!strchr(start,'#')){
+                    strncpy(relayBaseUrl,start,sizeof(relayBaseUrl)-1);
+                    relayBaseUrl[sizeof(relayBaseUrl)-1]=0;
+                }
+            }
+        }
+    }
+    const uint64_t total=SD.totalBytes(),used=SD.usedBytes();
+    if(total>used&&(total-used)>=SD_RING_BYTES+512*1024ull){
+        if(sdBacking.openFile("/sd/roamer.buf")){
+            ring.attachBacking(&sdBacking);
+        }
+    }
+}
+
+void storageTask(void*) {
+    for(;;) {
+        if(storagePause.load(std::memory_order_acquire)){
+            storagePaused.store(true,std::memory_order_release);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        storagePaused.store(false,std::memory_order_relaxed);
+        const bool done=netDone.load(std::memory_order_acquire);
+        if(!ring.pump(done)){
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
 }
 
 int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize) {
@@ -74,7 +191,7 @@ int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize) {
         return snprintf(out,outSize,
             "GET %s HTTP/1.1\r\n"
             "Host: %s%s%s\r\n"
-            "User-Agent: PixelRoamer/0.18\r\n"
+            "User-Agent: PixelRoamer/0.19\r\n"
             "Accept: audio/mpeg, audio/aac, audio/aacp, application/octet-stream\r\n"
             "Icy-MetaData: 0\r\n"
             "Connection: close\r\n\r\n",
@@ -83,7 +200,7 @@ int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize) {
     return snprintf(out,outSize,
         "GET %s HTTP/1.1\r\n"
         "Host: %s%s%s:%u\r\n"
-        "User-Agent: PixelRoamer/0.18\r\n"
+        "User-Agent: PixelRoamer/0.19\r\n"
         "Accept: audio/mpeg, audio/aac, audio/aacp, application/octet-stream\r\n"
         "Icy-MetaData: 0\r\n"
         "Connection: close\r\n\r\n",
@@ -98,6 +215,16 @@ bool writeAll(esp_transport_handle_t transport,const char* data,int len) {
         sent+=w;
     }
     return sent==len;
+}
+
+bool writeIngressAll(const uint8_t* data,size_t len) {
+    size_t pos=0;
+    while(pos<len&&!interrupted()){
+        size_t w=ring.writeIngress(data+pos,len-pos);
+        if(w)pos+=w;
+        else vTaskDelay(pdMS_TO_TICKS(3));
+    }
+    return pos==len;
 }
 
 void networkTask(void*) {
@@ -216,19 +343,26 @@ void networkTask(void*) {
                                         verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
                                         if(aacFormat.load()&&(routeHint||resolvedBitrate))bitrate=routeHint?routeHint:resolvedBitrate;
                                         size_t buffered=streamProbe.size();
-                                        if(ring.write(streamProbe.data(),buffered)!=buffered){errorCode=-4;return false;}
+                                        if(!writeIngressAll(streamProbe.data(),buffered)){
+                                            if(!interrupted())errorCode=-4;
+                                            return false;
+                                        }
                                         received.fetch_add(static_cast<uint32_t>(buffered),std::memory_order_relaxed);
                                         size_t tail=len-consumed;
                                         if(tail){
-                                            if(ring.write(buf+consumed,tail)!=tail){errorCode=-4;return false;}
+                                            if(!writeIngressAll(buf+consumed,tail)){
+                                                if(!interrupted())errorCode=-4;
+                                                return false;
+                                            }
                                             received.fetch_add(static_cast<uint32_t>(tail),std::memory_order_relaxed);
                                         }
                                         return true;
                                     }
                                     if(inRing){
-                                        ring.commitWrite(len);
-                                    } else if(ring.write(buf,len)!=len){
-                                        errorCode=-4;return false;
+                                        ring.commitIngress(len);
+                                    } else if(!writeIngressAll(buf,len)){
+                                        if(!interrupted())errorCode=-4;
+                                        return false;
                                     }
                                     received.fetch_add(static_cast<uint32_t>(len),std::memory_order_relaxed);
                                     return true;
@@ -243,14 +377,12 @@ void networkTask(void*) {
                                     size_t want=sizeof(probeBuf);
                                     bool directToRing=false;
                                     if(verified){
-                                        const size_t freeTotal=ring.free();
-                                        if(!freeTotal||(freeTotal<512&&ring.size()>8192)){
-                                            vTaskDelay(pdMS_TO_TICKS(8));lastByte=millis();continue;
+                                        const size_t freeTotal=ring.ingressFree();
+                                        if(!freeTotal||(freeTotal<512&&ring.ingressSize()>4096)){
+                                            vTaskDelay(pdMS_TO_TICKS(5));lastByte=millis();continue;
                                         }
-                                        size_t span=ring.writeSpan(dst);
-                                        if(!span){vTaskDelay(pdMS_TO_TICKS(4));lastByte=millis();continue;}
-                                        // Single-packet read: returns immediately when first TCP/TLS
-                                        // bytes arrive, and drains up to 2 KiB when data is queued.
+                                        size_t span=ring.writeIngressSpan(dst);
+                                        if(!span){vTaskDelay(pdMS_TO_TICKS(3));lastByte=millis();continue;}
                                         want=span>2048?2048:span;
                                         directToRing=true;
                                     }
@@ -300,11 +432,18 @@ void networkTask(void*) {
 class BufferedSource:public AudioFileSource {
     uint32_t position_=0;
     bool open_=true;
-    StarvationGate gate_{0};
+    StarvationGate gate_{0,INGRESS_RAM_BYTES+EGRESS_RAM_BYTES};
     RecoveryDeadline recovery_;
     RouteHealth health_;
+    size_t policyCapacity()const {
+        return ring.backingEnabled()?BUFFER_CAPACITY:(INGRESS_RAM_BYTES+EGRESS_RAM_BYTES);
+    }
 public:
-    void reset(){position_=0;open_=true;gate_.reset(millis());recovery_.reset();health_.reset(millis());}
+    void reset(){
+        position_=0;open_=true;
+        gate_=StarvationGate(millis(),policyCapacity());
+        recovery_.reset();health_.reset(millis());
+    }
     bool isOpen() override{return open_&&!interrupted();}
     bool close() override{open_=false;return true;}
     uint32_t getPos() override{return position_;}
@@ -312,16 +451,24 @@ public:
         if(!length||!isOpen())return 0;
         for(;;) {
             if(!isOpen())return 0;
-            const size_t available=ring.size();
-            updateMinimum(static_cast<uint32_t>(available));
-            auto decision=gate_.poll(available,netDone.load(std::memory_order_acquire),
-                                     bitrate.load(std::memory_order_relaxed),millis(),
+            const size_t egressAvail=ring.egressSize();
+            const size_t totalAvail=ring.totalBuffered();
+            updateMinimum(static_cast<uint32_t>(totalAvail));
+            const bool done=ring.consumerFinished(netDone.load(std::memory_order_acquire));
+            // When recovering, measure totalBuffered (RAM + SD); while playing, check
+            // egressAvail so we only block when egress is actually empty.
+            const size_t pollBytes=gate_.recovering()?totalAvail:egressAvail;
+            auto decision=gate_.poll(pollBytes,done,bitrate.load(std::memory_order_relaxed),millis(),
                                      pcmFrames.load(std::memory_order_relaxed),
                                      pcmRate.load(std::memory_order_relaxed));
             if(decision==StarvationGate::Ready||decision==StarvationGate::Resumed) {
-                if(decision==StarvationGate::Resumed&&available){recovery_.reset();state=State::Playing;fadeIn=true;}
-                uint32_t count=static_cast<uint32_t>(ring.read(static_cast<uint8_t*>(destination),length));
-                position_+=count;return count;
+                if(decision==StarvationGate::Resumed&&totalAvail){
+                    if(!egressAvail&&!done){vTaskDelay(pdMS_TO_TICKS(2));continue;}
+                    recovery_.reset();state=State::Playing;fadeIn=true;
+                }
+                uint32_t count=static_cast<uint32_t>(ring.readEgress(static_cast<uint8_t*>(destination),length));
+                if(count||done){position_+=count;return count;}
+                vTaskDelay(pdMS_TO_TICKS(2));continue;
             }
             if(decision==StarvationGate::EnterRecovery) {
                 underruns.fetch_add(1);state=State::Rebuffer;recovery_.start(millis());
@@ -330,8 +477,6 @@ public:
                 }
             }
             if(recovery_.expired(millis())){errorCode=-18;open_=false;return 0;}
-            // A missing packet is not EOF: don't tear down the decoder just
-            // because the network producer is briefly behind.
             vTaskDelay(pdMS_TO_TICKS(gate_.recovering()?10:2));
         }
     }
@@ -359,7 +504,6 @@ class PcmOutput:public AudioOutput {
         if(sent_){
             uint32_t gap=now-lastQueued_;
             if(gap>pcmMaxGap.load(std::memory_order_relaxed))pcmMaxGap.store(gap,std::memory_order_relaxed);
-            // Conservative scheduling-gap indicator, not a hardware underrun count.
             if(gap>100)pcmQueueDry.fetch_add(1,std::memory_order_relaxed);
         }
         lastQueued_=now;sent_=true;
@@ -368,7 +512,8 @@ class PcmOutput:public AudioOutput {
         blocks.fetch_add(1,std::memory_order_relaxed);
         pending_.reset();
         const bool adaptiveOn=!testing.load(std::memory_order_relaxed)&&!netDone.load(std::memory_order_relaxed);
-        playout_.updateFill(ring.size(),BUFFER_CAPACITY,adaptiveOn);
+        const size_t cushionCap=ring.backingEnabled()?SD_ADAPTIVE_CUSHION:RAM_ADAPTIVE_CUSHION;
+        playout_.updateFill(ring.totalBuffered(),cushionCap,adaptiveOn);
         playoutPermille.store(playout_.permille(),std::memory_order_relaxed);
         return true;
     }
@@ -412,8 +557,6 @@ public:
     bool SetChannels(int ch) override {if(ch!=1&&ch!=2)return false;channels=ch;return true;}
     bool ConsumeSample(int16_t sample[2]) override {
         if(!active_||failed_)return false;
-        // Check the command queue once per 256-frame DMA block (~5-6 ms) instead
-        // of entering a FreeRTOS critical section 48,000 times per second.
         if(hasCarry_){
             if(pending_.full()&&(interrupted()||!queueBlock()))return false;
             pending_.push(carrySample_);
@@ -447,8 +590,7 @@ public:
     }
 };
 
-// MP3 and AAC are mutually exclusive and share one bounded arena. Recreate
-// each decoder before reuse: AAC initializes state inside the arena in its ctor.
+// MP3 and AAC are mutually exclusive and share one bounded arena.
 alignas(8) uint8_t decoderMemory[32768];
 static_assert(AudioGeneratorMP3::preAllocSize()<=sizeof(decoderMemory),"MP3 arena too small");
 BufferedSource source;
@@ -481,7 +623,6 @@ void decoderTask(void*) {
     static Command job;
     for(;;) {
         decoderBusy=false;
-        // Publish activity before removing the pending command from the queue.
         if(xQueuePeek(commands,&job,portMAX_DELAY)!=pdTRUE)continue;
         decoderBusy=true;
         if(xQueueReceive(commands,&job,0)!=pdTRUE)continue;
@@ -492,14 +633,12 @@ void decoderTask(void*) {
         }
         routeIndex=0;routeCount=0;relayActive=false;playoutPermille=1000;
         if(!job.test)toneStage=0;
-        underruns=0;reconnects=0;received=0;blocks=0;minimum=BUFFER_CAPACITY;maxGap=0;
+        underruns=0;reconnects=0;received=0;blocks=0;minimum=static_cast<uint32_t>(ring.totalCapacity());maxGap=0;
         pcmFrames=0;pcmMaxGap=0;pcmQueueDry=0;pcmRate=0;
         if(job.test){
             errorCode=0;aacFormat=false;cancel=false;testing=true;toneStage=2;state=State::Playing;
             output.SetRate(48000);
             if(output.begin()){
-                // Five seconds at a low level. This exercises the identical DMA
-                // output path without Wi-Fi, stream source, or MP3 decoding.
                 for(unsigned frame=0;frame<240000&&!interrupted()&&!output.failed();){
                     int16_t value=static_cast<int16_t>(4000*sin(2*3.141592653589793*440*frame/48000));
                     int16_t sample[2]={value,value};
@@ -528,7 +667,8 @@ void decoderTask(void*) {
             if(uxQueueMessagesWaiting(commands))break;
             if(WiFi.status()!=WL_CONNECTED){errorCode=-10;state=State::Retry;}
             else {
-                ring.reset();source.reset();job.attempt=attempt++;
+                esp_wifi_set_ps(WIFI_PS_NONE);
+                resetTieredBuffer();source.reset();job.attempt=attempt++;
                 bitrate=job.bitrateHint;aacFormat=false;errorCode=0;headersReady=false;
                 netDone=false;netIdle=false;cancel=false;
                 if(xQueueSend(jobs,&job,0)!=pdTRUE){netDone=true;netIdle=true;errorCode=-12;}
@@ -536,13 +676,17 @@ void decoderTask(void*) {
                 while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&!headersReady.load()&&
                       millis()-phaseStarted<45000)
                     vTaskDelay(pdMS_TO_TICKS(10));
+                const size_t startupCap=ring.backingEnabled()?BUFFER_CAPACITY:(INGRESS_RAM_BYTES+EGRESS_RAM_BYTES);
                 if(headersReady.load()&&!uxQueueMessagesWaiting(commands)){
                     state=State::Prebuffer;phaseStarted=millis();
                     while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&
-                          ring.size()<BufferPolicy::target(bitrate.load(),false)&&millis()-phaseStarted<30000)
+                          (ring.totalBuffered()<BufferPolicy::target(bitrate.load(),false,startupCap)||ring.egressSize()<4096)&&
+                          millis()-phaseStarted<30000)
                         vTaskDelay(pdMS_TO_TICKS(10));
                 }
-                bool ready=!uxQueueMessagesWaiting(commands)&&ring.size()>=BufferPolicy::target(bitrate.load(),false);
+                bool ready=!uxQueueMessagesWaiting(commands)&&
+                           ring.totalBuffered()>=BufferPolicy::target(bitrate.load(),false,startupCap)&&
+                           ring.egressSize()>0;
                 if(!ready&&!netDone.load()&&!uxQueueMessagesWaiting(commands))
                     errorCode=headersReady.load()?-13:-2;
                 uint32_t before=pcmFrames.load();
@@ -555,19 +699,17 @@ void decoderTask(void*) {
                         played=true;playingSince=millis();state=State::Playing;
                         while(decoder->isRunning()&&!output.failed()&&!uxQueueMessagesWaiting(commands)) {
                             if(!decoder->loop())break;
-                            // i2s_write supplies hardware-clocked backpressure.
                             taskYIELD();
                         }
                         playingMs=millis()-playingSince;
                     } else {if(!errorCode.load())errorCode=-14;fatal=true;}
                 }
-                // Stop producer, join it, then and only then reset the SPSC buffer.
                 cancel=true;
                 if(decoderAttempted)decoder->stop();
                 destroyDecoder();
                 output.stop();
                 while(!netIdle.load())vTaskDelay(pdMS_TO_TICKS(5));
-                ring.reset();
+                resetTieredBuffer();
                 unsigned rate=pcmRate.load();
                 if(played&&rate&&pcmFrames.load()-before>=rate*10u){
                     consecutiveFailures=0;acquisitionStarted=millis();
@@ -590,18 +732,20 @@ void decoderTask(void*) {
 
 bool begin() {
     if(initialized)return true;
+    initSdAndOptionalRelayConfig();
     commands=xQueueCreate(1,sizeof(Command));jobs=xQueueCreate(1,sizeof(Command));
     if(!commands||!jobs){
         if(commands)vQueueDelete(commands);
         if(jobs)vQueueDelete(jobs);
         commands=jobs=nullptr;state=State::Error;errorCode=-15;return false;
     }
-    // Large buffers in networkTask/decoderTask are static, keeping stack headroom high.
     if(xTaskCreatePinnedToCore(networkTask,"radio-net",10240,nullptr,2,&networkHandle,0)!=pdPASS||
+       xTaskCreatePinnedToCore(storageTask,"radio-sd",4096,nullptr,1,&storageHandle,0)!=pdPASS||
        xTaskCreatePinnedToCore(decoderTask,"radio-mp3",8192,nullptr,3,&decoderHandle,1)!=pdPASS) {
         if(networkHandle)vTaskDelete(networkHandle);
+        if(storageHandle)vTaskDelete(storageHandle);
         vQueueDelete(commands);vQueueDelete(jobs);
-        commands=jobs=nullptr;networkHandle=nullptr;state=State::Error;errorCode=-15;return false;
+        commands=jobs=nullptr;networkHandle=nullptr;storageHandle=nullptr;state=State::Error;errorCode=-15;return false;
     }
     initialized=true;return true;
 }
@@ -624,16 +768,16 @@ uint8_t volume(){return volumeStep.load(std::memory_order_relaxed);}
 bool muted(){return mutedOutput.load(std::memory_order_relaxed);}
 void setEconomy(bool enabled){economyMode=enabled;}
 void setRelay(const char* baseUrl,bool enabled) {
-    ParsedUrl parsed;
-    if(baseUrl&&baseUrl[0]&&parseStreamUrl(baseUrl,parsed,sizeof(relayBaseUrl)-1)&&!strchr(baseUrl,'?')&&!strchr(baseUrl,'#')){
-        strncpy(relayBaseUrl,baseUrl,sizeof(relayBaseUrl)-1);
-        relayBaseUrl[sizeof(relayBaseUrl)-1]=0;
-        relayMode=enabled;
-    } else {
-        relayBaseUrl[0]=0;
-        relayMode=false;
+    if(baseUrl&&baseUrl[0]){
+        ParsedUrl parsed;
+        if(parseStreamUrl(baseUrl,parsed,sizeof(relayBaseUrl)-1)&&!strchr(baseUrl,'?')&&!strchr(baseUrl,'#')){
+            strncpy(relayBaseUrl,baseUrl,sizeof(relayBaseUrl)-1);
+            relayBaseUrl[sizeof(relayBaseUrl)-1]=0;
+        }
     }
+    relayMode=enabled&&relayBaseUrl[0]!=0;
 }
+bool relayConfigured(){return relayBaseUrl[0]!=0;}
 bool relayEnabled(){return relayMode.load()&&relayBaseUrl[0]!=0;}
 bool testTone(){
     if(!initialized)return false;
@@ -653,13 +797,14 @@ Stats stats() {
     const bool idleTasks=!pendingCommand&&!decoderBusy.load()&&netIdle.load();
     const State current=state.load();
     const bool idle=idleTasks&&(current==State::Demo||current==State::Stopped||current==State::Error);
-    return {current,static_cast<uint32_t>(ring.size()),underruns.load(),reconnects.load(),
+    return {current,static_cast<uint32_t>(ring.totalBuffered()),underruns.load(),reconnects.load(),
             received.load(),blocks.load(),minimum.load(),maxGap.load(),bitrate.load(),errorCode.load(),routeIndex.load(),routeCount.load(),
             pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load(),idle,
-            relayActive.load(),playoutPermille.load(std::memory_order_relaxed)};
+            relayActive.load(),playoutPermille.load(std::memory_order_relaxed),
+            static_cast<uint32_t>(ring.totalCapacity()),ring.backingBuffered(),ring.backingEnabled()};
 }
 bool allowFrame() {
-    return toneStage.load()==1||testing.load()||state.load()!=State::Playing||ring.size()>BufferPolicy::renderGuard(bitrate.load());
+    return toneStage.load()==1||testing.load()||state.load()!=State::Playing||ring.egressSize()>BufferPolicy::renderGuard(bitrate.load());
 }
 const char* stateName(State s) {
     static const char* names[]={"DEMO","CONNECTING","PREBUFFER","PLAYING","REBUFFER","RETRY","STOPPED","ERROR"};
