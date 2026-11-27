@@ -16,6 +16,8 @@ struct Stats {
     bool labStream;
     bool aac;
     bool idle;
+    bool relayActive;
+    unsigned playoutPermille;
 };
 bool begin();
 bool play(const char* url,unsigned bitrateHint=128);
@@ -26,6 +28,8 @@ void setMuted(bool muted);
 uint8_t volume();
 bool muted();
 void setEconomy(bool enabled);
+void setRelay(const char* baseUrl,bool enabled);
+bool relayEnabled();
 bool testTone();
 bool testStream(const char* url);
 Stats stats();

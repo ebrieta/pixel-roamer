@@ -4,6 +4,7 @@
 #include <esp_heap_caps.h>
 #include "roamer.h"
 #include "audio_service.h"
+#include "audio_buffer.h"
 #include "station_catalog.h"
 #include "power_policy.h"
 #include "wifi_settings.h"
@@ -17,6 +18,9 @@
 #include "secrets.h"
 #else
 #include "secrets.example.h"
+#endif
+#ifndef ROAMER_RELAY_URL
+#define ROAMER_RELAY_URL ""
 #endif
 
 Preferences prefs;
@@ -35,7 +39,7 @@ bool audioConfigured=false,audioRequested=false;
 bool audioReady=false;
 bool diagnosticsOpen=false;
 unsigned receiveKbps=0,pcmPerSecond=0;
-bool manualMode=false,economyMode=true;
+bool manualMode=false,economyMode=true,relayPreferred=false;
 enum class CatalogView : uint8_t {Seed,Directory,Favorites};
 CatalogView catalogView=CatalogView::Seed;
 int lastReportedRadioState=-1;
@@ -182,16 +186,16 @@ static void present() {
         auto s=radio::stats();auto& d=M5Cardputer.Display;
         d.startWrite();d.fillScreen(0x080f1bu);d.setTextSize(1);d.setTextWrap(false);
         d.setTextColor(0xffb454u,0x080f1bu);d.setCursor(5,5);
-        d.printf("v0.16 %s %s CPU%u",economyMode?"ECO":"STD",s.aac?"AAC":"MP3",ESP.getCpuFreqMHz());
+        d.printf("v0.18 %s %s %s CPU%u",economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.relayActive?"RLY":"DIR",ESP.getCpuFreqMHz());
         d.setTextColor(0xe7eddau,0x080f1bu);d.setCursor(5,20);
         d.printf("%s WIFI %d",s.toneStage==1?"TEST WAIT":s.testing?"TEST TONE":radio::stateName(s.state),WiFi.RSSI());
         d.setCursor(174,20);
         if(radio::muted())d.print("MUTE");
         else d.printf("VOL %u",unsigned(radio::volume())*10);
-        d.setCursor(5,33);d.printf("BUFFER %u/%u KB  MIN %u",s.buffered/1024,64,s.minimumBuffered/1024);
+        d.setCursor(5,33);d.printf("BUFFER %u/%u KB  MIN %u",s.buffered/1024,unsigned(roamer_audio::BUFFER_CAPACITY/1024),s.minimumBuffered/1024);
         d.setCursor(5,46);d.printf("RX %u Kbps  NEED ~%u",receiveKbps,s.bitrate);
         d.setCursor(5,59);d.printf("NET REBUF %u  MAX GAP %u ms",s.underruns,s.networkGapsMs);
-        d.setCursor(5,72);d.printf("PCM %u/%u frames/s",pcmPerSecond,s.pcmRate);
+        d.setCursor(5,72);d.printf("PCM %u/%u  SPD %u.%03ux",pcmPerSecond,s.pcmRate,s.playoutPermille/1000,s.playoutPermille%1000);
         d.setCursor(5,85);d.printf("PCM GAP %u ms  LATE %u",s.pcmMaxGapMs,s.pcmQueueDry);
         d.setCursor(5,98);d.printf("HEAP %u  MAX %u",ESP.getFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         d.setCursor(5,111);d.printf("ERROR %d  ROUTE %u/%u",s.error,s.route,s.routeCount);
@@ -220,6 +224,8 @@ void setup() {
     setCpuFrequencyMhz(240);
     auto cfg=M5.config();
     cfg.internal_mic=false;
+    cfg.internal_imu=false;
+    cfg.internal_rtc=false;
     cfg.internal_spk=true;
     M5Cardputer.begin(cfg,true);
     M5Cardputer.Speaker.end();
@@ -232,6 +238,8 @@ void setup() {
     if(manualMode){roamer_catalog_begin(1);roamer_station_set(0,"TEST STREAM","LOCAL TEST","MP3",0,0,0);}
     prefs.begin("pixelroamer",false);
     economyMode=prefs.getBool("economy",true);radio::setEconomy(economyMode);
+    relayPreferred=prefs.getBool("relay",strlen(ROAMER_RELAY_URL)>0);
+    radio::setRelay(ROAMER_RELAY_URL,relayPreferred);
     radio::setVolume(prefs.getUChar("volume",roamer_audio::defaultVolume));
     roamer_volume(radio::volume()*10,radio::muted());
     migrateFavoriteBadges();
@@ -262,7 +270,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.println("Pixel Roamer 0.16: T local tone; L LAN MP3; W Wi-Fi; D audio diagnostics; K favorites; Space play/stop; H help. No credentials are logged.");
+    Serial.println("Pixel Roamer 0.18: T local tone; L LAN MP3; R relay toggle; W Wi-Fi; D audio diagnostics; K favorites; Space play/stop; H help. No credentials are logged.");
 }
 void loop() {
     M5Cardputer.update();
@@ -316,6 +324,7 @@ void loop() {
         if(kb.isKeyPressed(']'))keys|=1u<<22;
         if(letterPressed('m'))keys|=1u<<23;
         if(letterPressed('k'))keys|=1u<<24;
+        if(letterPressed('r'))keys|=1u<<26;
     }
     const uint32_t newlyPressed=keys&~previousKeys;
     // A key wakes the display first; it cannot also change station or start audio.
@@ -341,6 +350,17 @@ void loop() {
         economyMode=!economyMode;radio::setEconomy(economyMode);
         prefs.putBool("economy",economyMode);
         if(audioRequested)audioRequested=startSelected();
+        dirty=true;
+    }
+    if(newlyPressed&(1u<<26)){
+        if(strlen(ROAMER_RELAY_URL)>0){
+            relayPreferred=!relayPreferred;
+            radio::setRelay(ROAMER_RELAY_URL,relayPreferred);
+            prefs.putBool("relay",relayPreferred);
+            if(audioRequested)audioRequested=startSelected();
+        } else if(Serial){
+            Serial.println("Relay not configured: set ROAMER_RELAY_URL in include/secrets.h.");
+        }
         dirty=true;
     }
     if(newlyPressed&(1u<<19)){
@@ -415,10 +435,11 @@ void loop() {
         receiveKbps=s.received>=previousReceived?(uint64_t)(s.received-previousReceived)*8/elapsed:0;
         pcmPerSecond=s.pcmFrames>=previousFrames?(uint64_t)(s.pcmFrames-previousFrames)*1000/elapsed:0;
         previousReceived=s.received;previousFrames=s.pcmFrames;
-        roamer_audio_status((int)s.state,s.buffered*100/(64*1024),s.underruns);
+        roamer_audio_status((int)s.state,static_cast<int>(uint64_t(s.buffered)*100/roamer_audio::BUFFER_CAPACITY),s.underruns);
         // Keep serial diagnostics off during idle and screen-off periods.
-        if(audioRequested&&Serial&&!screenOff)Serial.printf("audio=%s buffer=%u refill=%u reconnects=%u pcm=%u heap=%u largest=%u error=%d route=%u/%u\n",
-            radio::stateName(s.state),s.buffered,s.underruns,s.reconnects,s.pcmBlocks,ESP.getFreeHeap(),
+        if(audioRequested&&Serial&&!screenOff)Serial.printf("audio=%s mode=%s buffer=%u/%u refill=%u reconnects=%u pcm=%u spd=%u heap=%u largest=%u error=%d route=%u/%u\n",
+            radio::stateName(s.state),s.relayActive?"relay":"direct",s.buffered,unsigned(roamer_audio::BUFFER_CAPACITY),
+            s.underruns,s.reconnects,s.pcmBlocks,s.playoutPermille,ESP.getFreeHeap(),
             heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),s.error,s.route,s.routeCount);
         if(!screenOff&&(audioRequested||lastReportedRadioState!=(int)s.state))dirty=true;
         lastReportedRadioState=(int)s.state;

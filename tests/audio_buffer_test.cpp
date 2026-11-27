@@ -10,8 +10,9 @@
 using namespace roamer_audio;
 uint8_t pattern(uint32_t i){return (uint8_t)(i^(i>>8)^(i>>16));}
 
-void concurrentTest() {
-    SpscBuffer<4096> buffer;
+template<size_t Cap>
+void concurrentCopyTest(const char* label) {
+    SpscBuffer<Cap> buffer;
     constexpr uint32_t total=8*1024*1024;
     std::thread producer([&]{
         uint8_t data[257];uint32_t position=0;
@@ -29,7 +30,33 @@ void concurrentTest() {
         position+=n;if(!n)std::this_thread::yield();
     }
     producer.join();assert(buffer.size()==0);
-    printf("PASS concurrent SPSC: 8 MiB byte-accurate, wrapping, backpressure\n");
+    printf("PASS concurrent SPSC (%s, cap=%zu): 8 MiB byte-accurate, wrapping, backpressure\n",label,Cap);
+}
+
+void concurrentZeroCopySpanTest() {
+    // Non-power-of-two capacity exercising writeSpan/commitWrite wrap edges.
+    SpscBuffer<5000> buffer;
+    constexpr uint32_t total=4*1024*1024;
+    std::thread producer([&]{
+        uint32_t position=0;
+        while(position<total) {
+            uint8_t* dst=nullptr;
+            size_t span=buffer.writeSpan(dst);
+            if(!span){std::this_thread::yield();continue;}
+            size_t take=std::min<size_t>(span,std::min<uint32_t>(733,total-position));
+            for(size_t j=0;j<take;j++)dst[j]=pattern(position+j);
+            buffer.commitWrite(take);
+            position+=take;
+        }
+    });
+    uint8_t out[419];uint32_t position=0;
+    while(position<total) {
+        size_t n=buffer.read(out,sizeof(out));
+        for(size_t j=0;j<n;j++)assert(out[j]==pattern(position+j));
+        position+=n;if(!n)std::this_thread::yield();
+    }
+    producer.join();assert(buffer.size()==0);
+    printf("PASS zero-copy writeSpan SPSC (non-pow2 cap=5000): 4 MiB byte-accurate\n");
 }
 
 void metadataTest() {
@@ -62,15 +89,38 @@ void metadataTest() {
 
 void gateTest() {
     StarvationGate gate(100);
+    const size_t rec128=BufferPolicy::target(128,true);
+    assert(rec128==BUFFER_CAPACITY*7/8);
     assert(gate.poll(0,false,128,100)==StarvationGate::Wait);
     assert(gate.poll(0,false,128,129)==StarvationGate::Wait);
     assert(gate.poll(0,false,128,130)==StarvationGate::EnterRecovery);
     assert(gate.poll(16000,false,128,500)==StarvationGate::Wait);
-    assert(gate.poll(57343,false,128,800)==StarvationGate::Wait);
-    assert(gate.poll(57344,false,128,900)==StarvationGate::Resumed);
+    assert(gate.poll(rec128-1,false,128,800)==StarvationGate::Wait);
+    assert(gate.poll(rec128,false,128,900)==StarvationGate::Resumed);
     assert(BufferPolicy::target(48,false)==49152);
     // A five-second live refill at 48 kbps leaves room for the stall itself.
     assert(BufferPolicy::target(48,true)==30000);
+    assert(BufferPolicy::target(320,true)==BUFFER_CAPACITY*7/8);
+    assert(BufferPolicy::target(128,false)==49152);
+
+    // Paced 8 ms packets at 128 kbps stay well below 64 ms low-water mark yet
+    // sustain full 48 kHz PCM output without triggering false rebuffers.
+    StarvationGate paced(0);
+    for(unsigned ms=0;ms<20000;ms+=8){
+        assert(paced.poll(128,false,128,ms,ms*48,48000)==StarvationGate::Ready);
+        assert(paced.poll(0,false,128,ms+1,ms*48,48000)==StarvationGate::Wait);
+    }
+    assert(paced.poll(0,false,128,20040,20040*48,48000)==StarvationGate::EnterRecovery);
+
+    // Under-rate trickle (never empty for 30 ms, but producing only 75% PCM) must recover.
+    StarvationGate trickle(0);
+    bool entered=false;
+    for(unsigned ms=0;ms<=1500;ms+=10){
+        auto res=trickle.poll(64,false,128,ms,ms*36,48000);
+        if(res==StarvationGate::EnterRecovery){entered=true;break;}
+    }
+    assert(entered);
+
     StarvationGate shortGap(0);
     assert(shortGap.poll(10,false,128,7)==StarvationGate::Ready);
     assert(!shortGap.recovering());
@@ -79,13 +129,11 @@ void gateTest() {
     StarvationGate wrap(0xfffffff0u);
     assert(wrap.poll(0,false,128,0xfffffff0u)==StarvationGate::Wait);
     assert(wrap.poll(0,false,128,14)==StarvationGate::EnterRecovery);
-    assert(BufferPolicy::target(320,true)==57344);
-    assert(BufferPolicy::target(128,false)==49152);
     StarvationGate packetGap(0);
     assert(packetGap.poll(1000,false,128,0)==StarvationGate::Ready);
     assert(packetGap.poll(1100,false,128,29)==StarvationGate::Ready);
     assert(!packetGap.recovering());
-    printf("PASS recovery gate: grace, hysteresis, EOF, clock wrap, bounded thresholds\n");
+    printf("PASS recovery gate: paced input, trickle watch, grace, hysteresis, EOF, clock wrap\n");
 }
 
 void recoveryDeadlineTest() {
@@ -101,7 +149,7 @@ void recoveryDeadlineTest() {
                 auto decision=gate.poll(available,false,kbps,now);
                 if(decision==StarvationGate::EnterRecovery)deadline.start(now);
                 if(decision==StarvationGate::Resumed){
-                    assert(!deadline.expired(now)&&now<=9000);
+                    assert(!deadline.expired(now)&&now<=9200);
                     resumed=true;break;
                 }
                 if(deadline.expired(now)){assert(now==12030);expired=true;break;}
@@ -109,7 +157,7 @@ void recoveryDeadlineTest() {
             assert(resumed==(mode==0)&&expired==(mode!=0));
         }
     }
-    puts("PASS live recovery: 32/48/64/128/320 kbps resume after a 4 s stall; dead and trickling routes expire");
+    puts("PASS live recovery: 32/48/64/128/320 kbps resume within 12 s deadline; dead and trickling routes expire");
 }
 
 struct Result {unsigned capacity,kbps,stallMs,startupMs,gaps,pausedMs;};
@@ -118,7 +166,7 @@ Result simulate(unsigned kbps,unsigned stallMs,bool jitter=false,unsigned supply
     SpscBuffer<Capacity> buffer;
     uint8_t bytes[128]={},sink[128];
     bool started=false;
-    unsigned startup=0,gaps=0,paused=0;
+    unsigned startup=0,gaps=0,paused=0,frames=0;
     StarvationGate gate(0,Capacity);
     unsigned networkKbps=supplyKbps?supplyKbps:kbps*2;
     // Deterministic 40 s experiment. Stalls begin after the buffer is full.
@@ -133,34 +181,45 @@ Result simulate(unsigned kbps,unsigned stallMs,bool jitter=false,unsigned supply
             if(buffer.size()>=BufferPolicy::target(kbps,false,Capacity)){started=true;startup=now;}
             else continue;
         }
-        auto decision=gate.poll(buffer.size(),false,kbps,now);
+        auto decision=gate.poll(buffer.size(),false,kbps,now,frames,48000);
         if(decision==StarvationGate::EnterRecovery)gaps++;
         if(decision==StarvationGate::Wait||decision==StarvationGate::EnterRecovery){paused++;continue;}
         size_t consumed=buffer.read(sink,kbps/8);
+        frames+=static_cast<unsigned>(consumed*48/(kbps/8));
         if(consumed<kbps/8)paused++;
     }
     return {(unsigned)Capacity,kbps,stallMs,startup,gaps,paused};
 }
+
 int main() {
-    concurrentTest();metadataTest();gateTest();recoveryDeadlineTest();
+    concurrentCopyTest<4096>("pow2");
+    concurrentCopyTest<BUFFER_CAPACITY>("80KiB-nonpow2");
+    concurrentZeroCopySpanTest();
+    metadataTest();
+    gateTest();
+    recoveryDeadlineTest();
     auto small=simulate<4096>(128,3000);
-    auto normal=simulate<65536>(128,3000);
-    auto longGap=simulate<65536>(128,6000);
-    auto highRate=simulate<65536>(192,3000);
-    auto maxRate=simulate<65536>(320,2000);
-    auto jitter=simulate<65536>(128,500,true);
-    auto low48=simulate<65536>(48,6000);
-    auto low64=simulate<65536>(64,6000);
+    auto normal=simulate<BUFFER_CAPACITY>(128,3000);
+    auto longGap=simulate<BUFFER_CAPACITY>(128,6000);
+    auto highRate=simulate<BUFFER_CAPACITY>(192,3000);
+    auto highRateLong=simulate<BUFFER_CAPACITY>(192,4000);
+    auto maxRate=simulate<BUFFER_CAPACITY>(320,2500);
+    auto jitter=simulate<BUFFER_CAPACITY>(128,500,true);
+    auto low48=simulate<BUFFER_CAPACITY>(48,6000);
+    auto low64=simulate<BUFFER_CAPACITY>(64,6000);
     assert(low48.gaps==0&&low64.gaps==0);
-    auto live48=simulate<65536>(48,6000,false,48);
-    auto live64=simulate<65536>(64,6000,false,64);
+    auto live48=simulate<BUFFER_CAPACITY>(48,6000,false,48);
+    auto live64=simulate<BUFFER_CAPACITY>(64,6000,false,64);
     assert(live48.gaps==0&&live64.gaps==0);
-    auto insufficient=simulate<65536>(128,0,false,96);
+    // 80 KiB covers a 4.5 s stall at 128 kbps and a 3.0 s stall at 192 kbps.
+    auto mid128=simulate<BUFFER_CAPACITY>(128,4500);
+    assert(mid128.gaps==0&&highRate.gaps==0);
+    auto insufficient=simulate<BUFFER_CAPACITY>(128,0,false,96);
     assert(small.gaps>0);assert(normal.gaps==0);assert(longGap.gaps==1);
-    assert(highRate.gaps==1);assert(maxRate.gaps==1);assert(jitter.gaps==0);
+    assert(highRateLong.gaps==1);assert(maxRate.gaps==1);assert(jitter.gaps==0);
     assert(insufficient.gaps>0);
     printf("\nSIMULATED, not measured audible dropouts. 40 s run; supply normally 2x bitrate.\n");
     printf("capacity_bytes,kbps,stall_ms,startup_ms,rebuffer_events,input_paused_ms\n");
-    for(auto r:{small,normal,longGap,highRate,maxRate,jitter,low48,low64,live48,live64,insufficient})
+    for(auto r:{small,normal,mid128,longGap,highRate,highRateLong,maxRate,jitter,low48,low64,live48,live64,insufficient})
         printf("%u,%u,%u,%u,%u,%u\n",r.capacity,r.kbps,r.stallMs,r.startupMs,r.gaps,r.pausedMs);
 }

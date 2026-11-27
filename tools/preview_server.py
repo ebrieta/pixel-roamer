@@ -2,10 +2,13 @@
 Binds to 127.0.0.1. Audio is relayed in memory, never saved to disk.
 """
 import argparse
+import collections
 import copy
 import http.server
 import json
 import pathlib
+import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -159,7 +162,157 @@ def stream(store,station,allow_private=False,on_format=None):
     store.set_health(uid,state='error',reason=last)
     raise catalog.SourceError('all compatible routes failed')
 
-def create_server(address,store,allow_private=False):
+class BufferedRelay:
+    """Server-side buffered audio relay for constrained clients (e.g. Cardputer ADV).
+
+    Keeps a large in-memory FIFO (default 512 KiB: ~87 s @ 48 kbps, ~32 s @ 128 kbps)
+    and silently reconnects upstream if the public broadcaster drops, shielding the
+    ESP32-S3 from TLS RAM pressure and cross-border TCP jitter.
+    """
+    def __init__(self,url,allow_private=False,buffer_bytes=512*1024,transcode_kbps=0):
+        self.url=url
+        self.allow_private=allow_private
+        self.buffer_bytes=max(32*1024,int(buffer_bytes))
+        self.transcode_kbps=max(0,int(transcode_kbps))
+        self._lock=threading.Lock()
+        self._cond=threading.Condition(self._lock)
+        self._chunks=collections.deque()
+        self._queued=0
+        self._stop=threading.Event()
+        self._ready=threading.Event()
+        self._done=False
+        self.error=None
+        self.content_type='audio/mpeg'
+        self.bitrate=128
+        self._proc=None
+        self._thread=threading.Thread(target=self._run,daemon=True)
+
+    def start(self,wait_timeout=12.0):
+        self._thread.start()
+        self._ready.wait(wait_timeout)
+        if not self._ready.is_set():
+            self.close()
+            raise catalog.SourceError('relay upstream timed out before audio frames arrived')
+        if self.error and self._queued==0:
+            self.close()
+            raise catalog.SourceError(self.error)
+        return self.content_type,self.bitrate
+
+    def _push(self,data):
+        if not data:return
+        with self._cond:
+            while self._queued>=self.buffer_bytes and not self._stop.is_set():
+                self._cond.wait(timeout=0.1)
+            if self._stop.is_set():return
+            self._chunks.append(data)
+            self._queued+=len(data)
+            self._cond.notify_all()
+
+    def _run_transcode(self):
+        ffmpeg=shutil.which('ffmpeg')
+        if not ffmpeg:return False
+        catalog.public_address(self.url,self.allow_private)
+        cmd=[
+            ffmpeg,'-nostdin','-hide_banner','-loglevel','error',
+            '-reconnect','1','-reconnect_streamed','1','-reconnect_delay_max','4',
+            '-i',self.url,'-vn','-ac','1','-ar','44100',
+            '-c:a','libmp3lame','-b:a',f'{self.transcode_kbps}k','-f','mp3','pipe:1',
+        ]
+        self.content_type='audio/mpeg'
+        self.bitrate=self.transcode_kbps
+        proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        self._proc=proc
+        try:
+            first=proc.stdout.read(4096)
+            if not first:
+                raise catalog.SourceError('ffmpeg relay produced no audio')
+            self._push(first)
+            self._ready.set()
+            while not self._stop.is_set():
+                chunk=proc.stdout.read(4096)
+                if not chunk:break
+                self._push(chunk)
+        finally:
+            try:proc.terminate()
+            except OSError:pass
+            try:proc.wait(timeout=2)
+            except Exception:
+                try:proc.kill()
+                except OSError:pass
+            self._proc=None
+        return True
+
+    def _run(self):
+        try:
+            if self.transcode_kbps and self._run_transcode():
+                return
+            codec=None
+            failures=0
+            while not self._stop.is_set() and failures<6:
+                response=None
+                try:
+                    response,parser,prefix,br=catalog.verified_stream(self.url,10,self.allow_private)
+                    if codec and parser.codec!=codec:
+                        raise catalog.SourceError('upstream codec changed during relay reconnect')
+                    if not codec:
+                        codec=parser.codec
+                        self.content_type='audio/aac' if codec=='AAC' else 'audio/mpeg'
+                        self.bitrate=br or 128
+                        self._ready.set()
+                    try:response.fp.raw._sock.settimeout(12)
+                    except AttributeError:pass
+                    failures=0
+                    self._push(prefix)
+                    while not self._stop.is_set():
+                        raw=response.read1(4096)
+                        if not raw:raise catalog.SourceError('upstream closed')
+                        clean=parser.feed(raw)
+                        if clean:self._push(clean)
+                except Exception as exc:
+                    failures+=1
+                    if not self._ready.is_set():
+                        self.error=str(exc)
+                        break
+                    self._stop.wait(min(0.5*failures,2.0))
+                finally:
+                    if response:
+                        try:response.close()
+                        except Exception:pass
+        except Exception as exc:
+            self.error=str(exc)
+        finally:
+            self._ready.set()
+            with self._cond:
+                self._done=True
+                self._cond.notify_all()
+
+    def iter_chunks(self):
+        while True:
+            with self._cond:
+                while not self._chunks and not self._done and not self._stop.is_set():
+                    self._cond.wait(timeout=0.25)
+                if self._chunks:
+                    chunk=self._chunks.popleft()
+                    self._queued-=len(chunk)
+                    self._cond.notify_all()
+                elif self._done or self._stop.is_set():
+                    return
+                else:
+                    continue
+            yield chunk
+
+    def close(self):
+        self._stop.set()
+        proc=self._proc
+        if proc:
+            try:proc.terminate()
+            except OSError:pass
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
+
+def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0):
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(catalog.ROOT/'simulator'),**kwargs)
         def json(self,data,status=200):
@@ -169,6 +322,32 @@ def create_server(address,store,allow_private=False):
             self.end_headers();self.wfile.write(body)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path=='/relay':
+                q=urllib.parse.parse_qs(path.query)
+                target=(q.get('url') or [''])[0]
+                if not catalog.valid_url(target):
+                    self.json({'error':'Invalid stream URL'},400);return
+                relay=BufferedRelay(target,allow_private=allow_private,
+                                    buffer_bytes=relay_buffer_kb*1024,
+                                    transcode_kbps=transcode_kbps)
+                try:
+                    content_type,bitrate=relay.start()
+                except Exception as exc:
+                    self.json({'error':str(exc)[:180]},502);return
+                self.send_response(200)
+                self.send_header('Content-Type',content_type)
+                self.send_header('icy-br',str(bitrate))
+                self.send_header('X-Roamer-Relay','1')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Connection','close')
+                self.end_headers()
+                self.close_connection=True
+                try:
+                    for chunk in relay.iter_chunks():
+                        self.wfile.write(chunk);self.wfile.flush()
+                except (BrokenPipeError,ConnectionResetError,OSError):pass
+                finally:relay.close()
+                return
             if path.path=='/api/explore':
                 try:
                     q=urllib.parse.parse_qs(path.query)
@@ -213,11 +392,16 @@ def create_server(address,store,allow_private=False):
     return http.server.ThreadingHTTPServer(address,Handler)
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--port',type=int,default=8765);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--bind',default='127.0.0.1',help='Bind address (use 0.0.0.0 for LAN Cardputer relay)')
+    p.add_argument('--port',type=int,default=8765)
+    p.add_argument('--relay-buffer-kb',type=int,default=512,help='In-memory server ring buffer per /relay client (KiB)')
+    p.add_argument('--transcode-kbps',type=int,default=0,help='Optional ffmpeg MP3 transcode bitrate (e.g. 64; 0=passthrough)')
+    a=p.parse_args()
     path=catalog.ROOT/'assets/global-catalog.json'
     data=json.loads((path if path.exists() else catalog.ROOT/'assets/catalog.json').read_text())
-    server=create_server(('127.0.0.1',a.port),Store(data))
-    print(f'Pixel Roamer: http://127.0.0.1:{a.port}/index.html',flush=True)
+    server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,transcode_kbps=a.transcode_kbps)
+    print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (device relay: /relay?url=... buffer={a.relay_buffer_kb}KiB)',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
     finally:server.server_close()

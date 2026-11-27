@@ -1,5 +1,7 @@
 #include "audio_service.h"
 #include "audio_buffer.h"
+#include "adaptive_playout.h"
+#include "http_stream_parser.h"
 #include "volume_control.h"
 #include "station_catalog.h"
 #include "directory_resolver.h"
@@ -9,7 +11,6 @@
 #include "route_health.h"
 #include "economy_routes.h"
 #include "framed_aac.h"
-#include "http_client_read.h"
 #include "network_clock.h"
 #include <new>
 #include <type_traits>
@@ -21,7 +22,11 @@
 #include <AudioFileSource.h>
 #include <AudioOutput.h>
 #include <AudioGeneratorMP3.h>
-#include <esp_http_client.h>
+#include <esp_transport.h>
+#include <esp_transport_tcp.h>
+#include <esp_transport_ssl.h>
+#include <esp_tls.h>
+#include <errno.h>
 #include <strings.h>
 // Arduino 2.x ships a different esp_crt_bundle.h that shadows the IDF header.
 // Use the documented IDF API and its embedded default CA bundle.
@@ -41,57 +46,69 @@ std::atomic<bool> testing{false},labStream{false};
 std::atomic<unsigned> toneStage{0};
 std::atomic<unsigned> bitrate{128};
 std::atomic<bool> aacFormat{false},economyMode{true};
+std::atomic<bool> relayMode{false},relayActive{false};
+std::atomic<unsigned> playoutPermille{1000};
 std::atomic<int> errorCode{0};
-std::atomic<bool> fadeIn{true};
+bool fadeIn=true; // Only decoderTask reads and writes this flag.
 std::atomic<unsigned> volumeStep{defaultVolume};
 std::atomic<bool> mutedOutput{false};
 static_assert(decltype(volumeStep)::is_always_lock_free&&decltype(mutedOutput)::is_always_lock_free,"PCM controls must be lock-free");
 std::atomic<unsigned> routeIndex{0},routeCount{0};
-struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false,economy=false;};
+char relayBaseUrl[192]={};
+struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false,economy=false,useRelay=false;};
 Mp3Probe streamProbe(true);
 QueueHandle_t commands=nullptr,jobs=nullptr;
 TaskHandle_t networkHandle=nullptr,decoderHandle=nullptr;
 bool initialized=false;
 
-bool interrupted(){return cancel.load()||(commands&&uxQueueMessagesWaiting(commands));}
+bool interrupted(){return cancel.load(std::memory_order_relaxed)||(commands&&uxQueueMessagesWaiting(commands));}
 void updateMinimum(uint32_t n) {
-    uint32_t old=minimum.load();
-    while(n<old&&!minimum.compare_exchange_weak(old,n)){}
+    uint32_t old=minimum.load(std::memory_order_relaxed);
+    while(n<old&&!minimum.compare_exchange_weak(old,n,std::memory_order_relaxed)){}
 }
-struct Headers {uint32_t metaint=0;bool invalidType=false,validLocation=false;};
-esp_err_t onHttp(esp_http_client_event_t* event) {
-    if(event->event_id!=HTTP_EVENT_ON_HEADER)return ESP_OK;
-    auto& h=*static_cast<Headers*>(event->user_data);
-    if(!strcasecmp(event->header_key,"icy-metaint")) {
-        long value=strtol(event->header_value,nullptr,10);
-        if(value<0||value>1024*1024)h.invalidType=true;
-        else h.metaint=(uint32_t)value;
+
+int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize) {
+    const bool ipv6=strchr(url.host,':')!=nullptr;
+    const uint16_t defaultPort=url.https?443:80;
+    if(url.port==defaultPort){
+        return snprintf(out,outSize,
+            "GET %s HTTP/1.1\r\n"
+            "Host: %s%s%s\r\n"
+            "User-Agent: PixelRoamer/0.18\r\n"
+            "Accept: audio/mpeg, audio/aac, audio/aacp, application/octet-stream\r\n"
+            "Icy-MetaData: 0\r\n"
+            "Connection: close\r\n\r\n",
+            url.path,ipv6?"[":"",url.host,ipv6?"]":"");
     }
-    if(!strcasecmp(event->header_key,"icy-br")){
-        unsigned value=strtoul(event->header_value,nullptr,10);
-        if(value>=32&&value<=320)bitrate=value;
-    }
-    if(!strcasecmp(event->header_key,"Content-Type")) {
-        const char* type=event->header_value;
-        h.invalidType=h.invalidType||(strncasecmp(type,"audio/mpeg",10)&&strncasecmp(type,"audio/mp3",9)
-            &&strncasecmp(type,"audio/aac",9)&&strncasecmp(type,"application/octet-stream",24));
-    }
-    if(!strcasecmp(event->header_key,"Location")){
-        const char* url=event->header_value;
-        // IDF's reconstructed URL omits user info and the query.
-        if(url[0]=='/'&&url[1]!='/'){
-            h.validLocation=strlen(url)<=383;
-            for(const char* p=url;*p&&h.validLocation;p++)if((unsigned char)*p<=32)h.validLocation=false;
-        } else h.validLocation=validStreamUrl(url);
-    }
-    return ESP_OK;
+    return snprintf(out,outSize,
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s%s%s:%u\r\n"
+        "User-Agent: PixelRoamer/0.18\r\n"
+        "Accept: audio/mpeg, audio/aac, audio/aacp, application/octet-stream\r\n"
+        "Icy-MetaData: 0\r\n"
+        "Connection: close\r\n\r\n",
+        url.path,ipv6?"[":"",url.host,ipv6?"]":"",unsigned(url.port));
 }
+
+bool writeAll(esp_transport_handle_t transport,const char* data,int len) {
+    int sent=0;
+    while(sent<len&&!interrupted()){
+        int w=esp_transport_write(transport,data+sent,len-sent,4000);
+        if(w<=0)return false;
+        sent+=w;
+    }
+    return sent==len;
+}
+
 void networkTask(void*) {
     static Command job;
     static SourceRoutes routes;
-    static uint8_t input[1024];
+    static char activeUrl[512],nextUrl[512],requestBuf[768];
+    static uint8_t probeBuf[512];
+    static StreamHeaderParser headerParser;
     bool alreadyResolved=false;
     unsigned routeBase=0,resolvedBitrate=0;
+    esp_transport_keep_alive_t keepAlive={true,30,5,3};
     for(;;) {
         if(xQueueReceive(jobs,&job,portMAX_DELAY)!=pdTRUE)continue;
         if(!job.attempt){routes=job.routes;alreadyResolved=false;routeBase=0;resolvedBitrate=0;}
@@ -107,95 +124,179 @@ void networkTask(void*) {
         if(interrupted()){netDone=true;netIdle=true;continue;}
         const unsigned ecoCount=resolvedBitrate?0:eco.count;
         const unsigned count=routes.count+ecoCount;
+        if(!count){errorCode=-7;netDone=true;netIdle=true;continue;}
         const unsigned route=(job.attempt-routeBase)%count;
         const char* sourceUrl=route<ecoCount?eco.entries[route].url:routes.urls[route-ecoCount];
         const unsigned routeHint=route<ecoCount?eco.entries[route].bitrate:routes.hints[route-ecoCount];
         if(routeHint||resolvedBitrate)bitrate=routeHint?routeHint:resolvedBitrate;
-        bool usedHttps=isHttps(sourceUrl);
         routeIndex=route+1;routeCount=count;
-        Headers headers;streamProbe.reset();bool verified=false;
-        esp_http_client_config_t cfg={};
-        cfg.url=sourceUrl;cfg.timeout_ms=10000;cfg.disable_auto_redirect=true;cfg.buffer_size=2048;cfg.buffer_size_tx=512;
-        cfg.event_handler=onHttp;cfg.user_data=&headers;
-        cfg.crt_bundle_attach=esp_crt_bundle_attach;
-        cfg.keep_alive_enable=true;
-        auto client=esp_http_client_init(&cfg);
-        bool opened=false;
-        if(client) {
-            esp_http_client_set_header(client,"Icy-MetaData","0");
-            esp_http_client_set_header(client,"Accept","audio/mpeg, audio/aac, audio/aacp, application/octet-stream");
-            esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.3");
-            for(int redirect=0;redirect<4&&!interrupted();redirect++) {
-                if(usedHttps&&!network::ensureClockSynced(10000,interrupted)){
-                    if(!interrupted())errorCode=-11;
-                    break;
-                }
-                headers=Headers{};
-                int result=esp_http_client_open(client,0);
-                if(result!=ESP_OK){errorCode=result;break;}
-                opened=true;
-                if(interrupted())break;
-                if(esp_http_client_fetch_headers(client)<0){errorCode=-2;break;}
-                if(interrupted())break;
-                int code=esp_http_client_get_status_code(client);
-                if(code==200) {
-                    if(headers.invalidType){errorCode=-3;break;}
-                    esp_http_client_set_timeout_ms(client,450);
-                    headersReady=true;
-                    IcyStripper stripper;stripper.reset(headers.metaint);
-                    uint32_t lastByte=millis();
-                    while(!interrupted()) {
-                        size_t free=ring.free();
-                        if(!free||(free<256&&ring.size()>8192)){
-                            vTaskDelay(pdMS_TO_TICKS(5));lastByte=millis();continue;
-                        }
-                        int want=(int)(free>sizeof(input)?sizeof(input):free);
-                        int n=esp_http_client_read(client,(char*)input,want);
-                        if(interrupted())break;
-                        if(n<=0){
-                            auto result=httpClientReadResult(client,n);
-                            if(result.kind!=HttpRead::Timeout){
-                                if(result.error)errorCode=result.error;
-                                break;
-                            }
-                            if(millis()-lastByte>12000){errorCode=-6;break;}
-                            vTaskDelay(pdMS_TO_TICKS(5));continue;
-                        }
-                        uint32_t now=millis(),gap=now-lastByte;lastByte=now;
-                        if(gap>maxGap.load())maxGap=gap;
-                        size_t clean=stripper.process(input,(size_t)n,input),consumed=0;
-                        if(!verified){
-                            int verdict=streamProbe.feed(input,clean,consumed);
-                            if(verdict<0){errorCode=-16;break;}
-                            if(!verdict)continue;
-                            verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
-                            if(aacFormat.load()&&(routeHint||resolvedBitrate))bitrate=routeHint?routeHint:resolvedBitrate;
-                            size_t buffered=streamProbe.size();
-                            if(ring.write(streamProbe.data(),buffered)!=buffered){errorCode=-4;break;}
-                            received.fetch_add((uint32_t)buffered);
-                        }
-                        // Once verified, the consumer can only increase free space.
-                        size_t tail=clean-consumed;
-                        if(tail&&ring.write(input+consumed,tail)!=tail){errorCode=-4;break;}
-                        received.fetch_add((uint32_t)tail);
-                    }
-                    break;
-                }
-                if(code<300||code>399){errorCode=code;break;}
-                if(redirect==3||!headers.validLocation||esp_http_client_set_redirection(client)!=ESP_OK){errorCode=-7;break;}
-                char next[385]={}; // Detect truncation past the 383-byte route limit.
-                if(esp_http_client_get_url(client,next,sizeof(next))!=ESP_OK){errorCode=-7;break;}
-                int redirectError=checkStreamRedirect(next,usedHttps);
-                if(redirectError){errorCode=redirectError;break;}
-                esp_http_client_close(client);opened=false;
+
+        // Optional companion relay on first pass; if relay is unreachable, fall
+        // back to direct routes automatically on later attempts.
+        bool usingRelay=false;
+        if(job.useRelay&&!job.lab&&relayBaseUrl[0]&&job.attempt<count){
+            if(buildRelayUrl(relayBaseUrl,sourceUrl,activeUrl,sizeof(activeUrl)))usingRelay=true;
+        }
+        if(!usingRelay){
+            strncpy(activeUrl,sourceUrl,sizeof(activeUrl)-1);
+            activeUrl[sizeof(activeUrl)-1]=0;
+        }
+        relayActive=usingRelay;
+        bool usedHttps=isHttps(activeUrl);
+        streamProbe.reset();bool verified=false;
+
+        for(int redirect=0;redirect<4&&!interrupted();redirect++) {
+            ParsedUrl parsed;
+            if(!parseStreamUrl(activeUrl,parsed,sizeof(activeUrl)-1)){errorCode=-7;break;}
+            usedHttps|=parsed.https;
+            if(parsed.https&&!network::ensureClockSynced(10000,interrupted)){
+                if(!interrupted())errorCode=-11;
+                break;
             }
-            if(opened)esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-        } else errorCode=-9;
+            esp_transport_handle_t transport=parsed.https?esp_transport_ssl_init():esp_transport_tcp_init();
+            if(!transport){errorCode=-9;break;}
+            if(parsed.https){
+                esp_transport_ssl_crt_bundle_attach(transport,esp_crt_bundle_attach);
+                esp_transport_ssl_set_keep_alive(transport,&keepAlive);
+            } else {
+                esp_transport_tcp_set_keep_alive(transport,&keepAlive);
+            }
+            bool doRedirect=false;
+            if(esp_transport_connect(transport,parsed.host,parsed.port,8000)<0){
+                int e=esp_transport_get_errno(transport);
+                errorCode=e?e:-5;
+            } else if(!interrupted()){
+                const int reqLen=formatGetRequest(parsed,requestBuf,sizeof(requestBuf));
+                if(reqLen<=0||static_cast<size_t>(reqLen)>=sizeof(requestBuf)||!writeAll(transport,requestBuf,reqLen)){
+                    errorCode=-2;
+                } else {
+                    headerParser.reset();
+                    uint32_t hdrStart=millis();
+                    int hdrStatus=0;
+                    size_t bodyStart=0,bodyLen=0;
+                    while(!interrupted()&&hdrStatus==0){
+                        if(millis()-hdrStart>10000){errorCode=-2;break;}
+                        int n=esp_transport_read(transport,reinterpret_cast<char*>(probeBuf),sizeof(probeBuf),400);
+                        if(n>0){
+                            size_t consumed=0;
+                            hdrStatus=headerParser.feed(probeBuf,static_cast<size_t>(n),consumed);
+                            if(hdrStatus<0){errorCode=-2;break;}
+                            if(hdrStatus==1){bodyStart=consumed;bodyLen=static_cast<size_t>(n)-consumed;}
+                        } else if(n==0||n==ESP_TLS_ERR_SSL_WANT_READ){
+                            if(n==ESP_TLS_ERR_SSL_WANT_READ)vTaskDelay(pdMS_TO_TICKS(2));
+                        } else {
+                            int e=esp_transport_get_errno(transport);
+                            if(e==EAGAIN||e==EWOULDBLOCK||e==ETIMEDOUT){vTaskDelay(pdMS_TO_TICKS(5));continue;}
+                            errorCode=-2;break;
+                        }
+                    }
+                    if(hdrStatus==1&&!interrupted()){
+                        const int code=headerParser.statusCode;
+                        if(code==200){
+                            if(headerParser.invalidType){errorCode=-3;}
+                            else {
+                                if(headerParser.bitrate)bitrate=headerParser.bitrate;
+                                headersReady=true;
+                                ChunkedDecoder chunked;chunked.reset();
+                                IcyStripper stripper;stripper.reset(headerParser.metaint);
+                                uint32_t lastByte=millis();
+
+                                auto ingest=[&](uint8_t* buf,size_t len,bool inRing)->bool {
+                                    if(headerParser.chunked){
+                                        len=chunked.decode(buf,len);
+                                        if(chunked.error()){errorCode=-5;return false;}
+                                    }
+                                    len=stripper.process(buf,len,buf);
+                                    if(!len)return true;
+                                    if(!verified){
+                                        size_t consumed=0;
+                                        int verdict=streamProbe.feed(buf,len,consumed);
+                                        if(verdict<0){errorCode=-16;return false;}
+                                        if(!verdict)return true;
+                                        verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
+                                        if(aacFormat.load()&&(routeHint||resolvedBitrate))bitrate=routeHint?routeHint:resolvedBitrate;
+                                        size_t buffered=streamProbe.size();
+                                        if(ring.write(streamProbe.data(),buffered)!=buffered){errorCode=-4;return false;}
+                                        received.fetch_add(static_cast<uint32_t>(buffered),std::memory_order_relaxed);
+                                        size_t tail=len-consumed;
+                                        if(tail){
+                                            if(ring.write(buf+consumed,tail)!=tail){errorCode=-4;return false;}
+                                            received.fetch_add(static_cast<uint32_t>(tail),std::memory_order_relaxed);
+                                        }
+                                        return true;
+                                    }
+                                    if(inRing){
+                                        ring.commitWrite(len);
+                                    } else if(ring.write(buf,len)!=len){
+                                        errorCode=-4;return false;
+                                    }
+                                    received.fetch_add(static_cast<uint32_t>(len),std::memory_order_relaxed);
+                                    return true;
+                                };
+
+                                bool streamOk=true;
+                                if(bodyLen){
+                                    streamOk=ingest(probeBuf+bodyStart,bodyLen,false);
+                                }
+                                while(streamOk&&!interrupted()&&(!headerParser.chunked||!chunked.eof())){
+                                    uint8_t* dst=probeBuf;
+                                    size_t want=sizeof(probeBuf);
+                                    bool directToRing=false;
+                                    if(verified){
+                                        const size_t freeTotal=ring.free();
+                                        if(!freeTotal||(freeTotal<512&&ring.size()>8192)){
+                                            vTaskDelay(pdMS_TO_TICKS(8));lastByte=millis();continue;
+                                        }
+                                        size_t span=ring.writeSpan(dst);
+                                        if(!span){vTaskDelay(pdMS_TO_TICKS(4));lastByte=millis();continue;}
+                                        // Single-packet read: returns immediately when first TCP/TLS
+                                        // bytes arrive, and drains up to 2 KiB when data is queued.
+                                        want=span>2048?2048:span;
+                                        directToRing=true;
+                                    }
+                                    int n=esp_transport_read(transport,reinterpret_cast<char*>(dst),static_cast<int>(want),400);
+                                    if(interrupted())break;
+                                    if(n>0){
+                                        uint32_t now=millis(),gap=now-lastByte;lastByte=now;
+                                        if(gap>maxGap.load(std::memory_order_relaxed))maxGap.store(gap,std::memory_order_relaxed);
+                                        streamOk=ingest(dst,static_cast<size_t>(n),directToRing);
+                                    } else if(n==0||n==ESP_TLS_ERR_SSL_WANT_READ){
+                                        if(millis()-lastByte>12000){errorCode=-6;break;}
+                                        if(n==ESP_TLS_ERR_SSL_WANT_READ)vTaskDelay(pdMS_TO_TICKS(2));
+                                    } else {
+                                        int e=esp_transport_get_errno(transport);
+                                        if(e==EAGAIN||e==EWOULDBLOCK||e==ETIMEDOUT){
+                                            if(millis()-lastByte>12000){errorCode=-6;break;}
+                                            vTaskDelay(pdMS_TO_TICKS(5));continue;
+                                        }
+                                        errorCode=e?e:-5;break;
+                                    }
+                                }
+                            }
+                        } else if(code>=300&&code<=399){
+                            if(redirect==3||!headerParser.hasLocation||headerParser.locationTooLong
+                               ||!resolveRedirectUrl(parsed,headerParser.location,nextUrl,sizeof(nextUrl))){
+                                errorCode=-7;
+                            } else {
+                                int redirectError=checkStreamRedirect(nextUrl,usedHttps);
+                                if(redirectError){errorCode=redirectError;}
+                                else {strcpy(activeUrl,nextUrl);doRedirect=true;}
+                            }
+                        } else {
+                            errorCode=code?code:-2;
+                        }
+                    }
+                }
+            }
+            esp_transport_close(transport);
+            esp_transport_destroy(transport);
+            if(!doRedirect)break;
+        }
         netDone=true;
         netIdle=true; // Published only after the last possible producer write.
     }
 }
+
 class BufferedSource:public AudioFileSource {
     uint32_t position_=0;
     bool open_=true;
@@ -212,11 +313,14 @@ public:
         for(;;) {
             if(!isOpen())return 0;
             const size_t available=ring.size();
-            updateMinimum((uint32_t)available);
-            auto decision=gate_.poll(available,netDone.load(),bitrate.load(),millis());
+            updateMinimum(static_cast<uint32_t>(available));
+            auto decision=gate_.poll(available,netDone.load(std::memory_order_acquire),
+                                     bitrate.load(std::memory_order_relaxed),millis(),
+                                     pcmFrames.load(std::memory_order_relaxed),
+                                     pcmRate.load(std::memory_order_relaxed));
             if(decision==StarvationGate::Ready||decision==StarvationGate::Resumed) {
                 if(decision==StarvationGate::Resumed&&available){recovery_.reset();state=State::Playing;fadeIn=true;}
-                uint32_t count=(uint32_t)ring.read((uint8_t*)destination,length);
+                uint32_t count=static_cast<uint32_t>(ring.read(static_cast<uint8_t*>(destination),length));
                 position_+=count;return count;
             }
             if(decision==StarvationGate::EnterRecovery) {
@@ -228,15 +332,19 @@ public:
             if(recovery_.expired(millis())){errorCode=-18;open_=false;return 0;}
             // A missing packet is not EOF: don't tear down the decoder just
             // because the network producer is briefly behind.
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(pdMS_TO_TICKS(gate_.recovering()?10:2));
         }
     }
 };
+
 class PcmOutput:public AudioOutput {
     static constexpr i2s_port_t PORT=I2S_NUM_1;
     PcmPending pending_;
-    bool active_=false,failed_=false,sent_=false;
     VolumeSlew volumeSlew_;
+    AdaptivePlayout playout_;
+    int16_t carrySample_=0;
+    bool hasCarry_=false;
+    bool active_=false,failed_=false,sent_=false;
     uint32_t lastQueued_=0;
     bool queueBlock() {
         if(pending_.empty())return true;
@@ -250,18 +358,26 @@ class PcmOutput:public AudioOutput {
         uint32_t now=millis();
         if(sent_){
             uint32_t gap=now-lastQueued_;
-            if(gap>pcmMaxGap.load())pcmMaxGap=gap;
+            if(gap>pcmMaxGap.load(std::memory_order_relaxed))pcmMaxGap.store(gap,std::memory_order_relaxed);
             // Conservative scheduling-gap indicator, not a hardware underrun count.
-            if(gap>100)pcmQueueDry.fetch_add(1);
+            if(gap>100)pcmQueueDry.fetch_add(1,std::memory_order_relaxed);
         }
         lastQueued_=now;sent_=true;
-        pcmFrames.fetch_add(pending_.frames());pcmRate=hertz;blocks.fetch_add(1);
-        pending_.reset();return true;
+        pcmFrames.fetch_add(pending_.frames(),std::memory_order_relaxed);
+        pcmRate.store(hertz,std::memory_order_relaxed);
+        blocks.fetch_add(1,std::memory_order_relaxed);
+        pending_.reset();
+        const bool adaptiveOn=!testing.load(std::memory_order_relaxed)&&!netDone.load(std::memory_order_relaxed);
+        playout_.updateFill(ring.size(),BUFFER_CAPACITY,adaptiveOn);
+        playoutPermille.store(playout_.permille(),std::memory_order_relaxed);
+        return true;
     }
 public:
     PcmOutput(){hertz=44100;channels=2;SetGain(1);}
     bool begin() override {
-        stop();pending_.reset();failed_=sent_=false;volumeSlew_.reset();fadeIn=true;
+        stop();pending_.reset();failed_=sent_=false;hasCarry_=false;
+        volumeSlew_.reset();playout_.reset();playoutPermille.store(1000,std::memory_order_relaxed);
+        fadeIn=true;
         // ES8311 setup from M5Unified's Cardputer ADV enable callback (MIT).
         static const uint8_t regs[][2]={{0x00,0x80},{0x01,0xB5},{0x02,0x18},{0x0D,0x01},
             {0x12,0x00},{0x13,0x10},{0x32,0xBF},{0x37,0x08}};
@@ -274,7 +390,8 @@ public:
         cfg.channel_format=I2S_CHANNEL_FMT_RIGHT_LEFT;
         cfg.communication_format=I2S_COMM_FORMAT_STAND_I2S;
         cfg.intr_alloc_flags=ESP_INTR_FLAG_LEVEL1;
-        cfg.dma_buf_count=12;cfg.dma_buf_len=256;
+        // 16 x 256 frames (~85 ms @ 48 kHz, ~93 ms @ 44.1 kHz, ~171 ms @ 24 kHz).
+        cfg.dma_buf_count=16;cfg.dma_buf_len=256;
         cfg.tx_desc_auto_clear=true;
         if(i2s_driver_install(PORT,&cfg,0,nullptr)!=ESP_OK){errorCode=-17;return false;}
         active_=true;
@@ -294,23 +411,42 @@ public:
     }
     bool SetChannels(int ch) override {if(ch!=1&&ch!=2)return false;channels=ch;return true;}
     bool ConsumeSample(int16_t sample[2]) override {
-        if(!active_||failed_||interrupted())return false;
-        if(pending_.full()&&!queueBlock())return false;
+        if(!active_||failed_)return false;
+        // Check the command queue once per 256-frame DMA block (~5-6 ms) instead
+        // of entering a FreeRTOS critical section 48,000 times per second.
+        if(hasCarry_){
+            if(pending_.full()&&(interrupted()||!queueBlock()))return false;
+            pending_.push(carrySample_);
+            hasCarry_=false;
+        }
+        if(pending_.full()&&(interrupted()||!queueBlock()))return false;
         MakeSampleStereo16(sample);
-        if(fadeIn.load(std::memory_order_relaxed)){fadeIn=false;volumeSlew_.reset();}
-        // Duplicate mono into the two I2S slots at the decoder's native rate.
-        const int16_t mono=(int32_t(sample[0])+sample[1])/2;
-        pending_.push(volumeSlew_.apply(mono,{volume(),muted()}));
+        if(fadeIn){fadeIn=false;volumeSlew_.reset();}
+        const int16_t mono=static_cast<int16_t>((int32_t(sample[0])+sample[1])/2);
+        const VolumeSetting vol{volume(),muted()};
+        int16_t emitted[2];
+        const unsigned count=playout_.process(mono,emitted);
+        pending_.push(volumeSlew_.apply(emitted[0],vol));
+        if(count==2){
+            const int16_t second=volumeSlew_.apply(emitted[1],vol);
+            if(!pending_.full())pending_.push(second);
+            else {carrySample_=second;hasCarry_=true;}
+        }
         return true;
     }
     void flush() override {
+        if(hasCarry_){
+            while(active_&&!failed_&&pending_.full()&&!interrupted()&&!queueBlock()){}
+            if(active_&&!failed_&&!pending_.full()){pending_.push(carrySample_);hasCarry_=false;}
+        }
         while(active_&&!failed_&&!pending_.empty()&&!interrupted()&&!queueBlock()){}
     }
     bool stop() override {
         if(active_){i2s_zero_dma_buffer(PORT);i2s_driver_uninstall(PORT);}
-        active_=false;pending_.reset();return true;
+        active_=false;hasCarry_=false;pending_.reset();return true;
     }
 };
+
 // MP3 and AAC are mutually exclusive and share one bounded arena. Recreate
 // each decoder before reuse: AAC initializes state inside the arena in its ctor.
 alignas(8) uint8_t decoderMemory[32768];
@@ -340,8 +476,9 @@ bool waitInterruptible(uint32_t duration) {
     }
     return true;
 }
+
 void decoderTask(void*) {
-    Command job;
+    static Command job;
     for(;;) {
         decoderBusy=false;
         // Publish activity before removing the pending command from the queue.
@@ -353,7 +490,7 @@ void decoderTask(void*) {
             if(!uxQueueMessagesWaiting(commands))state=State::Stopped;
             continue;
         }
-        routeIndex=0;routeCount=0;
+        routeIndex=0;routeCount=0;relayActive=false;playoutPermille=1000;
         if(!job.test)toneStage=0;
         underruns=0;reconnects=0;received=0;blocks=0;minimum=BUFFER_CAPACITY;maxGap=0;
         pcmFrames=0;pcmMaxGap=0;pcmQueueDry=0;pcmRate=0;
@@ -364,7 +501,7 @@ void decoderTask(void*) {
                 // Five seconds at a low level. This exercises the identical DMA
                 // output path without Wi-Fi, stream source, or MP3 decoding.
                 for(unsigned frame=0;frame<240000&&!interrupted()&&!output.failed();){
-                    int16_t value=(int16_t)(4000*sin(2*3.141592653589793*440*frame/48000));
+                    int16_t value=static_cast<int16_t>(4000*sin(2*3.141592653589793*440*frame/48000));
                     int16_t sample[2]={value,value};
                     if(output.ConsumeSample(sample))frame++;
                 }
@@ -378,6 +515,7 @@ void decoderTask(void*) {
             continue;
         }
         job.economy=economyMode.load();
+        job.useRelay=relayMode.load()&&!job.lab&&relayBaseUrl[0]!=0;
         const unsigned initialRouteCount=job.routes.count+(job.economy?economyRoutes(job.uuid).count:0);
         unsigned attempt=0,consecutiveFailures=0;
         uint32_t acquisitionStarted=millis();
@@ -390,11 +528,10 @@ void decoderTask(void*) {
             if(uxQueueMessagesWaiting(commands))break;
             if(WiFi.status()!=WL_CONNECTED){errorCode=-10;state=State::Retry;}
             else {
-                ring.reset();source.reset();job.attempt=attempt;
+                ring.reset();source.reset();job.attempt=attempt++;
                 bitrate=job.bitrateHint;aacFormat=false;errorCode=0;headersReady=false;
                 netDone=false;netIdle=false;cancel=false;
                 if(xQueueSend(jobs,&job,0)!=pdTRUE){netDone=true;netIdle=true;errorCode=-12;}
-                else ++attempt;
                 uint32_t phaseStarted=millis();
                 while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&!headersReady.load()&&
                       millis()-phaseStarted<45000)
@@ -459,7 +596,8 @@ bool begin() {
         if(jobs)vQueueDelete(jobs);
         commands=jobs=nullptr;state=State::Error;errorCode=-15;return false;
     }
-    if(xTaskCreatePinnedToCore(networkTask,"radio-net",12288,nullptr,2,&networkHandle,0)!=pdPASS||
+    // Large buffers in networkTask/decoderTask are static, keeping stack headroom high.
+    if(xTaskCreatePinnedToCore(networkTask,"radio-net",10240,nullptr,2,&networkHandle,0)!=pdPASS||
        xTaskCreatePinnedToCore(decoderTask,"radio-mp3",8192,nullptr,3,&decoderHandle,1)!=pdPASS) {
         if(networkHandle)vTaskDelete(networkHandle);
         vQueueDelete(commands);vQueueDelete(jobs);
@@ -485,6 +623,18 @@ void setMuted(bool value){mutedOutput.store(value,std::memory_order_relaxed);}
 uint8_t volume(){return volumeStep.load(std::memory_order_relaxed);}
 bool muted(){return mutedOutput.load(std::memory_order_relaxed);}
 void setEconomy(bool enabled){economyMode=enabled;}
+void setRelay(const char* baseUrl,bool enabled) {
+    ParsedUrl parsed;
+    if(baseUrl&&baseUrl[0]&&parseStreamUrl(baseUrl,parsed,sizeof(relayBaseUrl)-1)&&!strchr(baseUrl,'?')&&!strchr(baseUrl,'#')){
+        strncpy(relayBaseUrl,baseUrl,sizeof(relayBaseUrl)-1);
+        relayBaseUrl[sizeof(relayBaseUrl)-1]=0;
+        relayMode=enabled;
+    } else {
+        relayBaseUrl[0]=0;
+        relayMode=false;
+    }
+}
+bool relayEnabled(){return relayMode.load()&&relayBaseUrl[0]!=0;}
 bool testTone(){
     if(!initialized)return false;
     Command cmd={};cmd.test=true;
@@ -503,9 +653,10 @@ Stats stats() {
     const bool idleTasks=!pendingCommand&&!decoderBusy.load()&&netIdle.load();
     const State current=state.load();
     const bool idle=idleTasks&&(current==State::Demo||current==State::Stopped||current==State::Error);
-    return {current,(uint32_t)ring.size(),underruns.load(),reconnects.load(),
+    return {current,static_cast<uint32_t>(ring.size()),underruns.load(),reconnects.load(),
             received.load(),blocks.load(),minimum.load(),maxGap.load(),bitrate.load(),errorCode.load(),routeIndex.load(),routeCount.load(),
-            pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load(),idle};
+            pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load(),idle,
+            relayActive.load(),playoutPermille.load(std::memory_order_relaxed)};
 }
 bool allowFrame() {
     return toneStage.load()==1||testing.load()||state.load()!=State::Playing||ring.size()>BufferPolicy::renderGuard(bitrate.load());
