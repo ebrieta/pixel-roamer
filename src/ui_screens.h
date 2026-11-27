@@ -13,40 +13,86 @@
 #include "lab_stream.h"
 
 namespace ui {
-// 16-entry exact 24-bit RGB palette shared by the 4-bit off-screen M5Canvas
+#include "night_lights.inc"
+
+// 16-entry semantic 4-bit palette shared across all 4 switchable hardware themes
 // (240x135x4bpp = 16,200 bytes -> 100% zero-flicker rendering across all views).
-// Cool deep ocean/land terrain vs. vivid warm orange/gold beacons & crisp white/cyan lock!
 enum ColorIdx : uint8_t {
-    C_BG_DEEP   = 0,  // 0x080F1B
-    C_BG_CARD   = 1,  // 0x0E1B28 (ocean / card surface)
-    C_OCEAN_HI  = 2,  // 0x142936 (ocean highlight)
-    C_BORDER    = 3,  // 0x26414D (grid / subtle borders)
-    C_LAND_DARK = 4,  // 0x1D4747 (calm deep green land)
-    C_LAND_HI   = 5,  // 0x2E6D63 (calm teal land & crisp coastline)
-    C_MINT      = 6,  // 0x8CD6AA (HUD mint pills & active status)
-    C_ICE       = 7,  // 0xFFFFFF (pure crisp white lock brackets & bright text)
-    C_AMBER     = 8,  // 0xFF962E (vivid warm orange beacons & HUD highlights)
-    C_BG_SEL    = 9,  // 0x1B394A (list selection highlight)
-    C_MUTED     = 10, // 0x6E8794 (muted labels & subtle city landmarks)
-    C_HEAT      = 11, // 0x8C4D20 (warm amber night-city radio density glow)
-    C_CORAL     = 12, // 0xFF5A36 (vivid coral-orange hub halos, favorites & alerts)
-    C_CYAN      = 13, // 0x36E8DC (electric cyan broadcast ripple & target tether)
-    C_GOLD      = 14, // 0xFFD452 (bright gold cluster core & callout title)
-    C_BRIGHT    = 15, // 0xFFF7D6 (incandescent warm white beacon center)
+    C_BG_DEEP   = 0,  // space / panel background
+    C_BG_CARD   = 1,  // ocean / HUD card surface
+    C_OCEAN_HI  = 2,  // ocean subtle highlight
+    C_BORDER    = 3,  // rim / dividers / graticule
+    C_LAND_DARK = 4,  // dark landmass
+    C_LAND_HI   = 5,  // mid landmass & calm coastline
+    C_MINT      = 6,  // HUD secondary accent (country, BUF bar, SD pill)
+    C_ICE       = 7,  // crisp white/ice (HUD values, target lock brackets)
+    C_AMBER     = 8,  // HUD primary accent (title, VOL bar, RLY pill) & warm beacon
+    C_BG_SEL    = 9,  // list selection highlight
+    C_MUTED     = 10, // muted labels & zoom >= 3 city landmarks
+    C_LIGHT_LO  = 11, // 3D night-lights dim glow
+    C_LIGHT_HI  = 12, // 3D night-lights bright city corridor & star tips
+    C_CYAN      = 13, // live playing station wave & >NOW PLAYING
+    C_CORAL     = 14, // error / mute / favorite alert
+    C_BRIGHT    = 15, // incandescent star core
 };
 
-static constexpr uint32_t PALETTE_RGB[16]={
-    0x080F1Bu, 0x0E1B28u, 0x142936u, 0x26414Du,
-    0x1D4747u, 0x2E6D63u, 0x8CD6AAu, 0xFFFFFFu,
-    0xFF962Eu, 0x1B394Au, 0x6E8794u, 0x8C4D20u,
-    0xFF5A36u, 0x36E8DCu, 0xFFD452u, 0xFFF7D6u
+enum ThemeId : uint8_t {
+    THEME_CLASSIC     = 0, // Default: classic deep-ocean teal + warm night-lights & stars
+    THEME_NIGHT_ORBIT = 1, // A: midnight slate blue + champagne gold stars
+    THEME_TE_MONO     = 2, // B: matte charcoal monochrome + sole International Orange focus
+    THEME_PHOSPHOR    = 3, // C: obsidian dark + luminous emerald phosphor radar
+    THEME_COUNT       = 4
 };
 
-inline bool initCanvas(M5Canvas& c) {
+static constexpr const char* THEME_NAMES[THEME_COUNT]={
+    "CLASSIC", "NIGHT ORBIT", "TE MONO", "PHOSPHOR"
+};
+
+static constexpr uint32_t THEME_PALETTES[THEME_COUNT][16]={
+    // 0: CLASSIC (original deep-ocean teal + amber tone, refined with night-lights!)
+    {
+        0x080F1Bu, 0x101E2Bu, 0x162C38u, 0x294651u,
+        0x1E4B49u, 0x327062u, 0x8CD6AAu, 0xEEF4ECu,
+        0xFFB454u, 0x1B394Au, 0x667E89u, 0x784E24u,
+        0xD68F3Cu, 0x52D9FFu, 0xF27059u, 0xFFF5D6u
+    },
+    // 1: NIGHT ORBIT (A)
+    {
+        0x05080Fu, 0x0A111Cu, 0x0E1826u, 0x1E2E40u,
+        0x121D2Bu, 0x1B2B3Eu, 0x7BCFA6u, 0xF0F5FAu,
+        0xF0C274u, 0x162638u, 0x5A6F85u, 0x593E1Eu,
+        0xC79144u, 0x66D9FFu, 0xF27059u, 0xFFF6DCu
+    },
+    // 2: TE MONO + INTERNATIONAL ORANGE (B)
+    {
+        0x08090Bu, 0x101215u, 0x15181Cu, 0x2B3038u,
+        0x1D2026u, 0x2A3038u, 0xCBD2DCu, 0xF3F5F8u,
+        0xFF5A1Fu, 0x1E2229u, 0x646C78u, 0x3F4650u,
+        0x8C95A3u, 0xFF5A1Fu, 0xFF5A1Fu, 0xFFFFFFu
+    },
+    // 3: DARK PHOSPHOR (C)
+    {
+        0x040807u, 0x07100Eu, 0x0A1613u, 0x172E28u,
+        0x0E1E1Au, 0x162F28u, 0x45E898u, 0xEAFAF2u,
+        0x45E898u, 0x112B23u, 0x4F7064u, 0x1A593Eu,
+        0x2AB06Fu, 0x72FFB8u, 0xFF7B6Bu, 0xEEFFF6u
+    }
+};
+
+inline const char* themeName(uint8_t idx) {
+    return THEME_NAMES[idx%THEME_COUNT];
+}
+
+inline void applyTheme(M5Canvas& c,uint8_t themeIdx) {
+    const uint32_t* pal=THEME_PALETTES[themeIdx%THEME_COUNT];
+    for(size_t i=0;i<16;++i)c.setPaletteColor(i,pal[i]);
+}
+
+inline bool initCanvas(M5Canvas& c,uint8_t themeIdx=THEME_CLASSIC) {
     c.setPsram(false);
     c.setColorDepth(lgfx::palette_4bit);
     if(!c.createSprite(ROAMER_WIDTH,ROAMER_HEIGHT))return false;
-    for(size_t i=0;i<16;++i)c.setPaletteColor(i,PALETTE_RGB[i]);
+    applyTheme(c,themeIdx);
     c.setTextSize(1);
     c.setTextWrap(false);
     return true;
@@ -230,17 +276,17 @@ inline void computeGlobeBeacons(GlobeFrameState& gs,unsigned count,bool manualMo
 }
 
 // Render the left 135x135 radar globe cleanly into the off-screen 4-bit M5Canvas.
-inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m) {
+inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m,uint8_t themeIdx=THEME_CLASSIC) {
     const bool skyMode=roamer_mode()!=0;
+    const bool teMono=(themeIdx%THEME_COUNT)==THEME_TE_MONO;
     const int zoom=roamer_zoom_level();
     static const int radii[]={39,60,100,160,256,410,656,1050};
     const int r=radii[zoom&7];
     const int rInner2=(r>3)?(r-2)*(r-2):0;
 
     // 1. Copy terrain framebuffer from roamer into left 135x135 of the 4-bit canvas.
-    // Calm bright coastlines (6 -> C_LAND_HI) so vivid orange beacons pop sharply,
-    // keep global density heatmap in warm night-city amber (C_HEAT = 11), and strip
-    // roamer's legacy 1px markers/reticle (0/7/8) inside the Earth disc.
+    // Calm bright coastlines (6 -> C_LAND_HI) and strip legacy markers/density (0/7/8/11)
+    // inside the Earth disc so our fine 3D night-lights & airy star beacons shine cleanly!
     for(int y=0;y<ROAMER_HEIGHT;++y){
         const int dy=y-67;
         const int rowOff=y*ROAMER_WIDTH;
@@ -249,7 +295,7 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
             if(!skyMode){
                 int dx=x-67;
                 if(dx*dx+dy*dy<rInner2){
-                    if(p==0||p==7||p==8)p=C_BG_CARD;
+                    if(p==0||p==7||p==8||p==11)p=C_BG_CARD;
                     else if(p==C_MINT)p=C_LAND_HI;
                 }
             }
@@ -258,8 +304,8 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
     }
 
     if(!skyMode){
-        // 2. High-zoom terrain enhancement: dilate sparse land/coast point clouds so
-        // continents, islands & coastlines remain unmistakable even at 6.6X-27X zoom.
+        // 2. High-zoom terrain enhancement: gently dilate sparse land/coast point clouds
+        // so continents & coastlines remain readable even at 6.6X-27X city zoom.
         if(zoom>=4){
             const int tile=zoom>=6?3:2;
             for(int y=1;y<ROAMER_HEIGHT-2;++y){
@@ -287,8 +333,44 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
             }
         }
 
-        // 2b. Subtle global city landmarks in Flash (zoom >= 2) for strong geographic grounding.
-        if(zoom>=2){
+        // 2b. 1,600-point 3D Night-Lights cloud (Flash DROM, <0.4ms) with atmospheric limb dimming!
+        constexpr float RAD=3.1415926535f/180.f;
+        const float sl=sinf(m.cursorLon*RAD),cl=cosf(m.cursorLon*RAD);
+        const float sp=sinf(m.cursorLat*RAD),cp=cosf(m.cursorLat*RAD);
+        auto glowPix=[&](int gx,int gy,uint8_t col){
+            if(gx<2||gx>132||gy<2||gy>132)return;
+            uint32_t cur=c.readPixelValue(gx,gy);
+            if(cur!=C_LIGHT_HI&&cur!=C_AMBER&&cur!=C_BRIGHT){
+                if(cur!=C_LIGHT_LO||col==C_LIGHT_HI)c.drawPixel(gx,gy,col);
+            }
+        };
+        for(unsigned i=0;i<sizeof(NIGHT_LIGHTS)/sizeof(*NIGHT_LIGHTS);++i){
+            const auto& nl=NIGHT_LIGHTS[i];
+            float vx=nl.x*(1.f/32767.f),vy=nl.y*(1.f/32767.f),vz=nl.z*(1.f/32767.f);
+            float rx=vx*cl-vz*sl;
+            float tz=vx*sl+vz*cl;
+            float ry=vy*cp-tz*sp;
+            float rz=vy*sp+tz*cp;
+            if(rz<=0.16f)continue;
+            int sx=int(67.f+rx*float(r)+0.5f);
+            int sy=int(67.f-ry*float(r)+0.5f);
+            if(sx<2||sx>132||sy<2||sy>132)continue;
+            int lvl=nl.level;
+            if(rz<0.32f&&lvl>1)lvl--;
+            if(lvl>=3){
+                glowPix(sx-1,sy,C_LIGHT_LO);glowPix(sx+1,sy,C_LIGHT_LO);
+                glowPix(sx,sy-1,C_LIGHT_LO);glowPix(sx,sy+1,C_LIGHT_LO);
+                glowPix(sx,sy,C_LIGHT_HI);
+            } else if(lvl==2){
+                glowPix(sx,sy,C_LIGHT_HI);
+            } else {
+                glowPix(sx,sy,C_LIGHT_LO);
+            }
+        }
+
+        // 2c. Subtle city landmarks ONLY at zoom >= 3 (4.1X+), max 2 non-overlapping labels
+        // avoiding center crosshair so the globe always stays ultra-clean!
+        if(zoom>=3){
             struct CityMark {const char* name;float lon,lat;};
             static const CityMark cities[]={
                 {"BEIJING",116.4f,39.9f},{"SHANGHAI",121.5f,31.2f},{"GUANGZHOU",113.3f,23.1f},
@@ -307,20 +389,21 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
                 {"RIO",-43.2f,-22.9f},{"B.AIRES",-58.4f,-34.6f},{"CAPE TOWN",18.4f,-33.9f},
             };
             struct Box {int x0,y0,x1,y1;};
-            Box placed[4];
-            unsigned placedCount=0;
+            // Reserve center crosshair zone so city labels never tangle with locked reticle
+            Box placed[3]={{50,50,84,84}};
+            unsigned placedCount=1;
             c.setTextSize(1);c.setTextWrap(false);
             c.setTextColor(uint8_t(C_MUTED));
-            for(unsigned i=0;i<sizeof(cities)/sizeof(*cities)&&placedCount<4;++i){
+            for(unsigned i=0;i<sizeof(cities)/sizeof(*cities)&&placedCount<3;++i){
                 float fx=0,fy=0;
                 if(!roamer_project(cities[i].lon,cities[i].lat,&fx,&fy))continue;
                 int ix=int(fx+0.5f),iy=int(fy+0.5f);
-                if(ix<8||ix>124||iy<18||iy>110)continue;
+                if(ix<8||ix>122||iy<18||iy>110)continue;
                 int tw=int(strlen(cities[i].name))*6;
                 int tx=ix+4,ty=iy-3;
                 if(tx+tw>131)tx=ix-tw-3;
                 if(tx<4)tx=4;
-                Box b={tx-2,ty-2,tx+tw+2,ty+9};
+                Box b={tx-3,ty-3,tx+tw+3,ty+10};
                 bool overlap=false;
                 for(unsigned j=0;j<placedCount;++j){
                     if(!(b.x1<placed[j].x0||b.x0>placed[j].x1||b.y1<placed[j].y0||b.y0>placed[j].y1)){
@@ -329,50 +412,50 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
                 }
                 if(overlap)continue;
                 placed[placedCount++]=b;
-                c.drawPixel(ix,iy,C_MUTED);
                 c.setCursor(tx,ty);
                 c.print(cities[i].name);
             }
         }
 
-        // 3. Vivid warm-orange / gold beacons on cool green terrain (high visual pop!).
+        // 3. Airy, jeweler-grade micro-pixel beacons: 2x2 luminous pinpoint (single)
+        //    and delicate star-sparkle ✦ (multi-station city hub) — zero chunky blobs!
+        const uint8_t bMain=teMono?uint8_t(C_MINT):uint8_t(C_AMBER);
+        const uint8_t bSoft=C_LIGHT_HI;
+        const uint8_t lockCol=teMono?uint8_t(C_AMBER):uint8_t(C_ICE);
+        const uint8_t tetherCol=teMono?uint8_t(C_AMBER):uint8_t(C_CYAN);
+
         auto drawOneBeacon=[&](unsigned i){
             const auto& b=gs.beacons[i];
             if(!b.visible)return;
             const int x=b.x,y=b.y;
             if(b.isPlaying){
-                // Animated concentric electric-cyan broadcast waves radiating from live station
+                // Animated concentric broadcast ripple radiating from live station
                 int pr=5+(m.eqPhase%3);
                 c.drawCircle(x,y,pr,C_CYAN);
-                if(pr>5)c.drawCircle(x,y,pr-2,C_ICE);
-                c.fillCircle(x,y,2,C_BG_DEEP);
-                c.fillRect(x-1,y-1,3,3,C_CYAN);
-                c.drawPixel(x,y,C_ICE);
+                if(pr>5)c.drawCircle(x,y,pr-2,teMono?C_AMBER:C_ICE);
+                c.drawPixel(x,y-1,C_CYAN);c.drawPixel(x,y+1,C_CYAN);
+                c.drawPixel(x-1,y,C_CYAN);c.drawPixel(x+1,y,C_CYAN);
+                c.drawPixel(x,y,C_BRIGHT);
                 return;
             }
             if(b.cluster>1){
-                // Multi-station city hub: glowing coral-orange halo + bright gold core!
-                if(b.cluster>=20){
-                    c.drawPixel(x-3,y,C_HEAT);c.drawPixel(x+3,y,C_HEAT);
-                    c.drawPixel(x,y-3,C_HEAT);c.drawPixel(x,y+3,C_HEAT);
-                }
-                c.fillCircle(x,y,3,C_BG_DEEP);
-                c.drawCircle(x,y,2,b.cluster>=10?C_CORAL:C_AMBER);
-                c.fillRect(x-1,y-1,3,3,C_GOLD);
+                // Delicate satellite star-sparkle (✦) for city hubs
+                c.drawPixel(x,y-2,bSoft);c.drawPixel(x,y+2,bSoft);
+                c.drawPixel(x-2,y,bSoft);c.drawPixel(x+2,y,bSoft);
+                c.drawPixel(x,y-1,bMain);c.drawPixel(x,y+1,bMain);
+                c.drawPixel(x-1,y,bMain);c.drawPixel(x+1,y,bMain);
                 c.drawPixel(x,y,C_BRIGHT);
             } else if(b.isFav){
-                // Favorite beacon: vivid coral-orange + gold diamond
-                c.fillRect(x-2,y-2,5,5,C_BG_DEEP);
-                c.drawPixel(x,y-2,C_CORAL);c.drawPixel(x,y+2,C_CORAL);
-                c.drawPixel(x-2,y,C_CORAL);c.drawPixel(x+2,y,C_CORAL);
-                c.fillRect(x-1,y-1,3,3,C_GOLD);
+                // Subtle luminous favorite star
+                c.drawPixel(x,y-1,C_CORAL);c.drawPixel(x,y+1,C_CORAL);
+                c.drawPixel(x-1,y,C_CORAL);c.drawPixel(x+1,y,C_CORAL);
                 c.drawPixel(x,y,C_BRIGHT);
             } else {
-                // Standard station: solid 3x3 vivid warm orange dot + dark contrast halo + warm-white center
-                c.drawFastHLine(x-1,y-2,3,C_BG_DEEP);c.drawFastHLine(x-1,y+2,3,C_BG_DEEP);
-                c.drawFastVLine(x-2,y-1,3,C_BG_DEEP);c.drawFastVLine(x+2,y-1,3,C_BG_DEEP);
-                c.fillRect(x-1,y-1,3,3,C_AMBER);
+                // Crisp, airy 2x2 luminous pinpoint (never obscures coastlines!)
                 c.drawPixel(x,y,C_BRIGHT);
+                c.drawPixel(x+1,y,bMain);
+                c.drawPixel(x,y+1,bMain);
+                c.drawPixel(x+1,y+1,bSoft);
             }
         };
         for(unsigned i=0;i<gs.count;++i)if(gs.beacons[i].cluster<=1&&!gs.beacons[i].isFav&&!gs.beacons[i].isPlaying)drawOneBeacon(i);
@@ -380,7 +463,7 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
         for(unsigned i=0;i<gs.count;++i)if(gs.beacons[i].isFav&&!gs.beacons[i].isPlaying)drawOneBeacon(i);
         for(unsigned i=0;i<gs.count;++i)if(gs.beacons[i].isPlaying)drawOneBeacon(i);
 
-        // 4. High-contrast pure-white + cyan precision radar crosshair & target lock-on!
+        // 4. Sleek precision radar reticle + airy 4-corner lock brackets (no map-covering pill!)
         const int capR=zoom>=6?13:zoom>=4?15:18;
         const bool locked=(gs.aimIdx>=0&&gs.aimIdx<int(gs.count)&&gs.beacons[gs.aimIdx].visible);
         if(!locked){
@@ -389,49 +472,25 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
             for(int k=0;k<12;++k){
                 int rx=67+(dx12[k]*capR)/10;
                 int ry=67+(dy12[k]*capR)/10;
-                c.drawPixel(rx,ry,C_MUTED);
+                c.drawPixel(rx,ry,C_BORDER);
             }
-            c.drawFastHLine(60,67,5,C_BG_DEEP);c.drawFastHLine(70,67,5,C_BG_DEEP);
-            c.drawFastVLine(67,60,5,C_BG_DEEP);c.drawFastVLine(67,70,5,C_BG_DEEP);
             c.drawFastHLine(61,67,4,C_ICE);c.drawFastHLine(70,67,4,C_ICE);
             c.drawFastVLine(67,61,4,C_ICE);c.drawFastVLine(67,70,4,C_ICE);
         } else {
             const auto& tb=gs.beacons[gs.aimIdx];
             const int tx=tb.x,ty=tb.y;
             int d2=(tx-67)*(tx-67)+(ty-67)*(ty-67);
-            if(d2>16)c.drawLine(67,67,tx,ty,C_CYAN);
-            // Center cyan/white crosshair
-            c.drawFastHLine(62,67,3,C_CYAN);c.drawFastHLine(70,67,3,C_CYAN);
-            c.drawFastVLine(67,62,3,C_CYAN);c.drawFastVLine(67,70,3,C_CYAN);
-            c.drawPixel(67,67,C_ICE);
-            // Crisp pure-white 4-corner radar lock brackets around the orange beacon
-            const int br=6;
-            c.drawFastHLine(tx-br,ty-br,3,C_ICE);c.drawFastVLine(tx-br,ty-br,3,C_ICE);
-            c.drawFastHLine(tx+br-2,ty-br,3,C_ICE);c.drawFastVLine(tx+br,ty-br,3,C_ICE);
-            c.drawFastHLine(tx-br,ty+br,3,C_ICE);c.drawFastVLine(tx-br,ty+br-2,3,C_ICE);
-            c.drawFastHLine(tx+br-2,ty+br,3,C_ICE);c.drawFastVLine(tx+br,ty+br-2,3,C_ICE);
-            // Bright incandescent core on the locked beacon
-            c.fillRect(tx-1,ty-1,3,3,C_GOLD);
-            c.drawPixel(tx,ty,C_ICE);
-
-            // Floating callout pill over/under locked beacon (white border + gold text!)
-            const auto& st=catalog::get(unsigned(gs.aimIdx));
-            char label[24];
-            if(tb.cluster>1){
-                char nm[12];copyTrunc(nm,sizeof(nm),st.displayName,10);
-                snprintf(label,sizeof(label),"%s +%u",nm,unsigned(tb.cluster-1));
-            } else {
-                copyTrunc(label,sizeof(label),st.displayName,15);
-            }
-            int lw=int(strlen(label))*6+6;
-            if(lw>126)lw=126;
-            int lx=tx-lw/2;
-            if(lx<3)lx=3;
-            if(lx+lw>132)lx=132-lw;
-            int ly=(ty>32)?(ty-20):(ty+9);
-            if(ly<15)ly=15;
-            if(ly>107)ly=107;
-            drawPill(c,lx,ly,lw,11,C_BG_DEEP,C_GOLD,label,C_ICE);
+            if(d2>16)c.drawLine(67,67,tx,ty,tetherCol);
+            // Minimal center crosshair
+            c.drawFastHLine(63,67,3,lockCol);c.drawFastHLine(69,67,3,lockCol);
+            c.drawFastVLine(67,63,3,lockCol);c.drawFastVLine(67,69,3,lockCol);
+            // Crisp 4-corner brackets around locked star beacon
+            const int br=5;
+            c.drawFastHLine(tx-br,ty-br,3,lockCol);c.drawFastVLine(tx-br,ty-br,3,lockCol);
+            c.drawFastHLine(tx+br-2,ty-br,3,lockCol);c.drawFastVLine(tx+br,ty-br,3,lockCol);
+            c.drawFastHLine(tx-br,ty+br,3,lockCol);c.drawFastVLine(tx-br,ty+br-2,3,lockCol);
+            c.drawFastHLine(tx+br-2,ty+br,3,lockCol);c.drawFastVLine(tx+br,ty+br-2,3,lockCol);
+            c.drawPixel(tx,ty,C_BRIGHT);
         }
     }
 
@@ -822,7 +881,7 @@ inline void composeDiagnosticsScreen(M5Canvas& c,const HudModel& m) {
     const auto& s=m.audio;
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(5,5);
-    c.printf("v0.22 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
+    c.printf("v0.23 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
     c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(5,20);
     c.printf("%s WIFI %d",s.toneStage==1?"TEST WAIT":s.testing?"TEST TONE":radio::stateName(s.state),WiFi.RSSI());
     c.setCursor(174,20);
@@ -846,7 +905,7 @@ inline void composeHelpScreen(M5Canvas& c) {
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.fillRect(0,0,ROAMER_WIDTH,18,C_BG_CARD);
     c.drawFastHLine(0,18,ROAMER_WIDTH,C_BORDER);
-    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.22 CONTROLS");
+    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.23 CONTROLS");
     c.setTextColor(C_MUTED,C_BG_CARD);c.setCursor(192,5);c.print("H:CLOSE");
 
     struct Row {const char* k1,*d1,*k2,*d2;};
@@ -854,8 +913,8 @@ inline void composeHelpScreen(M5Canvas& c) {
         {",./;","Pan & Aim",  "+/-","Zoom & Split"},
         {"ENTER","Tune Lock", "SPACE","Play/Stop"},
         {"C","Channel List",  "S","Search 28K"},
-        {"X","Random Fly",    "F","Favorite"},
-        {"[ ]","Vol(EvenOff)","M","Mute"},
+        {"X","Random Fly",    "Z","Switch Theme"},
+        {"[ ]","Vol(EvenOff)","M / F","Mute / Fav"},
         {"N / P","Next/Prev", "B / V","Scan/Page"},
         {"K / G","Favs/Sky",  "R","Relay/Dir"},
         {"Q","Eco/Std",       "D / W","Diag/WiFi"},

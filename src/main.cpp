@@ -28,9 +28,10 @@
 Preferences prefs;
 M5Canvas screenBuf(&M5Cardputer.Display);
 bool canvasReady=false;
+uint8_t currentTheme=ui::THEME_CLASSIC;
 bool dirty=true,globeNeedsPush=true;
 uint32_t lastRepeat=0;
-uint32_t previousKeys=0;
+uint64_t previousKeys=0;
 uint32_t lastFrame=0,lastStats=0;
 uint32_t lastInteraction=0;
 uint8_t currentBrightness=power::ACTIVE_BRIGHTNESS;
@@ -42,9 +43,9 @@ bool manualMode=false,economyMode=true,relayPreferred=false;
 int lastReportedRadioState=-1;
 uint8_t eqPhase=0;
 
-// Debounced NVS persistence so adjusting volume ([ / ]) never freezes SPI Flash.
-bool volumeSavePending=false,stationSavePending=false;
-uint32_t volumeChangedAt=0,stationChangedAt=0;
+// Debounced NVS persistence so adjusting volume ([ / ]) or cycling themes never freezes SPI Flash.
+bool volumeSavePending=false,stationSavePending=false,themeSavePending=false;
+uint32_t volumeChangedAt=0,stationChangedAt=0,themeChangedAt=0;
 
 // Transient right-panel status toast.
 char hudNotice[24]="";
@@ -561,7 +562,7 @@ static void present() {
         if(globeState.beacons[i].visible&&globeState.beacons[i].isPlaying){playingBeaconVisible=true;break;}
     const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0||playingBeaconVisible;
     if(redrawGlobe){
-        ui::composeGlobe(screenBuf,globeState,hud);
+        ui::composeGlobe(screenBuf,globeState,hud,currentTheme);
         globeNeedsPush=false;
     }
     ui::composeRightPanel(screenBuf,hud);
@@ -587,12 +588,13 @@ void setup() {
     M5Cardputer.Speaker.end();
     M5Cardputer.Display.setRotation(1);
     M5Cardputer.Display.setBrightness(power::ACTIVE_BRIGHTNESS);
-    canvasReady=ui::initCanvas(screenBuf);
+    prefs.begin("pixelroamer",false);
+    currentTheme=prefs.getUChar("theme",ui::THEME_CLASSIC)%ui::THEME_COUNT;
+    canvasReady=ui::initCanvas(screenBuf,currentTheme);
     lastInteraction=millis();
     roamer_init();
     manualMode=strlen(ROAMER_STREAM_URL)>0;
     if(manualMode){roamer_catalog_begin(1);roamer_station_set(0,"TEST STREAM","LOCAL TEST","MP3",0,0,0);}
-    prefs.begin("pixelroamer",false);
     economyMode=prefs.getBool("economy",true);radio::setEconomy(economyMode);
     radio::setVolume(prefs.getUChar("volume",roamer_audio::defaultVolume));
     roamer_volume(radio::volume()*10,radio::muted());
@@ -627,7 +629,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.22: warm orange beacons + 42 city landmarks + X random fly + blind vol.\n");
+    Serial.printf("Pixel Roamer 0.23: 4 themes (Z) + 1600 3D night-lights + airy star beacons.\n");
 }
 
 void loop() {
@@ -677,7 +679,7 @@ void loop() {
             }
         }
         lastRepeat=now;
-        previousKeys=blindAct?((1u<<21)|(1u<<22)|(1u<<23)):~0u;
+        previousKeys=blindAct?((1ull<<21)|(1ull<<22)|(1ull<<23)):~0ull;
         delay(5);return;
     }
     if(anyPressed){
@@ -729,53 +731,62 @@ void loop() {
             for(char c:kstate.word)if(controls::lowerLetter(c)==target)return true;
             return false;
         };
-        uint32_t keys=0;
+        uint64_t keys=0;
         if(anyPressed){
-            if(kb.isKeyPressed(','))keys|=1u<<LEFT;
-            if(kb.isKeyPressed('/'))keys|=1u<<RIGHT;
-            if(kb.isKeyPressed(';'))keys|=1u<<UP;
-            if(kb.isKeyPressed('.'))keys|=1u<<DOWN;
-            if(letterPressed('n'))keys|=1u<<NEXT;
-            if(letterPressed('p'))keys|=1u<<PREVIOUS;
-            if(letterPressed('g'))keys|=1u<<TOGGLE_SCENE;
-            if(letterPressed('f'))keys|=1u<<FAVORITE;
-            if(kstate.enter)keys|=1u<<FOCUS;
-            if(kstate.space)keys|=1u<<AUDIO_NOTICE;
-            if(kb.isKeyPressed('=')||kb.isKeyPressed('+'))keys|=1u<<ZOOM_IN;
-            if(kb.isKeyPressed('-'))keys|=1u<<ZOOM_OUT;
-            if(letterPressed('b'))keys|=1u<<13;
-            if(letterPressed('v'))keys|=1u<<(kstate.shift?25:14);
-            if(letterPressed('h'))keys|=1u<<15;
-            if(letterPressed('w'))keys|=1u<<16;
-            if(letterPressed('d'))keys|=1u<<17;
-            if(letterPressed('t'))keys|=1u<<18;
-            if(letterPressed('l'))keys|=1u<<19;
-            if(letterPressed('q'))keys|=1u<<20;
-            if(kb.isKeyPressed('['))keys|=1u<<21;
-            if(kb.isKeyPressed(']'))keys|=1u<<22;
-            if(letterPressed('m'))keys|=1u<<23;
-            if(letterPressed('k'))keys|=1u<<24;
-            if(letterPressed('r'))keys|=1u<<26;
-            if(letterPressed('c'))keys|=1u<<27;
-            if(letterPressed('s'))keys|=1u<<28;
-            if(kstate.tab)keys|=1u<<29;
-            if(kstate.del)keys|=1u<<30;
-            if(letterPressed('x'))keys|=1u<<31;
+            if(kb.isKeyPressed(','))keys|=1ull<<LEFT;
+            if(kb.isKeyPressed('/'))keys|=1ull<<RIGHT;
+            if(kb.isKeyPressed(';'))keys|=1ull<<UP;
+            if(kb.isKeyPressed('.'))keys|=1ull<<DOWN;
+            if(letterPressed('n'))keys|=1ull<<NEXT;
+            if(letterPressed('p'))keys|=1ull<<PREVIOUS;
+            if(letterPressed('g'))keys|=1ull<<TOGGLE_SCENE;
+            if(letterPressed('f'))keys|=1ull<<FAVORITE;
+            if(kstate.enter)keys|=1ull<<FOCUS;
+            if(kstate.space)keys|=1ull<<AUDIO_NOTICE;
+            if(kb.isKeyPressed('=')||kb.isKeyPressed('+'))keys|=1ull<<ZOOM_IN;
+            if(kb.isKeyPressed('-'))keys|=1ull<<ZOOM_OUT;
+            if(letterPressed('b'))keys|=1ull<<13;
+            if(letterPressed('v'))keys|=1ull<<(kstate.shift?25:14);
+            if(letterPressed('h'))keys|=1ull<<15;
+            if(letterPressed('w'))keys|=1ull<<16;
+            if(letterPressed('d'))keys|=1ull<<17;
+            if(letterPressed('t'))keys|=1ull<<18;
+            if(letterPressed('l'))keys|=1ull<<19;
+            if(letterPressed('q'))keys|=1ull<<20;
+            if(kb.isKeyPressed('['))keys|=1ull<<21;
+            if(kb.isKeyPressed(']'))keys|=1ull<<22;
+            if(letterPressed('m'))keys|=1ull<<23;
+            if(letterPressed('k'))keys|=1ull<<24;
+            if(letterPressed('r'))keys|=1ull<<26;
+            if(letterPressed('c'))keys|=1ull<<27;
+            if(letterPressed('s'))keys|=1ull<<28;
+            if(kstate.tab)keys|=1ull<<29;
+            if(kstate.del)keys|=1ull<<30;
+            if(letterPressed('x'))keys|=1ull<<31;
+            if(letterPressed('z'))keys|=1ull<<32;
         }
-        const uint32_t newlyPressed=keys&~previousKeys;
+        const uint64_t newlyPressed=keys&~previousKeys;
         const bool repeat=now-lastRepeat>=80;
 
         // Global volume & mute keys (work in EVERY view, with NVS write debounce!)
-        const uint32_t volumeKeys=(newlyPressed|(repeat?keys:0))&((1u<<21)|(1u<<22));
+        const uint64_t volumeKeys=(newlyPressed|(repeat?keys:0))&((1ull<<21)|(1ull<<22));
         if(volumeKeys){
-            const int step=radio::volume()+bool(volumeKeys&(1u<<22))-bool(volumeKeys&(1u<<21));
+            const int step=radio::volume()+bool(volumeKeys&(1ull<<22))-bool(volumeKeys&(1ull<<21));
             if(step>=0&&step<=roamer_audio::maxVolume&&step!=radio::volume()){
                 radio::setVolume(step);
                 volumeSavePending=true;volumeChangedAt=now;
                 dirty=true;
             }
         }
-        if(newlyPressed&(1u<<23)){radio::setMuted(!radio::muted());dirty=true;}
+        if(newlyPressed&(1ull<<23)){radio::setMuted(!radio::muted());dirty=true;}
+        if(newlyPressed&(1ull<<32)){
+            currentTheme=(currentTheme+1)%ui::THEME_COUNT;
+            if(canvasReady)ui::applyTheme(screenBuf,currentTheme);
+            themeSavePending=true;themeChangedAt=now;
+            char tmsg[24];snprintf(tmsg,sizeof(tmsg),"THEME: %s",ui::themeName(currentTheme));
+            setNotice(tmsg,1800);
+            globeNeedsPush=true;dirty=true;
+        }
         roamer_volume(radio::volume()*10,radio::muted());
 
         // Global view / utility keys
@@ -1022,6 +1033,10 @@ void loop() {
     if(stationSavePending&&now-stationChangedAt>=1800){
         prefs.putString("stationId",selectedId());
         stationSavePending=false;
+    }
+    if(themeSavePending&&now-themeChangedAt>=1800){
+        prefs.putUChar("theme",currentTheme);
+        themeSavePending=false;
     }
 
     // Smooth 4 Hz live EQ + broadcast ripple animation (ZERO flicker via off-screen M5Canvas!)
