@@ -398,6 +398,57 @@ bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false) {
     return false;
 }
 
+// One-key Random Global Teleport (X): fly camera to a random world station,
+// tune it immediately, and populate the surrounding regional beacons!
+void randomTeleport() {
+    if(manualMode)return;
+    if(network::status()!=network::Connected){
+        network::open();network::render();return;
+    }
+    explorePending=false;
+    const bool lanOk=radio::relayConfigured();
+    float targetLon=0,targetLat=0;
+    char flyCountry[8]="WORLD";
+    bool picked=false;
+    if(lanOk){
+        globeState.scanning=true;globeNeedsPush=true;present();
+        picked=catalog::randomRelay(radio::relayUrl(),targetLon,targetLat);
+        globeState.scanning=false;
+        if(picked){
+            ui::copyTrunc(flyCountry,sizeof(flyCountry),catalog::get(0).country,4);
+            if(audioReady)audioRequested=playSelectedFromCatalog(0);
+        }
+    }
+    if(!picked){
+        unsigned b=esp_random()%catalog::bankCount();
+        unsigned i=esp_random()%catalog::bankSize(b);
+        catalog::useBank(b);
+        catalogView=CatalogView::Bank;
+        const auto& s=catalog::get(i);
+        targetLon=s.lon;targetLat=s.lat;
+        ui::copyTrunc(flyCountry,sizeof(flyCountry),s.country,4);
+        installCatalogToGlobe("",int(i));
+        if(audioReady)audioRequested=playSelectedFromCatalog(i);
+        picked=true;
+    }
+    if(picked){
+        if(roamer_mode()!=0)roamer_input(TOGGLE_SCENE);
+        // Set country-level zoom (3 = 4.1X) and center camera cleanly on the destination
+        roamer_zoom(3-roamer_zoom_level());
+        float dlon=targetLon-roamer_longitude();
+        if(dlon>180.f)dlon-=360.f;
+        if(dlon<-180.f)dlon+=360.f;
+        roamer_orbit(dlon,targetLat-roamer_latitude());
+        if(lanOk){
+            // Populate 24 surrounding beacons around our random destination without stopping audio
+            scanCurrentViewport(catalog::DirectoryPage::First,false);
+        }
+        char msg[24];snprintf(msg,sizeof(msg),"FLY -> %.10s",ui::countryName(flyCountry));
+        setNotice(msg,2400);
+        globeNeedsPush=true;dirty=true;
+    }
+}
+
 static void present() {
     auto audio=radio::stats();
     auto& d=M5Cardputer.Display;
@@ -576,7 +627,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.21: zero-flicker M5Canvas + 28K zoom-aware globe exploration (%u presets).\n",catalog::totalBuiltIn());
+    Serial.printf("Pixel Roamer 0.22: warm orange beacons + 42 city landmarks + X random fly + blind vol.\n");
 }
 
 void loop() {
@@ -602,13 +653,32 @@ void loop() {
     auto& kstate=kb.keysState();
     const bool anyPressed=kb.isPressed();
 
-    // Wake screen first without triggering any action.
+    // Wake screen on keypress; allow blind [ / ] volume & M mute to act IMMEDIATELY!
     if(anyPressed&&screenOff){
         lastInteraction=now;screenOff=false;dirty=true;globeNeedsPush=true;
         currentBrightness=power::ACTIVE_BRIGHTNESS;
         M5Cardputer.Display.setBrightness(currentBrightness);
         if(wifiDozing){WiFi.setSleep(false);wifiDozing=false;}
-        previousKeys=~0u;delay(5);return;
+        bool blindAct=false;
+        if(kb.isKeyPressed('[')||kb.isKeyPressed(']')){
+            const int step=radio::volume()+int(kb.isKeyPressed(']'))-int(kb.isKeyPressed('['));
+            if(step>=0&&step<=roamer_audio::maxVolume&&step!=radio::volume()){
+                radio::setVolume(step);
+                volumeSavePending=true;volumeChangedAt=now;
+                roamer_volume(radio::volume()*10,radio::muted());
+            }
+            blindAct=true;
+        }
+        for(char c:kstate.word){
+            if(controls::lowerLetter(c)=='m'){
+                radio::setMuted(!radio::muted());
+                roamer_volume(radio::volume()*10,radio::muted());
+                blindAct=true;break;
+            }
+        }
+        lastRepeat=now;
+        previousKeys=blindAct?((1u<<21)|(1u<<22)|(1u<<23)):~0u;
+        delay(5);return;
     }
     if(anyPressed){
         lastInteraction=now;
@@ -690,6 +760,7 @@ void loop() {
             if(letterPressed('s'))keys|=1u<<28;
             if(kstate.tab)keys|=1u<<29;
             if(kstate.del)keys|=1u<<30;
+            if(letterPressed('x'))keys|=1u<<31;
         }
         const uint32_t newlyPressed=keys&~previousKeys;
         const bool repeat=now-lastRepeat>=80;
@@ -801,6 +872,9 @@ void loop() {
                 else if(n){roamer_select(int(searchCursor));if(audioReady)audioRequested=startSelected();dirty=true;}
             }
         } else if(currentView==ui::View::Globe){
+            if((newlyPressed&(1u<<31))&&!manualMode){
+                randomTeleport();
+            }
             // Manual region refresh / pagination (B = scan now, V / Shift+V = next/prev 24)
             if((newlyPressed&((1u<<13)|(1u<<14)|(1u<<25)))&&!manualMode){
                 auto s=radio::stats();
@@ -924,9 +998,10 @@ void loop() {
         previousKeys=keys;
     }
 
-    // Auto-explore: 350 ms after user stops panning/zooming, refresh viewport beacons!
+    // Snappy auto-explore: 200 ms over fast LAN relay (350 ms offline) after pan/zoom settles!
+    const uint32_t settleMs=(radio::relayConfigured()&&network::status()==network::Connected)?200u:350u;
     if(explorePending&&!manualMode&&currentView==ui::View::Globe&&roamer_mode()==0&&
-       !anyPressed&&now-lastCameraMoveAt>=350){
+       !anyPressed&&now-lastCameraMoveAt>=settleMs){
         explorePending=false;
         const float lon=roamer_longitude(),lat=roamer_latitude();
         const int zoom=roamer_zoom_level();

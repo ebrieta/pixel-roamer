@@ -90,12 +90,13 @@ def test_device_catalog_endpoints():
         assert reg['total']==4
         assert [s['id'] for s in reg['stations']]==['bj-1','tk-1','ld-1','ny-1']
 
-        # Zoom-aware viewport clustering + city geocoding for non-geo stations
+        # Zoom-aware viewport clustering + city geocoding + CJK transliteration + random + bad-URL downrank
         stations_extra=stations+[
-            {'id':'sh-1','name':'Shanghai Classical FM','displayName':'SHANGHAI FM','country':'China','countryCode':'CN','genre':'CLASSICAL','longitude':0,'latitude':0,'hasGeo':False,'bitrate':128,'urls':['https://example.com/sh.mp3']},
-            {'id':'bj-2','name':'Beijing Music 974','displayName':'BEIJING MUSIC','country':'China','countryCode':'CN','genre':'POP','longitude':0,'latitude':0,'hasGeo':False,'bitrate':96,'urls':['https://example.com/bj2.mp3']},
+            {'id':'sh-1','name':'上海经典947','displayName':'CN RADIO','country':'China','countryCode':'CN','genre':'CLASSICAL','longitude':0,'latitude':0,'hasGeo':False,'bitrate':128,'urls':['https://example.com/sh.mp3']},
+            {'id':'bj-2','name':'北京音乐广播 FM97.4','displayName':'CN RADIO','country':'China','countryCode':'CN','genre':'POP','longitude':0,'latitude':0,'hasGeo':False,'bitrate':96,'urls':['https://example.com/bj2.mp3']},
         ]
-        srv2=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':stations_extra}),allow_private=True)
+        st2=preview_server.Store({'stations':stations_extra})
+        srv2=preview_server.create_server(('127.0.0.1',0),st2,allow_private=True)
         t2=threading.Thread(target=srv2.serve_forever,daemon=True);t2.start()
         try:
             b2=f'http://127.0.0.1:{srv2.server_port}'
@@ -104,9 +105,23 @@ def test_device_catalog_endpoints():
             assert z2['inView']>=3,z2
             ids=[s['id'] for s in z2['stations']]
             assert 'bj-1' in ids and 'sh-1' in ids and 'bj-2' in ids
+            # Verify CJK transliteration turned pure Chinese titles into readable ASCII callsigns
+            sh_entry=next(s for s in z2['stations'] if s['id']=='sh-1')
+            assert 'SHANGHAI' in sh_entry['n'] and 'CLASSIC' in sh_entry['n'],sh_entry['n']
+            bj2_entry=next(s for s in z2['stations'] if s['id']=='bj-2')
+            assert 'BEIJING' in bj2_entry['n'] and 'MUSIC' in bj2_entry['n'],bj2_entry['n']
             # Beijing cluster should report cluster count >= 2 at continental zoom
             bj_entry=next(s for s in z2['stations'] if s['id'] in ('bj-1','bj-2') and s['c']>=2)
             assert bj_entry['c']>=2
+            # Marking bj-1 URL as bad pushes bj-2 ahead of bj-1 in the Beijing cell
+            st2.mark_bad_url('https://example.com/bj.mp3')
+            with urllib.request.urlopen(f'{b2}/api/device/region?lon=116.4&lat=39.9&zoom=2&limit=24',timeout=5) as resp:
+                z2b=json.loads(resp.read().decode())
+            assert z2b['stations'][0]['id']=='bj-2',z2b['stations'][0]
+            # Random endpoint returns a valid compact station
+            with urllib.request.urlopen(f'{b2}/api/device/random',timeout=5) as resp:
+                rnd=json.loads(resp.read().decode())
+            assert rnd['station'] and rnd['station']['id'] in {s['id'] for s in stations_extra}
             try:
                 urllib.request.urlopen(f'{b2}/api/device/region?lon=116.4&lat=39.9&zoom=9',timeout=5)
                 raise AssertionError('Expected 400 for invalid zoom')

@@ -334,4 +334,68 @@ bool searchRelay(const char* relayBase,const char* query,unsigned offset,unsigne
     snprintf(url,sizeof(url),"%.*s/api/device/search?q=%s&offset=%u",int(blen),relayBase,encoded,offset);
     return loadCompactRelayCatalog(url,totalOut);
 }
+
+bool randomRelay(const char* relayBase,float& lonOut,float& latOut) {
+    if(!relayBase||!*relayBase)return false;
+    size_t blen=strlen(relayBase);
+    while(blen>0&&relayBase[blen-1]=='/')blen--;
+    char url[240];
+    snprintf(url,sizeof(url),"%.*s/api/device/random",int(blen),relayBase);
+    esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=2500;
+    cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
+    auto client=esp_http_client_init(&cfg);if(!client)return false;
+    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.22");
+    bool ok=false;
+    if(esp_http_client_open(client,0)==ESP_OK&&esp_http_client_fetch_headers(client)>=0&&esp_http_client_get_status_code(client)==200){
+        DynamicJsonDocument doc(2048);
+        radio::BoundedHttpStream stream(client);
+        auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
+        if(!err&&doc.is<JsonObject>()&&doc["station"].is<JsonObject>()){
+            auto item=doc["station"];
+            const char* id=item["id"]|"";
+            if(favorites::validId(id)){
+                auto& text=activeText[0];
+                Station candidate={};
+                if(item["u"].is<JsonArray>()){
+                    for(auto u:item["u"].as<JsonArray>()){
+                        if(candidate.routeCount>=2)break;
+                        const char* route=u|"";
+                        if(!radio::validStreamUrl(route))continue;
+                        if(candidate.routeCount&&!strcmp(route,text.urls[0]))continue;
+                        strcpy(text.urls[candidate.routeCount],route);
+                        candidate.urls[candidate.routeCount]=text.urls[candidate.routeCount];
+                        candidate.routeCount++;
+                    }
+                }
+                if(candidate.routeCount){
+                    strcpy(text.id,id);
+                    const char* name=item["n"]|"RADIO";
+                    size_t nlen=strnlen(name,sizeof(text.name)-1);
+                    memcpy(text.name,name,nlen);text.name[nlen]=0;
+                    unsigned used=0;
+                    for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
+                        if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
+                    text.label[used]=0;
+                    if(!used)strcpy(text.label,"RADIO");
+                    const char* cc=item["cc"]|"??";
+                    strcpy(text.country,strlen(cc)==2?cc:"??");
+                    copyTag(text.genre,item["g"]|"RADIO");
+                    unsigned br=item["br"]|128u;
+                    if(br<32||br>320)br=128;
+                    candidate.id=text.id;candidate.name=text.name;candidate.displayName=text.label;
+                    candidate.country=text.country;candidate.genre=text.genre;candidate.bitrate=br;
+                    candidate.lon=item["lo"]|0.f;candidate.lat=item["la"]|0.f;
+                    candidate.hasGeo=(item["geo"]|0)!=0&&favorites::validGeo(candidate.lon,candidate.lat);
+                    activeClusters[0]=1;
+                    activeStations[0]=candidate;
+                    activeCount=1;activeInView=1;
+                    lonOut=candidate.lon;latOut=candidate.lat;
+                    ok=true;
+                }
+            }
+        }
+    }
+    esp_http_client_close(client);esp_http_client_cleanup(client);
+    return ok;
+}
 }

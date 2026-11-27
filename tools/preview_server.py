@@ -8,6 +8,8 @@ import http.server
 import json
 import os
 import pathlib
+import random
+import re
 import shutil
 import subprocess
 import threading
@@ -98,14 +100,91 @@ def _hash_unit(text,salt):
         h=((h^ord(ch))*16777619)&0xFFFFFFFF
     return (h/0xFFFFFFFF)*2.0-1.0
 
+# Lightweight CJK -> readable ASCII callsign tokens so non-ASCII Chinese/Japanese
+# station names show clearly on the 5x7 ASCII Cardputer LCD instead of "CN RADIO".
+CJK_TOKENS=(
+    ('中央人民广播电台','CNR'),('中国之声','CNR VOICE'),('经济之声','CNR BIZ'),('音乐之声','CNR MUSIC'),
+    ('经典音乐','CLASSIC'),('北京','BEIJING'),('上海','SHANGHAI'),('广州','GUANGZHOU'),('广东','GUANGDONG'),
+    ('深圳','SHENZHEN'),('香港','HK'),('澳门','MACAU'),('台北','TAIPEI'),('臺北','TAIPEI'),
+    ('台湾','TAIWAN'),('臺灣','TAIWAN'),('成都','CHENGDU'),('四川','SICHUAN'),('重庆','CHONGQING'),
+    ('杭州','HANGZHOU'),('浙江','ZHEJIANG'),('南京','NANJING'),('江苏','JIANGSU'),('苏州','SUZHOU'),
+    ('武汉','WUHAN'),('湖北','HUBEI'),('天津','TIANJIN'),('西安','XIAN'),('陕西','SHAANXI'),
+    ('青岛','QINGDAO'),('山东','SHANDONG'),('厦门','XIAMEN'),('福建','FUJIAN'),('长沙','CHANGSHA'),
+    ('湖南','HUNAN'),('沈阳','SHENYANG'),('辽宁','LIAONING'),('哈尔滨','HARBIN'),('黑龙江','HLJ'),
+    ('昆明','KUNMING'),('云南','YUNNAN'),('河南','HENAN'),('安徽','ANHUI'),('河北','HEBEI'),
+    ('东京','TOKYO'),('東京','TOKYO'),('大阪','OSAKA'),('京都','KYOTO'),('北海道','HOKKAIDO'),
+    ('新闻','NEWS'),('音乐','MUSIC'),('交通','TRAFFIC'),('经济','BIZ'),('经典','CLASSIC'),
+    ('文艺','ARTS'),('体育','SPORTS'),('都市','CITY'),('流行','POP'),('爵士','JAZZ'),
+    ('古典','CLASSICAL'),('故事','STORY'),('戏曲','OPERA'),('生活','LIFE'),('综合','MIX'),
+    ('之声','VOICE'),('第一台','R1'),('第二台','R2'),('第三台','R3'),('第四台','R4'),('第五台','R5'),
+    ('ラジオ','RADIO'),('广播','FM'),('电台','FM'),('電台','FM'),('頻道','CH'),('频道','CH'),
+)
+
+def _readable_label(s):
+    raw=(s.get('name') or '').strip()
+    ascii_only=re.sub(r'\s+',' ',''.join(c for c in raw if 32<=ord(c)<127)).strip()
+    has_cjk=any(ord(c)>=0x2E80 for c in raw)
+    letter_count=sum(c.isalpha() for c in ascii_only)
+    if (not has_cjk and sum(c.isalnum() for c in ascii_only)>=4 or letter_count>=4) and ascii_only and ascii_only[0].isalnum() and not ascii_only.lower().startswith(('http','www')):
+        return ascii_only[:24],True
+    # Transliterate common CJK radio words + preserve any ASCII callsign/frequency
+    tokens=[]
+    for src,dst in CJK_TOKENS:
+        if src in raw and dst not in tokens:
+            tokens.append(dst)
+            if len(tokens)>=3:break
+    nums=re.findall(r'(?:FM|AM)?\s*\d+(?:\.\d+)?',ascii_only,flags=re.I)
+    if nums and len(tokens)<3:
+        tok=nums[0].replace(' ','').upper()
+        if tok not in tokens:tokens.append(tok)
+    if tokens:
+        label=' '.join(tokens)[:24]
+        return label,True
+    disp=(s.get('displayName') or '').strip()
+    disp_ascii=re.sub(r'\s+',' ',''.join(c for c in disp if 32<=ord(c)<127)).strip()
+    if len(disp_ascii)>=3:
+        return disp_ascii[:24],False
+    cc=(s.get('countryCode') or 'WORLD')[:2].upper()
+    return f'{cc} RADIO',False
+
+def _load_curated_presets():
+    root=catalog.ROOT
+    out=[];seen=set()
+    cat_path=root/'assets/catalog.json'
+    if cat_path.exists():
+        try:
+            for s in json.loads(cat_path.read_text()).get('stations',[]):
+                if s.get('id') and s['id'] not in seen and s.get('urls'):
+                    seen.add(s['id']);out.append(s)
+        except Exception:pass
+    banks_path=root/'assets/preset-banks.json'
+    if banks_path.exists():
+        try:
+            for b in json.loads(banks_path.read_text()).get('banks',[]):
+                for s in b.get('stations',[]):
+                    if s.get('id') and s['id'] not in seen and s.get('urls'):
+                        seen.add(s['id']);out.append(s)
+        except Exception:pass
+    return out,seen
+
+CURATED_STATIONS,CURATED_IDS=_load_curated_presets()
+
 class Store:
     def __init__(self,data):
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._geo_index=[]
         self._rebuild_geo_index()
     def _rebuild_geo_index(self):
+        stations=list(self.data.get('stations',[]))
+        # When running against the real global catalog, merge our 108 verified presets
+        # into the geo index so major world hubs always showcase reliable, crisp stations.
+        if len(stations)>=100 and CURATED_STATIONS:
+            existing={s.get('id') for s in stations}
+            for ps in CURATED_STATIONS:
+                if ps['id'] not in existing:
+                    stations.append(ps)
         idx=[]
-        for s in self.data.get('stations',[]):
+        for s in stations:
             cc=(s.get('countryCode') or '').upper()
             uid=s.get('id','')
             if s.get('hasGeo'):
@@ -129,14 +208,35 @@ class Store:
             la_r=math.radians(la);lo_r=math.radians(lo)
             has_https=any(u.startswith('https://') for u in s.get('urls',[]))
             br=int(s.get('bitrate',0))
-            raw_name=(s.get('name') or '').strip()
-            ascii_name=''.join(c for c in raw_name if 32<=ord(c)<127).strip()
-            good_ascii=(len(ascii_name)>=4 and ascii_name[0].isalnum() and not ascii_name.startswith(('http','www')))
-            # Prefer clean human-readable station names + HTTPS + healthy bitrate over 1-2 char stub names
-            name_tier=0 if (good_ascii and 6<=len(ascii_name)<=22) else 1 if good_ascii else 2
-            qrank=(name_tier,0 if has_https else 1,0 if exact else 1,0 if 48<=br<=128 else 1,abs(len(ascii_name)-14))
+            label,good_label=_readable_label(s)
+            is_curated=uid in CURATED_IDS
+            # Tier -1: verified curated preset; 0: clean 6-22 char label; 1: good label; 2: fallback
+            name_tier=-1 if is_curated else (0 if (good_label and 6<=len(label)<=22) else 1 if good_label else 2)
+            qrank=(name_tier,0 if has_https else 1,0 if exact else 1,0 if 48<=br<=128 else 1,abs(len(label)-14))
             idx.append((s,lo,la,math.sin(la_r),math.cos(la_r),lo_r,exact,qrank))
         self._geo_index=idx
+    def mark_bad_url(self,url,ttl=600):
+        with self.lock:
+            self.failed[url]=time.monotonic()+ttl
+    def _is_downranked(self,s,now):
+        urls=s.get('urls',[])
+        return bool(urls) and all(self.failed.get(u,0)>now for u in urls[:2])
+    def device_random(self):
+        now=time.monotonic()
+        with self.lock:
+            geo_index=list(self._geo_index)
+            failed=dict(self.failed)
+        good=[e for e in geo_index if e[7][0]<=0 and e[7][1]==0 and not (e[0].get('urls') and all(failed.get(u,0)>now for u in e[0]['urls'][:2]))]
+        pool=good or geo_index
+        if not pool:return {'station':None}
+        # Weight toward diverse curated & clean global stations
+        curated=[e for e in pool if e[7][0]==-1]
+        if curated and random.random()<0.45:
+            pick=random.choice(curated)
+        else:
+            pick=random.choice(pool)
+        s,lo,la=pick[0],pick[1],pick[2]
+        return {'station':self._compact(s,lo,la,1)}
     def snapshot(self):
         with self.lock:return copy.deepcopy(self.data)
     def station(self,uid):
@@ -187,13 +287,16 @@ class Store:
             return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
     def device_region(self,longitude,latitude,offset=0,limit=24,zoom=None):
         a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a);lo0=math.radians(longitude)
+        now=time.monotonic()
         with self.lock:
             geo_index=list(self._geo_index)
+            failed=dict(self.failed)
+        def is_bad(s):
+            urls=s.get('urls',[])
+            return 1 if (urls and all(failed.get(u,0)>now for u in urls[:2])) else 0
         if zoom is None:
             scored=[]
             for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
-                if not exact and not s.get('hasGeo'):
-                    pass
                 dot=sl*sa+cl*ca*math.cos(lr-lo0)
                 scored.append((-dot,s['id'],s,lo,la))
             scored.sort(key=lambda item:(item[0],item[1]))
@@ -214,7 +317,7 @@ class Store:
             if px<-63 or px>63:continue
             py=-(sl*ca-cz*sa)*radius
             if py<-63 or py>63:continue
-            visible.append((px*px+py*py,px,py,qrank,s,lo,la))
+            visible.append((px*px+py*py,px,py,(is_bad(s),)+qrank,s,lo,la))
         in_view=len(visible)
         if visible:
             cells={}
@@ -223,11 +326,8 @@ class Store:
                 cells.setdefault(key,[]).append((qrank,dist2,s['id'],s,lo,la))
             for bucket in cells.values():
                 bucket.sort(key=lambda item:(item[0],item[1],item[2]))
-            # Closest station to crosshair center always leads the viewport.
             center_key=min(cells.keys(),key=lambda k:cells[k][0][1])
             ordered=[]
-            # Pass 1: one hub beacon per screen cell, led by center then biggest hubs
-            # so continents and countries light up with balanced spatial coverage.
             hub_keys=[center_key]+sorted(
                 (k for k in cells if k!=center_key),
                 key=lambda k:(-len(cells[k]),cells[k][0][1])
@@ -240,8 +340,6 @@ class Store:
                 ordered.append((s,lo,la,c_count))
                 if c_count>1:
                     remaining[k]=bucket[1:]
-            # Pass 2+: round-robin deeper stations from cells closest to crosshair center
-            # (essential at city zoom so all 24 slots fill with local stations).
             if remaining:
                 rem_keys=sorted(remaining.keys(),key=lambda k:remaining[k][0][1])
                 idx_pos=0
@@ -259,20 +357,17 @@ class Store:
             page=ordered[offset:offset+limit]
             return {'total':in_view,'inView':in_view,'offset':offset,'zoom':z,
                     'stations':[self._compact(s,lo,la,c) for s,lo,la,c in page]}
-        # Empty ocean at high zoom: fall back to nearest mapped stations globally
         nearest=[]
         for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
             dot=sl*sa+cl*ca*math.cos(lr-lo0)
-            nearest.append((-dot,qrank,s['id'],s,lo,la))
+            nearest.append((-dot,(is_bad(s),)+qrank,s['id'],s,lo,la))
         nearest.sort(key=lambda item:(item[0],item[1],item[2]))
         page=nearest[offset:offset+limit]
         return {'total':len(geo_index),'inView':0,'offset':offset,'zoom':z,
                 'stations':[self._compact(s,lo,la,1) for _,_,_,s,lo,la in page]}
     @staticmethod
     def _compact(s,lo=None,la=None,cluster=1):
-        raw=(s.get('name') or '').strip()
-        ascii_name=''.join(c for c in raw if 32<=ord(c)<127).strip()
-        label=(ascii_name if len(ascii_name)>=3 else (s.get('displayName') or raw or 'RADIO'))[:24]
+        label,_=_readable_label(s)
         lon_v=float(s.get('longitude',0)) if lo is None else float(lo)
         lat_v=float(s.get('latitude',0)) if la is None else float(la)
         has_g=1 if (lo is not None or s.get('hasGeo')) else 0
@@ -629,6 +724,9 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                     self.json(store.device_region(lon,lat,offset,limit,zoom))
                 except ValueError:self.json({'error':'Invalid coordinates'},400)
                 return
+            if path.path=='/api/device/random':
+                self.json(store.device_random())
+                return
             if path.path=='/relay':
                 q=urllib.parse.parse_qs(path.query)
                 target=(q.get('url') or [''])[0]
@@ -640,6 +738,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 try:
                     content_type,bitrate=relay.start()
                 except Exception as exc:
+                    store.mark_bad_url(target)
                     self.json({'error':str(exc)[:180]},502);return
                 self.send_response(200)
                 self.send_header('Content-Type',content_type)
