@@ -577,17 +577,66 @@ class BufferedRelay:
     def _run_transcode(self):
         ffmpeg=shutil.which('ffmpeg')
         if not ffmpeg:return False
-        catalog.public_address(self.url,self.allow_private)
+        # Open upstream exclusively through catalog.verified_stream() so EVERY
+        # redirect hop enforces full SSRF/private-IP validation — FFmpeg NEVER
+        # initiates network requests and only decodes raw bytes fed via pipe:0.
+        response,parser,prefix,_=catalog.verified_stream(self.url,10,self.allow_private)
+        codec=parser.codec
+        aligner=_FrameAligner(codec)
         cmd=[
             ffmpeg,'-nostdin','-hide_banner','-loglevel','error',
-            '-reconnect','1','-reconnect_streamed','1','-reconnect_delay_max','4',
-            '-i',self.url,'-vn','-ac','1','-ar','44100',
+            '-f','aac' if codec=='AAC' else 'mp3','-i','pipe:0',
+            '-vn','-ac','1','-ar','44100',
             '-c:a','libmp3lame','-b:a',f'{self.transcode_kbps}k','-f','mp3','pipe:1',
         ]
         self.content_type='audio/mpeg'
         self.bitrate=self.transcode_kbps
-        proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         self._proc=proc
+
+        def feed_upstream():
+            nonlocal response,parser,prefix
+            failures=0
+            try:
+                while not self._stop.is_set() and failures<6:
+                    try:
+                        if response is None:
+                            response,parser,prefix,_=catalog.verified_stream(self.url,10,self.allow_private)
+                            if parser.codec!=codec:
+                                raise catalog.SourceError('upstream codec changed during transcode reconnect')
+                            aligner.reset()
+                        try:response.fp.raw._sock.settimeout(12)
+                        except AttributeError:pass
+                        failures=0
+                        first_chunk=aligner.feed(prefix)
+                        prefix=b''
+                        if first_chunk:
+                            proc.stdin.write(first_chunk);proc.stdin.flush()
+                        while not self._stop.is_set():
+                            raw=response.read1(4096)
+                            if not raw:raise catalog.SourceError('upstream closed')
+                            clean=parser.feed(raw)
+                            if clean:
+                                aligned=aligner.feed(clean)
+                                if aligned:
+                                    proc.stdin.write(aligned);proc.stdin.flush()
+                    except (BrokenPipeError,OSError):
+                        break
+                    except Exception:
+                        failures+=1
+                        self._stop.wait(min(0.5*failures,2.0))
+                    finally:
+                        if response:
+                            try:response.close()
+                            except Exception:pass
+                            response=None
+            finally:
+                try:
+                    if proc.stdin:proc.stdin.close()
+                except OSError:pass
+
+        feeder=threading.Thread(target=feed_upstream,daemon=True)
+        feeder.start()
         try:
             first=proc.stdout.read(4096)
             if not first:
@@ -599,12 +648,17 @@ class BufferedRelay:
                 if not chunk:break
                 self._push(chunk)
         finally:
+            self._stop.set()
+            try:
+                if proc.stdin:proc.stdin.close()
+            except OSError:pass
             try:proc.terminate()
             except OSError:pass
             try:proc.wait(timeout=2)
             except Exception:
                 try:proc.kill()
                 except OSError:pass
+            feeder.join(timeout=2.0)
             self._proc=None
         return True
 

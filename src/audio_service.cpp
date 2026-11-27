@@ -451,23 +451,24 @@ public:
         if(!length||!isOpen())return 0;
         for(;;) {
             if(!isOpen())return 0;
+            if(ring.backingReadFailed()){errorCode=-21;open_=false;return 0;}
             const size_t egressAvail=ring.egressSize();
             const size_t totalAvail=ring.totalBuffered();
             updateMinimum(static_cast<uint32_t>(totalAvail));
-            const bool done=ring.consumerFinished(netDone.load(std::memory_order_acquire));
+            const bool drained=ring.storageDrained();
             // When recovering, measure totalBuffered (RAM + SD); while playing, check
             // egressAvail so we only block when egress is actually empty.
             const size_t pollBytes=gate_.recovering()?totalAvail:egressAvail;
-            auto decision=gate_.poll(pollBytes,done,bitrate.load(std::memory_order_relaxed),millis(),
+            auto decision=gate_.poll(pollBytes,drained,bitrate.load(std::memory_order_relaxed),millis(),
                                      pcmFrames.load(std::memory_order_relaxed),
                                      pcmRate.load(std::memory_order_relaxed));
             if(decision==StarvationGate::Ready||decision==StarvationGate::Resumed) {
                 if(decision==StarvationGate::Resumed&&totalAvail){
-                    if(!egressAvail&&!done){vTaskDelay(pdMS_TO_TICKS(2));continue;}
+                    if(!egressAvail&&!drained){vTaskDelay(pdMS_TO_TICKS(2));continue;}
                     recovery_.reset();state=State::Playing;fadeIn=true;
                 }
                 uint32_t count=static_cast<uint32_t>(ring.readEgress(static_cast<uint8_t*>(destination),length));
-                if(count||done){position_+=count;return count;}
+                if(count||drained){position_+=count;return count;}
                 vTaskDelay(pdMS_TO_TICKS(2));continue;
             }
             if(decision==StarvationGate::EnterRecovery) {

@@ -14,15 +14,18 @@ class MemoryBacking final : public RingBackingStore {
     std::vector<uint8_t> mem_;
 public:
     bool failWrites=false;
+    bool failReads=false;
+    int failWriteAfter=-1; // If >=0, fail once writeOps reaches this count
     size_t writeOps=0,readOps=0;
     explicit MemoryBacking(size_t cap):mem_(cap,0){}
     bool writeAt(uint32_t offset,const uint8_t* data,size_t length) override {
-        if(failWrites||offset+length>mem_.size())return false;
+        if(failWrites||(failWriteAfter>=0&&static_cast<int>(writeOps)>=failWriteAfter)||offset+length>mem_.size())
+            return false;
         memcpy(mem_.data()+offset,data,length);
         writeOps++;return true;
     }
     bool readAt(uint32_t offset,uint8_t* data,size_t length) override {
-        if(offset+length>mem_.size())return false;
+        if(failReads||offset+length>mem_.size())return false;
         memcpy(data,mem_.data()+offset,length);
         readOps++;return true;
     }
@@ -30,14 +33,11 @@ public:
 };
 
 static void testSpillAndDrainExactFifo() {
-    // Small capacities to force multiple backing wrap-arounds.
     TieredAudioBuffer<8192,16384,65536> buf;
     MemoryBacking disk(65536);
     buf.attachBacking(&disk);
     assert(buf.backingEnabled()&&buf.totalCapacity()==8192+16384+65536);
 
-    // Push 70 KiB burst before consumer reads a single byte: must fill egress (16 KiB)
-    // and spill >50 KiB onto backing store cleanly.
     constexpr uint32_t burst=70000;
     uint32_t written=0;
     uint8_t tmp[1000];
@@ -51,7 +51,6 @@ static void testSpillAndDrainExactFifo() {
     assert(buf.backingBuffered()>=48000&&disk.writeOps>0);
     assert(buf.totalBuffered()==burst);
 
-    // Now push another 120 KiB while consuming steadily, wrapping the 64 KiB backing twice.
     constexpr uint32_t total=190000;
     uint32_t readPos=0;
     uint8_t out[777];
@@ -66,7 +65,8 @@ static void testSpillAndDrainExactFifo() {
         for(size_t i=0;i<got;i++)assert(out[i]==pattern(readPos+static_cast<uint32_t>(i)));
         readPos+=static_cast<uint32_t>(got);
     }
-    assert(buf.consumerFinished(true)&&buf.totalBuffered()==0&&buf.backingBuffered()==0);
+    while(!buf.consumerFinished(true))buf.pump(true);
+    assert(buf.totalBuffered()==0&&buf.backingBuffered()==0);
     assert(disk.readOps>0);
     printf("PASS tiered spill/drain FIFO: %u bytes exact, sd_writes=%zu sd_reads=%zu\n",total,disk.writeOps,disk.readOps);
 }
@@ -103,12 +103,18 @@ static void testThreeThreadConcurrentStress() {
 
     uint32_t pos=0;
     uint8_t out[613];
-    while(pos<total){
+    while(true){
+        const bool drained=buf.storageDrained();
         size_t n=buf.readEgress(out,sizeof(out));
-        if(!n){std::this_thread::yield();continue;}
-        for(size_t i=0;i<n;i++)assert(out[i]==pattern(pos+static_cast<uint32_t>(i)));
-        pos+=static_cast<uint32_t>(n);
+        if(n){
+            for(size_t i=0;i<n;i++)assert(out[i]==pattern(pos+static_cast<uint32_t>(i)));
+            pos+=static_cast<uint32_t>(n);
+            continue;
+        }
+        if(drained)break;
+        std::this_thread::yield();
     }
+    assert(pos==total);
     consumerDone.store(true,std::memory_order_release);
     producer.join();
     storage.join();
@@ -116,43 +122,153 @@ static void testThreeThreadConcurrentStress() {
     printf("PASS 3-thread tiered stress: 6 MiB byte-exact across RAM+backing (writes=%zu reads=%zu)\n",disk.writeOps,disk.readOps);
 }
 
-static void testRamOnlyFallbackAndErrorDegrade() {
+static void testSdWriteFailureByteConservation() {
+    // Case 1: SD already holds backlog (3 x 4 KiB = 12 KiB) + egress full (16 KiB),
+    // then the 4th SD write fails. ZERO bytes may be lost, and strict FIFO order must hold!
     TieredAudioBuffer<8192,16384,65536> buf;
-    assert(!buf.backingEnabled()&&buf.totalCapacity()==8192+16384);
-    uint32_t total=100000,wPos=0,rPos=0;
-    uint8_t in[511],out[389];
-    while(rPos<total){
-        if(wPos<total){
-            uint32_t take=std::min<uint32_t>(sizeof(in),total-wPos);
-            for(uint32_t i=0;i<take;i++)in[i]=pattern(wPos+i);
-            wPos+=static_cast<uint32_t>(buf.writeIngress(in,take));
-        }
-        buf.pump(wPos==total);
-        size_t n=buf.readEgress(out,sizeof(out));
-        for(size_t i=0;i<n;i++)assert(out[i]==pattern(rPos+static_cast<uint32_t>(i)));
-        rPos+=static_cast<uint32_t>(n);
-    }
-    assert(buf.consumerFinished(true));
+    MemoryBacking disk(65536);
+    disk.failWriteAfter=3;
+    buf.attachBacking(&disk);
 
-    // Failing backing store cleanly degrades to RAM-only mode.
-    MemoryBacking badDisk(65536);
-    badDisk.failWrites=true;
-    buf.reset();
-    buf.attachBacking(&badDisk);
-    assert(buf.backingEnabled());
-    // Fill egress completely (16 KiB) + 4 KiB ingress to trigger spill attempt.
-    uint8_t block[4096]={};
-    for(int k=0;k<5;k++){
-        buf.writeIngress(block,sizeof(block));
+    uint32_t written=0;
+    uint8_t blk[4096];
+    // Push 8 x 4 KiB = 32 KiB (16 KiB fills egress, 12 KiB spills to SD, 4th SD spill FAILS!)
+    for(int k=0;k<8;k++){
+        for(uint32_t i=0;i<sizeof(blk);i++)blk[i]=pattern(written+i);
+        size_t w=buf.writeIngress(blk,sizeof(blk));
+        assert(w==sizeof(blk));
+        written+=static_cast<uint32_t>(w);
         while(buf.pump(false)){}
     }
     assert(!buf.backingEnabled());
-    puts("PASS tiered RAM-only fallback and SD write-failure graceful degradation");
+    assert(buf.backingBuffered()==12288);
+    assert(buf.spillHoldBuffered()==4096);
+    assert(buf.totalBuffered()==written); // Exact 32,768 bytes conserved!
+
+    // Continue pushing another 20 KiB while draining in RAM-only degraded mode.
+    constexpr uint32_t targetTotal=53248;
+    uint32_t readPos=0;
+    uint8_t out[509];
+    while(true){
+        if(written<targetTotal){
+            uint32_t take=std::min<uint32_t>(sizeof(blk),targetTotal-written);
+            for(uint32_t i=0;i<take;i++)blk[i]=pattern(written+i);
+            written+=static_cast<uint32_t>(buf.writeIngress(blk,take));
+        }
+        buf.pump(written==targetTotal);
+        size_t got=buf.readEgress(out,sizeof(out));
+        for(size_t i=0;i<got;i++)assert(out[i]==pattern(readPos+static_cast<uint32_t>(i)));
+        readPos+=static_cast<uint32_t>(got);
+        if(!got&&buf.consumerFinished(written==targetTotal))break;
+    }
+    assert(readPos==targetTotal&&buf.totalBuffered()==0);
+
+    // Case 2: SD empty (backUsed == 0) AND egress completely full (0 bytes free),
+    // first SD write fails -> failing 4 KiB block must stay intact in spillHold_!
+    buf.reset();
+    MemoryBacking badDisk(65536);
+    badDisk.failWrites=true;
+    buf.attachBacking(&badDisk);
+    written=0;
+    for(int k=0;k<5;k++){
+        for(uint32_t i=0;i<sizeof(blk);i++)blk[i]=pattern(written+i);
+        size_t w=buf.writeIngress(blk,sizeof(blk));
+        assert(w==sizeof(blk));
+        written+=static_cast<uint32_t>(w);
+        while(buf.pump(false)){}
+    }
+    assert(!buf.backingEnabled());
+    assert(buf.totalBuffered()==written); // Exact 20,480 bytes conserved!
+    readPos=0;
+    while(true){
+        buf.pump(true);
+        size_t got=buf.readEgress(out,sizeof(out));
+        for(size_t i=0;i<got;i++)assert(out[i]==pattern(readPos+static_cast<uint32_t>(i)));
+        readPos+=static_cast<uint32_t>(got);
+        if(!got&&buf.consumerFinished(true))break;
+    }
+    assert(readPos==written&&buf.totalBuffered()==0);
+
+    // Case 3: SD read failure explicitly flags backingReadFailed() so decoder resets cleanly.
+    buf.reset();
+    MemoryBacking corruptDisk(65536);
+    buf.attachBacking(&corruptDisk);
+    for(int k=0;k<6;k++){
+        buf.writeIngress(blk,sizeof(blk));
+        while(buf.pump(false)){}
+    }
+    assert(buf.backingBuffered()>0&&!buf.backingReadFailed());
+    corruptDisk.failReads=true;
+    // Drain egress below half to trigger backing read
+    uint8_t discard[12000];
+    buf.readEgress(discard,sizeof(discard));
+    buf.pump(false);
+    assert(buf.backingReadFailed()&&!buf.backingEnabled());
+
+    puts("PASS SD write-fail byte conservation (backlog & full-egress) + read-fail error signal");
+}
+
+static void testDrainedEofNoTailTruncation() {
+    // 1. Verify consumerFinished(true) stays false while unread bytes remain in egress or ingress.
+    TieredAudioBuffer<8192,16384,65536> buf;
+    uint8_t src[5000];
+    for(uint32_t i=0;i<sizeof(src);i++)src[i]=pattern(i);
+    assert(buf.writeIngress(src,sizeof(src))==sizeof(src));
+    assert(!buf.storageDrained()&&!buf.consumerFinished(true));
+    while(buf.pump(true)){}
+    assert(buf.storageDrained());
+    assert(!buf.consumerFinished(true)); // Egress still holds 5000 unread bytes!
+    uint8_t dst[5000];
+    size_t got=buf.readEgress(dst,sizeof(dst));
+    assert(got==sizeof(src)&&memcmp(src,dst,sizeof(src))==0);
+    assert(buf.consumerFinished(true));
+
+    // 2. 200 concurrent short streams with tight EOF timing: zero tail truncation allowed!
+    for(uint32_t run=0;run<200;run++){
+        buf.reset();
+        const uint32_t len=1+((run*197)%7999);
+        std::atomic<bool> pDone{false},cDone{false};
+        std::thread prod([&]{
+            uint32_t w=0;
+            uint8_t chunk[257];
+            while(w<len){
+                uint32_t n=std::min<uint32_t>(sizeof(chunk),len-w);
+                for(uint32_t i=0;i<n;i++)chunk[i]=pattern(run*10000+w+i);
+                w+=static_cast<uint32_t>(buf.writeIngress(chunk,n));
+            }
+            pDone.store(true,std::memory_order_release);
+        });
+        std::thread stor([&]{
+            while(!cDone.load(std::memory_order_acquire)){
+                buf.pump(pDone.load(std::memory_order_acquire));
+                std::this_thread::yield();
+            }
+        });
+        uint32_t r=0;
+        uint8_t out[131];
+        while(true){
+            const bool drained=buf.storageDrained();
+            size_t n=buf.readEgress(out,sizeof(out));
+            if(n){
+                for(size_t i=0;i<n;i++)assert(out[i]==pattern(run*10000+r+static_cast<uint32_t>(i)));
+                r+=static_cast<uint32_t>(n);
+                continue;
+            }
+            if(drained)break;
+            std::this_thread::yield();
+        }
+        assert(r==len);
+        cDone.store(true,std::memory_order_release);
+        prod.join();
+        stor.join();
+    }
+    puts("PASS drained EOF synchronization: 200 tight-tail concurrent streams, zero truncation");
 }
 
 int main() {
     testSpillAndDrainExactFifo();
     testThreeThreadConcurrentStress();
-    testRamOnlyFallbackAndErrorDegrade();
+    testSdWriteFailureByteConservation();
+    testDrainedEofNoTailTruncation();
     return 0;
 }

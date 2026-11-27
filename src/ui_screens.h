@@ -633,7 +633,7 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
         c.setTextColor(m.scanning?C_AMBER:C_ICE,C_BG_DEEP);
         c.setCursor(148,71);
         c.print(m.scanning?"SCANNING...":(m.inViewTotal?"ENT:NEAREST":"+/- ZOOM OUT"));
-    } else if(m.isTargetLocked&&!m.isTargetPlaying){
+    } else if((m.isTargetLocked||m.playingDifferent)&&!m.isTargetPlaying){
         // Clear, tangible call-to-action: hit Enter to tune! (+ cluster split hint)
         drawPill(c,139,69,56,11,C_AMBER,C_BG_DEEP,"ENT:TUNE");
         if(m.stationCluster>1){
@@ -881,7 +881,7 @@ inline void composeDiagnosticsScreen(M5Canvas& c,const HudModel& m) {
     const auto& s=m.audio;
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(5,5);
-    c.printf("v0.23 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
+    c.printf("v0.24 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
     c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(5,20);
     c.printf("%s WIFI %d",s.toneStage==1?"TEST WAIT":s.testing?"TEST TONE":radio::stateName(s.state),WiFi.RSSI());
     c.setCursor(174,20);
@@ -905,7 +905,7 @@ inline void composeHelpScreen(M5Canvas& c) {
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.fillRect(0,0,ROAMER_WIDTH,18,C_BG_CARD);
     c.drawFastHLine(0,18,ROAMER_WIDTH,C_BORDER);
-    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.23 CONTROLS");
+    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.24 CONTROLS");
     c.setTextColor(C_MUTED,C_BG_CARD);c.setCursor(192,5);c.print("H:CLOSE");
 
     struct Row {const char* k1,*d1,*k2,*d2;};

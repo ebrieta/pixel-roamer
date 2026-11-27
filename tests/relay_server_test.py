@@ -171,22 +171,30 @@ def main():
     upstream,up_state=start_flaky_upstream()
     up_url=f'http://127.0.0.1:{upstream.server_port}/live.mp3'
 
-    # 1. Public-only relay blocks private/loopback upstream (SSRF guard)
-    public_relay=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':[]}),allow_private=False)
-    pt=threading.Thread(target=public_relay.serve_forever,daemon=True);pt.start()
-    try:
+    # 1. Public-only relay blocks private/loopback upstream (SSRF guard) in BOTH passthrough and transcode modes
+    for transcode in (0,64):
+        public_relay=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':[]}),allow_private=False,transcode_kbps=transcode)
+        pt=threading.Thread(target=public_relay.serve_forever,daemon=True);pt.start()
         try:
-            urllib.request.urlopen(f'http://127.0.0.1:{public_relay.server_port}/relay?url={urllib.parse.quote(up_url,safe="")}',timeout=5)
-            raise AssertionError('Expected private upstream to be rejected')
-        except urllib.error.HTTPError as err:
-            assert err.code==502,err.code
-        try:
-            urllib.request.urlopen(f'http://127.0.0.1:{public_relay.server_port}/relay?url=ftp://example.com/x',timeout=5)
-            raise AssertionError('Expected invalid scheme to be rejected')
-        except urllib.error.HTTPError as err:
-            assert err.code==400,err.code
-    finally:
-        public_relay.shutdown();public_relay.server_close()
+            try:
+                urllib.request.urlopen(f'http://127.0.0.1:{public_relay.server_port}/relay?url={urllib.parse.quote(up_url,safe="")}',timeout=5)
+                raise AssertionError(f'Expected private upstream to be rejected (transcode={transcode})')
+            except urllib.error.HTTPError as err:
+                assert err.code==502,err.code
+            try:
+                urllib.request.urlopen(f'http://127.0.0.1:{public_relay.server_port}/relay?url=ftp://example.com/x',timeout=5)
+                raise AssertionError(f'Expected invalid scheme to be rejected (transcode={transcode})')
+            except urllib.error.HTTPError as err:
+                assert err.code==400,err.code
+        finally:
+            public_relay.shutdown();public_relay.server_close()
+
+    # 1b. Verify _run_transcode NEVER passes raw URL directly to ffmpeg (always pipes via verified_stream -> pipe:0)
+    src_code=(ROOT/'tools/preview_server.py').read_text()
+    idx_tc=src_code.index('def _run_transcode(')
+    tc_body=src_code[idx_tc:idx_tc+1400]
+    assert "'pipe:0'" in tc_body and "'-i',self.url" not in tc_body and "'-i', self.url" not in tc_body
+    assert 'catalog.verified_stream' in tc_body
 
     # 2. Relay transparently survives upstream drops without breaking client HTTP stream
     relay=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':[]}),allow_private=True,relay_buffer_kb=128)

@@ -2,8 +2,8 @@
 
 **M5Stack Cardputer ADV 掌上三维全球网络收音机** — 在一块 `240×135` 像素屏与无 PSRAM 的 ESP32-S3 上，实现流畅抗卡顿的全球直播流播放、三维夜景地球探索、108 精选内置电台与 28,495 台局域网秒搜。
 
-> **当前主版本：`v0.23`** · 已在实机（M5Stack Cardputer ADV + M5Launcher v2.9.1）验证连续流畅播放、零闪烁界面与三维缩放探索。
-> 最新固件下载：[GitHub Releases (`v0.23`)](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.23) · 本地归档：`firmware/PixelRoamer-v0.23-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
+> **当前主版本：`v0.24`** · 涵盖 3 级 SD 无损写失败保护、异步地球探索与本地回退、`N`/`P` 纯预览选台，以及中继转码链路逐跳 SSRF 校验。
+> 最新固件下载：[GitHub Releases (`v0.24`)](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.24) · 本地归档：`firmware/PixelRoamer-v0.24-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
 
 ---
 
@@ -39,7 +39,7 @@
 ## 快速上手
 
 ### 1. 刷入固件（推荐 M5Launcher）
-1. 从 [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.23) 或本仓库 `firmware/` 获取 `PixelRoamer-v0.23-Cardputer-Adv.bin`。
+1. 从 [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.24) 或本仓库 `firmware/` 获取 `PixelRoamer-v0.24-Cardputer-Adv.bin`。
 2. （可选）核对校验和：
    ```sh
    cd firmware && shasum -a 256 -c SHA256SUMS
@@ -81,7 +81,7 @@
 | `Enter` | 立即收听当前锁定的信标（准星在空白处时吸附到屏幕最近信标） |
 | `Space` | 播放 / 停止 |
 | `X` | **一键全球随机漫游**：随机飞往世界某处开播并加载周边信标 |
-| `N` / `P` | 切换当前列表的下一台 / 上一台并跟随镜头 |
+| `N` / `P` | 在地球上预览当前列表的下一台 / 上一台并跟随镜头（不中断正在播放的电台，按 `Enter` 确认切台） |
 | `B` / `V` / `Shift+V` | 立即重扫当前区域 / 翻看同区域下一批 / 上一批 24 台 |
 | `F` / `K` | 收藏/取消收藏当前台 / 切换收藏库与精选库 |
 | `G` | 切换地球视角 / 3D 星空视角 |
@@ -118,9 +118,9 @@
 ```
 
 - **外设总线零冲突**：ST7789 LCD（`SPI2/FSPI`）、MicroSD（`SPI3/HSPI`：`SCK=40, MISO=39, MOSI=14, CS=12`）、ES8311 I2S（`BCK=41, DOUT=42, WS=43`）、内部 I2C（`SDA=8, SCL=9`）完全独立。
-- **v0.23 实测资源占用**（ESP32-S3，无 PSRAM）：
-  - 静态 RAM：`181,556 / 327,680` B（`55.4%`，含 `16.2 KiB` 4-bit 离屏画布动态分配后仍有 `~130 KiB` 可用堆内存）
-  - Flash：`1,408,489 / 3,342,336` B（`42.1%`，含 108 精选台 + 1,600 点三维夜景灯光 + 完整 CA 根证书包）
+- **v0.24 实测资源占用**（ESP32-S3，无 PSRAM）：
+  - 静态 RAM：`185,924 / 327,680` B（`56.7%`，含 4 KiB SD 写失败无损暂存块；`16.2 KiB` 4-bit 离屏画布动态分配后仍有 `~125 KiB` 可用堆内存）
+  - Flash：`1,411,125 / 3,342,336` B（`42.2%`，含 108 精选台 + 1,600 点三维夜景灯光 + 完整 CA 根证书包）
 
 ---
 
@@ -133,7 +133,7 @@
 python3 -m venv .venv
 .venv/bin/pip install platformio==6.1.16
 .venv/bin/pio run -e cardputer_adv_net
-python3 tools/check_network_build.py --report v0.23-network-config.json
+python3 tools/check_network_build.py --report v0.24-network-config.json
 ```
 
 ### 2. 运行全套主机回归测试（含 UBSan）
@@ -161,6 +161,7 @@ python3 tools/build_density.py
 
 ## 版本演进
 
+- **v0.24**：修复代码审阅发现的 5 项稳定性与交互缺陷——SD 写失败 4 KiB 零丢失回退与读失败干净重连、三层缓冲排空释放-获取同步消除流尾截断窗口、地图自动探索迁移至后台 FreeRTOS 任务（不阻塞按键/音量，失败 15 s 退避并自动回退附近 24 台本地预设）、`N`/`P` 改为纯预览不打断播放（`Enter` 确认切台），以及伴随中继转码模式改由逐跳 SSRF 校验拉流再管道喂给 FFmpeg。
 - **v0.23**：保留原版深海青绿 + 琥珀基调作为默认 `CLASSIC` 主题，新增 1,600 点三维夜景灯光、轻盈 `2×2`/星芒 `✦` 信标，以及 `Z` 键一键切换 4 套主题（`CLASSIC` / `NIGHT ORBIT` / `TE MONO` / `PHOSPHOR`）。
 - **v0.22**：42 座全球城市暗字地标、中继端 108 精选加权与中文/日文台名轻量转写、失败流自动降权、`X` 键一键全球随机漫游、息屏盲操调音量/静音、200 ms 快速自动扫台。
 - **v0.21**：全屏 4-bit 离屏 `M5Canvas` 双缓冲彻底消除闪烁；中继端补全 28,495 台中 ~22K 缺失地理坐标并实现缩放视口 24 台聚合接口；地球实时移动锁定预览与同城缩放裂变。

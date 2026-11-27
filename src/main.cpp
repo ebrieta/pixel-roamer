@@ -63,14 +63,20 @@ CatalogView catalogView=CatalogView::Bank;
 char nowPlayingId[37]="";
 char nowPlayingName[32]="";
 
-// Live globe exploration state: auto-scans viewport after pan/zoom settles without
-// interrupting playback or moving the camera!
+// Live globe exploration state: async background viewport scan so slow/offline
+// relays NEVER block keyboard input (volume, stop, navigation) or interrupt playback!
 ui::GlobeFrameState globeState;
 bool explorePending=false;
 uint32_t lastCameraMoveAt=0;
 float lastExploredLon=999.f,lastExploredLat=999.f;
 int lastExploredZoom=-1;
 bool initialGlobePopulated=false;
+uint32_t activeExploreGen=0;
+float pendingExploreLon=0,pendingExploreLat=0;
+int pendingExploreZoom=1;
+catalog::DirectoryPage pendingExplorePage=catalog::DirectoryPage::First;
+bool pendingExploreToast=false;
+uint32_t relayExploreBackoffUntil=0;
 
 // Browser state: 9 built-in banks + FAVS + ONLINE/SEARCH
 unsigned browserTab=0,browserCursor=0;
@@ -318,6 +324,8 @@ void tuneFromBrowser() {
     }
     globeState.exploreMode=false;
     explorePending=false;
+    catalog::cancelExploreRelayAsync();
+    activeExploreGen=0;globeState.scanning=false;
     if(browserTab<catalog::bankCount()){
         catalog::useBank(browserTab);
         catalogView=CatalogView::Bank;
@@ -339,6 +347,8 @@ void runSearch(unsigned offset) {
     searchCursor=0;
     globeState.exploreMode=false;
     explorePending=false;
+    catalog::cancelExploreRelayAsync();
+    activeExploreGen=0;globeState.scanning=false;
     if(useRelay){
         unsigned total=0;
         if(catalog::searchRelay(radio::relayUrl(),searchQuery,offset,total)){
@@ -363,31 +373,26 @@ void runSearch(unsigned offset) {
 static void present();
 
 // Populate the globe viewport with up to 24 spatially spread stations around
-// the crosshair (lon, lat, zoom) without moving the camera or stopping audio.
+// the crosshair (lon, lat, zoom) asynchronously without blocking input or audio.
 bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false) {
     if(manualMode)return false;
     const float lon=roamer_longitude(),lat=roamer_latitude();
     const int zoom=roamer_zoom_level();
+    const uint32_t now=millis();
     const bool lanOk=radio::relayConfigured()&&network::status()==network::Connected;
-    if(lanOk){
-        globeState.scanning=true;
-        globeNeedsPush=true;
-        present();
-        bool ok=catalog::exploreRelay(radio::relayUrl(),lon,lat,zoom,page);
-        globeState.scanning=false;
-        if(ok){
-            catalogView=CatalogView::Directory;
-            globeState.exploreMode=true;
-            lastExploredLon=lon;lastExploredLat=lat;lastExploredZoom=zoom;
-            installCatalogKeepCamera();
-            if(forceToast)setNotice("AREA UPDATED",1400);
+    const bool inBackoff=!forceToast&&relayExploreBackoffUntil&&int32_t(relayExploreBackoffUntil-now)>0;
+    if(lanOk&&!inBackoff){
+        uint32_t gen=catalog::startExploreRelayAsync(radio::relayUrl(),lon,lat,zoom,page);
+        if(gen){
+            activeExploreGen=gen;
+            pendingExploreLon=lon;pendingExploreLat=lat;pendingExploreZoom=zoom;
+            pendingExplorePage=page;pendingExploreToast=forceToast;
+            globeState.scanning=true;
+            globeNeedsPush=true;dirty=true;
             return true;
         }
-        globeNeedsPush=true;dirty=true;
-        if(forceToast)setNotice("NO MORE PAGES");
-        return false;
     }
-    // Offline or Direct mode: instantly fill globe with closest 24 of 108 built-in stations.
+    // Offline, Direct mode, or relay temporarily backed off: instantly load 24 nearby built-in presets.
     if(page==catalog::DirectoryPage::First&&catalog::loadNearbyLocal(lon,lat,24)){
         catalogView=CatalogView::Directory;
         globeState.exploreMode=true;
@@ -629,7 +634,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.23: 4 themes (Z) + 1600 3D night-lights + airy star beacons.\n");
+    Serial.printf("Pixel Roamer 0.24: lossless SD-fail buffer, async viewport explore, N/P preview-only.\n");
 }
 
 void loop() {
@@ -912,8 +917,9 @@ void loop() {
                     scanCurrentViewport(catalog::DirectoryPage::First,true);
                 }
             }
-            if((newlyPressed&(1u<<24))&&!manualMode){
+            if((newlyPressed&(1ull<<24))&&!manualMode){
                 explorePending=false;globeState.exploreMode=false;
+                catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
                 if(catalogView==CatalogView::Favorites){
                     catalog::useBank(0);catalogView=CatalogView::Bank;
                     installCatalogToGlobe("");setNotice("FEATURED BANK");
@@ -922,7 +928,7 @@ void loop() {
                 } else setNotice("NO FAVORITES");
             }
             for(int action=LEFT;action<=ZOOM_OUT;action++){
-                if((newlyPressed&(1u<<action))||(action<=DOWN&&repeat&&(keys&(1u<<action)))){
+                if((newlyPressed&(1ull<<action))||(action<=DOWN&&repeat&&(keys&(1ull<<action)))){
                     if(action==AUDIO_NOTICE){
                         // SPACE: stop if playing, or play locked/selected station!
                         if(audioRequested&&radio::stats().state!=radio::State::Error){
@@ -940,14 +946,19 @@ void loop() {
                         toggleFavoriteIdx(idx);dirty=true;continue;
                     }
                     if(action==FOCUS){
-                        // ENTER: If crosshair locked on a beacon -> tune & play immediately!
-                        // If over open earth -> snap to nearest visible beacon (or scan area)!
+                        // ENTER: Confirm & tune locked beacon (or N/P previewed station)!
+                        // Over open earth -> snap to nearest visible beacon (or scan area).
                         if(roamer_mode()==0&&!manualMode){
                             if(globeState.aimIdx>=0&&globeState.aimIdx<int(catalog::count())){
                                 int target=globeState.aimIdx;
                                 roamer_select(target);
                                 if(network::status()!=network::Connected){network::open();network::render();}
                                 else if(audioReady)audioRequested=playSelectedFromCatalog(unsigned(target));
+                                globeNeedsPush=true;dirty=true;continue;
+                            }
+                            if(!globeState.exploreMode){
+                                if(network::status()!=network::Connected){network::open();network::render();}
+                                else if(audioReady)audioRequested=startSelected();
                                 globeNeedsPush=true;dirty=true;continue;
                             }
                             if(globeState.nearestVisIdx>=0){
@@ -962,8 +973,6 @@ void loop() {
                         globeNeedsPush=true;dirty=true;continue;
                     }
                     if(action==ZOOM_IN&&roamer_mode()==0&&!manualMode){
-                        // If aiming at a station/cluster when zooming in, gently pull it toward center
-                        // so zooming into Tokyo/London/Beijing lands directly inside that city!
                         if(globeState.aimIdx>=0&&globeState.aimIdx<int(catalog::count())){
                             const auto& ts=catalog::get(unsigned(globeState.aimIdx));
                             if(ts.hasGeo){
@@ -977,29 +986,31 @@ void loop() {
                         roamer_input(ZOOM_IN);
                         globeState.exploreMode=true;
                         explorePending=true;lastCameraMoveAt=now;
+                        catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
                         globeNeedsPush=true;dirty=true;continue;
                     }
                     if(action==ZOOM_OUT&&roamer_mode()==0&&!manualMode){
                         roamer_input(ZOOM_OUT);
                         globeState.exploreMode=true;
                         explorePending=true;lastCameraMoveAt=now;
+                        catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
                         globeNeedsPush=true;dirty=true;continue;
                     }
                     if(action>=LEFT&&action<=DOWN&&roamer_mode()==0&&!manualMode){
                         roamer_input(action);
                         globeState.exploreMode=true;
                         explorePending=true;lastCameraMoveAt=now;
+                        catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
                         globeNeedsPush=true;dirty=true;continue;
                     }
-                    // NEXT / PREVIOUS / TOGGLE_SCENE
-                    int before=roamer_selected();
+                    // NEXT / PREVIOUS / TOGGLE_SCENE:
+                    // N/P strictly previews the next/previous station on the globe & HUD
+                    // WITHOUT interrupting playback — press Enter to confirm & tune!
                     roamer_input(action);
                     if(action==NEXT||action==PREVIOUS){
                         explorePending=false;
-                        if(roamer_selected()!=before){
-                            scheduleStationSave();
-                            if(audioRequested)audioRequested=startSelected();
-                        }
+                        globeState.exploreMode=false;
+                        catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
                     }
                     globeNeedsPush=true;dirty=true;
                 }
@@ -1007,6 +1018,41 @@ void loop() {
         }
         if(repeat||newlyPressed)lastRepeat=now;
         previousKeys=keys;
+    }
+
+    // Poll background non-blocking viewport scan (stale responses are discarded automatically).
+    if(activeExploreGen){
+        auto st=catalog::pollExploreRelayAsync(activeExploreGen);
+        if(st==catalog::AsyncExploreStatus::Applied){
+            activeExploreGen=0;
+            globeState.scanning=false;
+            relayExploreBackoffUntil=0;
+            catalogView=CatalogView::Directory;
+            globeState.exploreMode=true;
+            lastExploredLon=pendingExploreLon;
+            lastExploredLat=pendingExploreLat;
+            lastExploredZoom=pendingExploreZoom;
+            installCatalogKeepCamera();
+            if(pendingExploreToast)setNotice("AREA UPDATED",1400);
+        } else if(st==catalog::AsyncExploreStatus::Failed){
+            activeExploreGen=0;
+            globeState.scanning=false;
+            relayExploreBackoffUntil=now+15000u;
+            // Automatic fallback to local 108-station nearby presets so globe stays populated!
+            if(pendingExplorePage==catalog::DirectoryPage::First&&
+               catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24)){
+                catalogView=CatalogView::Directory;
+                globeState.exploreMode=true;
+                lastExploredLon=roamer_longitude();
+                lastExploredLat=roamer_latitude();
+                lastExploredZoom=roamer_zoom_level();
+                installCatalogKeepCamera();
+                if(pendingExploreToast)setNotice("LOCAL 24 FALLBACK",1800);
+            } else {
+                globeNeedsPush=true;dirty=true;
+                if(pendingExploreToast)setNotice("NO MORE PAGES");
+            }
+        }
     }
 
     // Snappy auto-explore: 200 ms over fast LAN relay (350 ms offline) after pan/zoom settles!
