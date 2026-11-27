@@ -86,7 +86,9 @@ bool resolveStation(const char* uuid,SourceRoutes& routes,unsigned& bitrate,netw
 
 namespace catalog {
 extern Station activeStations[favorites::capacity];
+extern uint16_t activeClusters[favorites::capacity];
 extern unsigned activeCount;
+extern unsigned activeInView;
 namespace {
 struct StationText {
     char id[37],name[64],country[16],label[28],genre[15],urls[2][384];
@@ -120,7 +122,7 @@ void copyTag(char (&dest)[15],const char* tags){
 
 
 }
-void useSeeds(){activeCount=0;lastCountry[0]=0;priorCount=0;}
+void useSeeds(){activeCount=0;activeInView=0;lastCountry[0]=0;priorCount=0;}
 bool addFavorite(const favorites::Record& record){
     if(activeCount>=favorites::capacity)return false;
     for(unsigned i=0;i<activeCount;i++)
@@ -135,7 +137,9 @@ bool addFavorite(const favorites::Record& record){
     for(unsigned i=0;i<record.routeCount;++i){
         strcpy(text.urls[i],record.urls[i]);station.urls[i]=text.urls[i];
     }
+    activeClusters[activeCount]=1;
     activeStations[activeCount++]=station;
+    activeInView=activeCount;
     return true;
 }
 bool explore(float longitude,float latitude,DirectoryPage page){
@@ -197,6 +201,7 @@ bool explore(float longitude,float latitude,DirectoryPage page){
                 candidate.hasGeo=!item["geo_long"].isNull()&&!item["geo_lat"].isNull();
                 candidate.lon=item["geo_long"]|0.f;candidate.lat=item["geo_lat"]|0.f;
                 candidate.hasGeo=candidate.hasGeo&&favorites::validGeo(candidate.lon,candidate.lat);
+                activeClusters[n]=1;
                 activeStations[n++]=candidate;
             }
         }
@@ -212,7 +217,7 @@ bool explore(float longitude,float latitude,DirectoryPage page){
                 }
                 priorOffsets[priorCount++]=currentOffset;
             }
-            activeCount=n;currentOffset=offset;nextOffset=offset+raw;
+            activeCount=n;activeInView=n;currentOffset=offset;nextOffset=offset+raw;
             return true;
         }
     }
@@ -226,14 +231,15 @@ bool loadCompactRelayCatalog(const char* url,unsigned& totalOut) {
     esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=2500;
     cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
     auto client=esp_http_client_init(&cfg);if(!client)return false;
-    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.20");
-    unsigned n=0;
+    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.21");
+    unsigned n=0,inView=0;
     if(esp_http_client_open(client,0)==ESP_OK&&esp_http_client_fetch_headers(client)>=0&&esp_http_client_get_status_code(client)==200){
-        DynamicJsonDocument doc(10240);
+        DynamicJsonDocument doc(18432);
         radio::BoundedHttpStream stream(client);
         auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
         if(!err&&doc.is<JsonObject>()&&doc["stations"].is<JsonArray>()){
             totalOut=doc["total"]|0u;
+            inView=doc["inView"]|totalOut;
             for(auto item:doc["stations"].as<JsonArray>()){
                 if(n>=favorites::capacity)break;
                 const char* id=item["id"]|"";
@@ -270,36 +276,41 @@ bool loadCompactRelayCatalog(const char* url,unsigned& totalOut) {
                 candidate.country=text.country;candidate.genre=text.genre;candidate.bitrate=br;
                 candidate.lon=item["lo"]|0.f;candidate.lat=item["la"]|0.f;
                 candidate.hasGeo=(item["geo"]|0)!=0&&favorites::validGeo(candidate.lon,candidate.lat);
+                unsigned cl=item["c"]|1u;
+                if(cl>65535u)cl=65535u;
+                activeClusters[n]=static_cast<uint16_t>(cl?cl:1u);
                 activeStations[n++]=candidate;
             }
         }
     }
     esp_http_client_close(client);esp_http_client_cleanup(client);
-    if(n){activeCount=n;return true;}
+    if(n){activeCount=n;activeInView=inView;return true;}
     return false;
 }
 unsigned relayRegionOffset=0;
 float relayRegionLon=0,relayRegionLat=0;
+int relayRegionZoom=1;
 }
 
-bool exploreRelay(const char* relayBase,float longitude,float latitude,DirectoryPage page) {
+bool exploreRelay(const char* relayBase,float longitude,float latitude,int zoom,DirectoryPage page) {
     if(!relayBase||!*relayBase)return false;
     if(page==DirectoryPage::Previous){
-        if(relayRegionOffset<12)return false;
-        relayRegionOffset-=12;
+        if(relayRegionOffset<24)return false;
+        relayRegionOffset-=24;
     } else if(page==DirectoryPage::Next){
-        relayRegionOffset+=12;
+        relayRegionOffset+=24;
     } else {
         relayRegionOffset=0;relayRegionLon=longitude;relayRegionLat=latitude;
+        relayRegionZoom=zoom<0?0:zoom>7?7:zoom;
     }
     size_t blen=strlen(relayBase);
     while(blen>0&&relayBase[blen-1]=='/')blen--;
     char url[256];
-    snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&offset=%u",
-             int(blen),relayBase,relayRegionLon,relayRegionLat,relayRegionOffset);
+    snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
+             int(blen),relayBase,relayRegionLon,relayRegionLat,relayRegionZoom,relayRegionOffset);
     unsigned total=0;
     if(loadCompactRelayCatalog(url,total))return true;
-    if(page==DirectoryPage::Next&&relayRegionOffset>=12)relayRegionOffset-=12;
+    if(page==DirectoryPage::Next&&relayRegionOffset>=24)relayRegionOffset-=24;
     return false;
 }
 

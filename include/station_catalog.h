@@ -24,11 +24,14 @@ unsigned currentBank();
 void useBank(unsigned bank);
 bool findPreset(const char* id,unsigned& bankOut,unsigned& indexOut);
 unsigned searchLocal(const char* query,unsigned maxResults=12);
+unsigned loadNearbyLocal(float longitude,float latitude,unsigned maxResults=24);
 unsigned totalBuiltIn();
+unsigned stationCluster(unsigned index);
+unsigned regionInView();
 #ifdef ARDUINO
 enum class DirectoryPage {First,Next,Previous};
 bool explore(float longitude,float latitude,DirectoryPage page);
-bool exploreRelay(const char* relayBase,float longitude,float latitude,DirectoryPage page);
+bool exploreRelay(const char* relayBase,float longitude,float latitude,int zoom,DirectoryPage page);
 bool searchRelay(const char* relayBase,const char* query,unsigned offset,unsigned& totalOut);
 void useSeeds();
 bool addFavorite(const favorites::Record& record);

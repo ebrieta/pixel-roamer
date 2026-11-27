@@ -62,6 +62,15 @@ int main() {
     unsigned nNone=catalog::searchLocal("zzqxx_no_match_999");
     assert(nNone==0);
 
+    // Offline spatial nearby loader across all 108 presets
+    unsigned nearBj=catalog::loadNearbyLocal(116.4f,39.9f,24);
+    assert(nearBj==24&&catalog::count()==24);
+    assert(strcmp(catalog::get(0).country,"CN")==0||strcmp(catalog::get(0).country,"TW")==0||strcmp(catalog::get(0).country,"HK")==0);
+
+    unsigned nearLon=catalog::loadNearbyLocal(-0.13f,51.51f,24);
+    assert(nearLon==24&&catalog::count()==24);
+    assert(strcmp(catalog::get(0).country,"GB")==0||strcmp(catalog::get(0).country,"FR")==0||strcmp(catalog::get(0).country,"NL")==0);
+
     // Restoring a bank clears local search override
     catalog::useBank(0);
     assert(catalog::currentBank()==0);

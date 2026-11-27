@@ -24,9 +24,119 @@ def station_timezone(station):
     meta=TIMEZONES.get(station.get('id'),{})
     return meta.get('timezone','') if station.get('hasGeo') and meta.get('longitude')==station.get('longitude') and meta.get('latitude')==station.get('latitude') else ''
 
+# Country centroids (lon, lat, spread_deg) + major city keyword matchers so the
+# ~22K stations without raw geo_lat/geo_long in Radio-Browser still appear in
+# realistic geographic locations when exploring the 3D globe.
+COUNTRY_COORDS={
+    'CN':(114.3,34.3,7.5),'JP':(138.2,36.2,2.4),'HK':(114.17,22.32,0.10),'TW':(121.0,23.8,0.8),
+    'KR':(127.4,36.8,1.0),'SG':(103.85,1.35,0.08),'MY':(101.9,3.9,1.4),'TH':(100.9,14.8,2.2),
+    'VN':(106.3,16.2,2.2),'ID':(110.4,-6.9,4.5),'PH':(121.8,13.6,2.0),'IN':(78.9,21.1,6.5),
+    'PK':(71.5,30.4,3.0),'BD':(90.4,23.8,1.0),'LK':(80.7,7.9,0.7),'NP':(84.1,28.4,1.2),
+    'MM':(96.1,19.8,2.0),'KH':(104.9,12.6,1.2),'KP':(125.8,39.0,0.8),'MN':(106.9,47.9,3.0),
+    'AU':(146.5,-33.0,5.5),'NZ':(174.8,-40.9,2.0),
+    'GB':(-1.5,52.8,2.0),'IE':(-7.7,53.3,1.2),'FR':(2.3,46.6,3.0),'DE':(10.4,51.2,2.5),
+    'NL':(5.3,52.1,0.9),'BE':(4.5,50.8,0.7),'LU':(6.1,49.8,0.2),'CH':(8.2,46.8,0.9),
+    'AT':(14.5,47.5,1.4),'IT':(12.6,42.5,2.6),'ES':(-3.7,40.4,3.0),'PT':(-8.2,39.6,1.2),
+    'SE':(16.3,60.1,3.0),'NO':(10.4,61.5,2.8),'DK':(10.0,56.0,1.1),'FI':(25.7,62.9,2.5),
+    'IS':(-19.0,64.9,1.8),'PL':(19.4,52.1,2.4),'CZ':(15.5,49.8,1.3),'SK':(19.7,48.7,1.2),
+    'HU':(19.5,47.2,1.4),'RO':(25.0,45.9,2.0),'BG':(25.5,42.7,1.5),'GR':(22.9,39.1,1.8),
+    'HR':(16.0,45.1,1.3),'RS':(20.9,44.0,1.2),'SI':(14.8,46.1,0.7),'BA':(17.7,43.9,0.9),
+    'UA':(31.2,49.0,3.8),'BY':(27.9,53.7,1.8),'LT':(23.9,55.2,1.0),'LV':(24.6,56.9,1.0),
+    'EE':(25.0,58.6,0.9),'MD':(28.8,47.0,0.6),'AL':(20.0,41.2,0.6),'MK':(21.7,41.6,0.5),
+    'RU':(44.0,56.2,9.0),'TR':(32.9,39.3,3.5),'KZ':(67.0,48.0,5.0),'GE':(43.5,42.0,1.2),
+    'AM':(44.5,40.2,0.5),'AZ':(47.6,40.4,1.2),'CY':(33.4,35.1,0.4),
+    'US':(-96.0,38.5,11.0),'CA':(-86.0,49.5,9.0),'MX':(-101.5,21.8,4.8),'CU':(-79.5,22.0,1.8),
+    'PR':(-66.5,18.2,0.5),'DO':(-70.2,18.9,0.8),'JM':(-77.3,18.1,0.5),'GT':(-90.2,15.8,0.9),
+    'CR':(-84.0,9.9,0.8),'PA':(-80.1,8.5,0.9),'HN':(-86.2,15.2,1.0),'SV':(-88.9,13.8,0.5),
+    'NI':(-85.2,12.9,0.9),'CO':(-74.1,4.6,2.8),'VE':(-66.6,7.1,2.6),'EC':(-78.2,-1.8,1.5),
+    'PE':(-75.0,-9.2,3.0),'BO':(-64.7,-16.3,2.5),'CL':(-70.7,-33.4,3.5),'AR':(-63.6,-34.6,4.5),
+    'UY':(-56.0,-32.5,1.2),'PY':(-58.4,-23.4,1.5),'BR':(-47.9,-18.8,7.0),
+    'ZA':(24.7,-29.0,3.5),'EG':(31.2,27.0,2.2),'MA':(-6.8,32.0,2.0),'DZ':(3.0,32.0,3.0),
+    'TN':(9.5,34.0,1.0),'NG':(7.5,9.0,2.5),'KE':(37.9,-0.5,2.0),'GH':(-1.0,7.9,1.2),
+    'ET':(39.5,9.0,2.2),'TZ':(34.9,-6.4,2.2),'AE':(54.4,24.4,1.0),'SA':(45.1,24.0,4.0),
+    'IL':(34.9,31.5,0.6),'JO':(36.2,31.2,0.8),'LB':(35.8,33.9,0.4),'IQ':(43.7,33.2,2.0),
+    'IR':(53.7,32.4,3.5),'QA':(51.2,25.3,0.3),'KW':(47.5,29.3,0.4),'OM':(57.5,21.5,1.5),
+}
+CITY_HINTS=(
+    ('beijing',116.40,39.90,'CN'),('北京',116.40,39.90,'CN'),('cnr',116.40,39.90,'CN'),('cri',116.40,39.90,'CN'),
+    ('shanghai',121.47,31.23,'CN'),('上海',121.47,31.23,'CN'),('guangzhou',113.26,23.13,'CN'),('广州',113.26,23.13,'CN'),('广东',113.26,23.13,'CN'),
+    ('shenzhen',114.06,22.54,'CN'),('深圳',114.06,22.54,'CN'),('chengdu',104.07,30.67,'CN'),('四川',104.07,30.67,'CN'),('成都',104.07,30.67,'CN'),
+    ('chongqing',106.55,29.56,'CN'),('重庆',106.55,29.56,'CN'),('hangzhou',120.15,30.27,'CN'),('浙江',120.15,30.27,'CN'),('杭州',120.15,30.27,'CN'),
+    ('nanjing',118.80,32.06,'CN'),('江苏',118.80,32.06,'CN'),('南京',118.80,32.06,'CN'),('suzhou',120.58,31.30,'CN'),('苏州',120.58,31.30,'CN'),
+    ('wuhan',114.31,30.59,'CN'),('湖北',114.31,30.59,'CN'),('武汉',114.31,30.59,'CN'),('tianjin',117.20,39.13,'CN'),('天津',117.20,39.13,'CN'),
+    ('xian',108.94,34.34,'CN'),('西安',108.94,34.34,'CN'),('陕西',108.94,34.34,'CN'),('qingdao',120.38,36.07,'CN'),('山东',117.00,36.65,'CN'),
+    ('xiamen',118.09,24.48,'CN'),('福建',119.30,26.08,'CN'),('changsha',112.94,28.23,'CN'),('湖南',112.94,28.23,'CN'),
+    ('shenyang',123.43,41.80,'CN'),('辽宁',123.43,41.80,'CN'),('harbin',126.64,45.75,'CN'),('黑龙江',126.64,45.75,'CN'),
+    ('kunming',102.83,24.88,'CN'),('云南',102.83,24.88,'CN'),('henan',113.62,34.75,'CN'),('河南',113.62,34.75,'CN'),
+    ('hong kong',114.17,22.32,None),('rthk',114.17,22.32,None),('香港',114.17,22.32,None),
+    ('taipei',121.56,25.03,None),('台北',121.56,25.03,None),('臺北',121.56,25.03,None),('taichung',120.67,24.15,'TW'),('kaohsiung',120.30,22.63,'TW'),
+    ('tokyo',139.69,35.69,None),('東京',139.69,35.69,None),('shibuya',139.70,35.66,None),('j-wave',139.73,35.66,None),
+    ('osaka',135.50,34.69,None),('大阪',135.50,34.69,None),('kyoto',135.77,35.01,None),('京都',135.77,35.01,None),
+    ('nagoya',136.91,35.18,'JP'),('fukuoka',130.40,33.59,'JP'),('sapporo',141.35,43.06,'JP'),('okinawa',127.68,26.21,'JP'),
+    ('seoul',126.98,37.57,None),('busan',129.08,35.18,'KR'),('singapore',103.85,1.35,None),
+    ('bangkok',100.50,13.76,None),('jakarta',106.85,-6.21,None),('manila',120.98,14.60,None),('kuala lumpur',101.69,3.14,None),
+    ('london',-0.13,51.51,'GB'),('bbc',-0.13,51.51,'GB'),('manchester',-2.24,53.48,'GB'),('edinburgh',-3.19,55.95,'GB'),('glasgow',-4.25,55.86,'GB'),
+    ('dublin',-6.26,53.35,'IE'),('paris',2.35,48.86,'FR'),('lyon',4.84,45.76,'FR'),('marseille',5.37,43.30,'FR'),
+    ('berlin',13.40,52.52,'DE'),('munich',11.58,48.14,'DE'),('münchen',11.58,48.14,'DE'),('bayern',11.58,48.14,'DE'),
+    ('hamburg',9.99,53.55,'DE'),('frankfurt',8.68,50.11,'DE'),('köln',6.96,50.94,'DE'),('cologne',6.96,50.94,'DE'),
+    ('amsterdam',4.90,52.37,'NL'),('brussels',4.35,50.85,'BE'),('zurich',8.54,47.37,'CH'),('zürich',8.54,47.37,'CH'),('geneva',6.14,46.20,'CH'),
+    ('vienna',16.37,48.21,'AT'),('wien',16.37,48.21,'AT'),('madrid',-3.70,40.42,'ES'),('barcelona',2.17,41.39,'ES'),
+    ('rome',12.50,41.90,'IT'),('roma',12.50,41.90,'IT'),('milan',9.19,45.46,'IT'),('milano',9.19,45.46,'IT'),
+    ('stockholm',18.07,59.33,'SE'),('oslo',10.75,59.91,'NO'),('copenhagen',12.57,55.68,'DK'),('helsinki',24.94,60.17,'FI'),
+    ('warsaw',21.01,52.23,'PL'),('prague',14.44,50.08,'CZ'),('athens',23.73,37.98,'GR'),('istanbul',28.98,41.01,'TR'),('moscow',37.62,55.76,'RU'),
+    ('new york',-74.01,40.71,'US'),('nyc',-74.01,40.71,'US'),('los angeles',-118.24,34.05,'US'),('san francisco',-122.42,37.77,'US'),('somafm',-122.42,37.77,'US'),
+    ('chicago',-87.63,41.88,'US'),('seattle',-122.33,47.61,'US'),('boston',-71.06,42.36,'US'),('miami',-80.19,25.76,'US'),('austin',-97.74,30.27,'US'),
+    ('toronto',-79.38,43.65,'CA'),('vancouver',-123.12,49.28,'CA'),('montreal',-73.57,45.50,'CA'),
+    ('sao paulo',-46.63,-23.55,'BR'),('são paulo',-46.63,-23.55,'BR'),('rio de janeiro',-43.17,-22.91,'BR'),('buenos aires',-58.38,-34.60,'AR'),
+    ('sydney',151.21,-33.87,'AU'),('melbourne',144.96,-37.81,'AU'),('brisbane',153.03,-27.47,'AU'),('perth',115.86,-31.95,'AU'),
+    ('auckland',174.76,-36.85,'NZ'),('johannesburg',28.05,-26.20,'ZA'),('cape town',18.42,-33.92,'ZA'),('cairo',31.24,30.04,'EG'),('dubai',55.27,25.20,'AE'),
+)
+
+def _hash_unit(text,salt):
+    h=2166136261^salt
+    for ch in text:
+        h=((h^ord(ch))*16777619)&0xFFFFFFFF
+    return (h/0xFFFFFFFF)*2.0-1.0
+
 class Store:
     def __init__(self,data):
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self._geo_index=[]
+        self._rebuild_geo_index()
+    def _rebuild_geo_index(self):
+        idx=[]
+        for s in self.data.get('stations',[]):
+            cc=(s.get('countryCode') or '').upper()
+            uid=s.get('id','')
+            if s.get('hasGeo'):
+                lo,la,exact=float(s['longitude']),float(s['latitude']),True
+            else:
+                lo=la=None;exact=False
+                hay=(s.get('name','')+' '+s.get('genre','')).casefold()
+                for kw,clo,cla,req_cc in CITY_HINTS:
+                    if (req_cc is None or req_cc==cc) and kw in hay:
+                        lo=clo+_hash_unit(uid,17)*0.12
+                        la=cla+_hash_unit(uid,53)*0.10
+                        break
+                if lo is None:
+                    base=COUNTRY_COORDS.get(cc)
+                    if not base:continue
+                    clo,cla,spread=base
+                    lo=clo+_hash_unit(uid,101)*spread
+                    la=cla+_hash_unit(uid,211)*spread*0.65
+                lo=((lo+180.0)%360.0)-180.0
+                la=max(-78.0,min(78.0,la))
+            la_r=math.radians(la);lo_r=math.radians(lo)
+            has_https=any(u.startswith('https://') for u in s.get('urls',[]))
+            br=int(s.get('bitrate',0))
+            raw_name=(s.get('name') or '').strip()
+            ascii_name=''.join(c for c in raw_name if 32<=ord(c)<127).strip()
+            good_ascii=(len(ascii_name)>=4 and ascii_name[0].isalnum() and not ascii_name.startswith(('http','www')))
+            # Prefer clean human-readable station names + HTTPS + healthy bitrate over 1-2 char stub names
+            name_tier=0 if (good_ascii and 6<=len(ascii_name)<=22) else 1 if good_ascii else 2
+            qrank=(name_tier,0 if has_https else 1,0 if exact else 1,0 if 48<=br<=128 else 1,abs(len(ascii_name)-14))
+            idx.append((s,lo,la,math.sin(la_r),math.cos(la_r),lo_r,exact,qrank))
+        self._geo_index=idx
     def snapshot(self):
         with self.lock:return copy.deepcopy(self.data)
     def station(self,uid):
@@ -40,6 +150,7 @@ class Store:
                 if station['id'] in old:
                     station['urls']=list(dict.fromkeys(station['urls']+old[station['id']]['urls']))[:3]
             self.data=fresh
+            self._rebuild_geo_index()
         return self.snapshot()
     def check_station(self,station):
         ok=False
@@ -74,31 +185,107 @@ class Store:
             total=len(matches)
             page=matches[offset:offset+limit]
             return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
-    def device_region(self,longitude,latitude,offset=0,limit=12):
-        a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a)
-        def score(s):
-            c,d=math.radians(s['latitude']),math.radians(s['longitude']-longitude)
-            return math.sin(c)*sa+math.cos(c)*ca*math.cos(d)
+    def device_region(self,longitude,latitude,offset=0,limit=24,zoom=None):
+        a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a);lo0=math.radians(longitude)
         with self.lock:
-            matches=[s for s in self.data['stations'] if s.get('hasGeo')]
-            matches.sort(key=lambda s:(-score(s),s['id']))
-            total=len(matches)
-            page=matches[offset:offset+limit]
-            return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
+            geo_index=list(self._geo_index)
+        if zoom is None:
+            scored=[]
+            for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+                if not exact and not s.get('hasGeo'):
+                    pass
+                dot=sl*sa+cl*ca*math.cos(lr-lo0)
+                scored.append((-dot,s['id'],s,lo,la))
+            scored.sort(key=lambda item:(item[0],item[1]))
+            total=len(scored)
+            page=scored[offset:offset+limit]
+            return {'total':total,'inView':total,'offset':offset,
+                    'stations':[self._compact(s,lo,la,1) for _,_,s,lo,la in page]}
+        z=max(0,min(7,int(zoom)))
+        radius=[39,60,100,160,256,410,656,1050][z]
+        cell_px=[16,14,12,10,9,8,7,6][z]
+        visible=[]
+        for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+            dl=lr-lo0;cd=math.cos(dl);sd=math.sin(dl)
+            cz=cl*cd
+            pz=sl*sa+cz*ca
+            if pz<=0.08:continue
+            px=cl*sd*radius
+            if px<-63 or px>63:continue
+            py=-(sl*ca-cz*sa)*radius
+            if py<-63 or py>63:continue
+            visible.append((px*px+py*py,px,py,qrank,s,lo,la))
+        in_view=len(visible)
+        if visible:
+            cells={}
+            for dist2,px,py,qrank,s,lo,la in visible:
+                key=(int((px+67)//cell_px),int((py+67)//cell_px))
+                cells.setdefault(key,[]).append((qrank,dist2,s['id'],s,lo,la))
+            for bucket in cells.values():
+                bucket.sort(key=lambda item:(item[0],item[1],item[2]))
+            # Closest station to crosshair center always leads the viewport.
+            center_key=min(cells.keys(),key=lambda k:cells[k][0][1])
+            ordered=[]
+            # Pass 1: one hub beacon per screen cell, led by center then biggest hubs
+            # so continents and countries light up with balanced spatial coverage.
+            hub_keys=[center_key]+sorted(
+                (k for k in cells if k!=center_key),
+                key=lambda k:(-len(cells[k]),cells[k][0][1])
+            )
+            remaining={}
+            for k in hub_keys:
+                bucket=cells[k]
+                c_count=len(bucket)
+                _,_,_,s,lo,la=bucket[0]
+                ordered.append((s,lo,la,c_count))
+                if c_count>1:
+                    remaining[k]=bucket[1:]
+            # Pass 2+: round-robin deeper stations from cells closest to crosshair center
+            # (essential at city zoom so all 24 slots fill with local stations).
+            if remaining:
+                rem_keys=sorted(remaining.keys(),key=lambda k:remaining[k][0][1])
+                idx_pos=0
+                while remaining:
+                    next_keys=[]
+                    for k in rem_keys:
+                        b=remaining[k]
+                        _,_,_,s,lo,la=b.pop(0)
+                        ordered.append((s,lo,la,1))
+                        if b:next_keys.append(k)
+                        else:del remaining[k]
+                    rem_keys=next_keys
+                    idx_pos+=1
+                    if len(ordered)>=offset+limit+24 and idx_pos>0:break
+            page=ordered[offset:offset+limit]
+            return {'total':in_view,'inView':in_view,'offset':offset,'zoom':z,
+                    'stations':[self._compact(s,lo,la,c) for s,lo,la,c in page]}
+        # Empty ocean at high zoom: fall back to nearest mapped stations globally
+        nearest=[]
+        for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+            dot=sl*sa+cl*ca*math.cos(lr-lo0)
+            nearest.append((-dot,qrank,s['id'],s,lo,la))
+        nearest.sort(key=lambda item:(item[0],item[1],item[2]))
+        page=nearest[offset:offset+limit]
+        return {'total':len(geo_index),'inView':0,'offset':offset,'zoom':z,
+                'stations':[self._compact(s,lo,la,1) for _,_,_,s,lo,la in page]}
     @staticmethod
-    def _compact(s):
+    def _compact(s,lo=None,la=None,cluster=1):
         raw=(s.get('name') or '').strip()
         ascii_name=''.join(c for c in raw if 32<=ord(c)<127).strip()
-        label=(ascii_name if len(ascii_name)>=3 else (s.get('displayName') or raw or 'RADIO'))[:27]
+        label=(ascii_name if len(ascii_name)>=3 else (s.get('displayName') or raw or 'RADIO'))[:24]
+        lon_v=float(s.get('longitude',0)) if lo is None else float(lo)
+        lat_v=float(s.get('latitude',0)) if la is None else float(la)
+        has_g=1 if (lo is not None or s.get('hasGeo')) else 0
         return {
             'id':s['id'],
             'n':label,
             'cc':(s.get('countryCode') or '??')[:2].upper(),
-            'g':(s.get('genre') or 'RADIO')[:14].upper(),
-            'lo':round(float(s.get('longitude',0)),4),
-            'la':round(float(s.get('latitude',0)),4),
-            'geo':1 if s.get('hasGeo') else 0,
+            'g':(s.get('genre') or 'RADIO')[:12].upper(),
+            'lo':round(lon_v,3),
+            'la':round(lat_v,3),
+            'geo':has_g,
             'br':int(s.get('bitrate',128)),
+            'c':int(cluster),
             'u':s.get('urls',[])[:2],
         }
     def explore(self,query='',offset=0,longitude=0,latitude=0,zoom=None,verify=False):
@@ -435,8 +622,11 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                     q=urllib.parse.parse_qs(path.query)
                     lon=float((q.get('lon') or ['0'])[0]);lat=float((q.get('lat') or ['0'])[0])
                     offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
+                    limit=max(1,min(24,int((q.get('limit') or ['24'])[0])))
+                    zoom=int(q['zoom'][0]) if 'zoom' in q else None
+                    if zoom is not None and not 0<=zoom<=7:raise ValueError()
                     if not math.isfinite(lon+lat) or not -180<=lon<=180 or not -90<=lat<=90:raise ValueError()
-                    self.json(store.device_region(lon,lat,offset,12))
+                    self.json(store.device_region(lon,lat,offset,limit,zoom))
                 except ValueError:self.json({'error':'Invalid coordinates'},400)
                 return
             if path.path=='/relay':

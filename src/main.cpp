@@ -2,13 +2,14 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <math.h>
 #include "roamer.h"
 #include "audio_service.h"
 #include "audio_buffer.h"
 #include "station_catalog.h"
+#include "directory_country.h"
 #include "power_policy.h"
 #include "wifi_settings.h"
-#include "display_color.h"
 #include "network_tuning.h"
 #include "control_key.h"
 #include "favorites_store.h"
@@ -25,7 +26,8 @@
 #endif
 
 Preferences prefs;
-display::Pixel scanline[ROAMER_WIDTH],palette565[16];
+M5Canvas screenBuf(&M5Cardputer.Display);
+bool canvasReady=false;
 bool dirty=true,globeNeedsPush=true;
 uint32_t lastRepeat=0;
 uint32_t previousKeys=0;
@@ -60,6 +62,15 @@ CatalogView catalogView=CatalogView::Bank;
 char nowPlayingId[37]="";
 char nowPlayingName[32]="";
 
+// Live globe exploration state: auto-scans viewport after pan/zoom settles without
+// interrupting playback or moving the camera!
+ui::GlobeFrameState globeState;
+bool explorePending=false;
+uint32_t lastCameraMoveAt=0;
+float lastExploredLon=999.f,lastExploredLat=999.f;
+int lastExploredZoom=-1;
+bool initialGlobePopulated=false;
+
 // Browser state: 9 built-in banks + FAVS + ONLINE/SEARCH
 unsigned browserTab=0,browserCursor=0;
 // Search state
@@ -88,7 +99,7 @@ struct FavoritesNvs {
     }
     bool write(unsigned slot,const favorites::Record& record){
         char key[4];slotKey(slot,key);
-        return prefs.putBytes(key,&record,sizeof(record))==sizeof(record);
+        return prefs.putBytes(key,&record,sizeof(record));
     }
     void erase(unsigned slot){
         char key[4];slotKey(slot,key);prefs.remove(key);
@@ -137,6 +148,19 @@ void installCatalogToGlobe(const char* preferred,int fallback=0) {
     roamer_invalidate_scene();
     globeNeedsPush=true;
 }
+// Update globe pins in-place while preserving exact camera (lon, lat, zoom) so
+// live viewport exploration never yanks the Earth out from under the crosshair!
+void installCatalogKeepCamera() {
+    roamer_catalog_begin(catalog::count());
+    for(unsigned i=0;i<catalog::count();++i){
+        const auto& s=catalog::get(i);
+        roamer_station_set(i,s.displayName,s.country,s.genre,s.lon,s.lat,s.hasGeo);
+    }
+    syncGlobeFavBadges();
+    roamer_invalidate_scene();
+    globeNeedsPush=true;
+    dirty=true;
+}
 bool loadFavoriteView() {
     refreshFavCache();
     if(!favCacheCount)return false;
@@ -178,6 +202,7 @@ bool playSelectedFromCatalog(unsigned idx) {
     strcpy(nowPlayingId,s.id);
     ui::copyTrunc(nowPlayingName,sizeof(nowPlayingName),s.displayName,28);
     scheduleStationSave();
+    globeNeedsPush=true;
     return radio::playStation(idx);
 }
 bool startSelected(){return playSelectedFromCatalog(roamer_selected());}
@@ -195,15 +220,15 @@ favorites::Result toggleFavStation(const catalog::Station& st) {
     refreshFavCache();
     return result;
 }
-void toggleFavoriteCurrent() {
+void toggleFavoriteIdx(int idx) {
     if(manualMode){
         roamer_input(FAVORITE);
         prefs.putBool("manualFavorite",(roamer_favorites()&1)!=0);
         return;
     }
-    const int idx=roamer_selected();
-    char prevId[37];strcpy(prevId,selectedId());
-    auto res=toggleFavStation(catalog::get(idx));
+    if(idx<0||idx>=int(catalog::count()))idx=roamer_selected();
+    char prevId[37];strcpy(prevId,catalog::get(unsigned(idx)).id);
+    auto res=toggleFavStation(catalog::get(unsigned(idx)));
     if(res==favorites::Result::Full){setNotice("FAV BANK FULL");return;}
     if(res!=favorites::Result::Added&&res!=favorites::Result::Removed){setNotice("SAVE FAILED");return;}
     setNotice(res==favorites::Result::Added?"ADDED TO FAVS":"REMOVED FAV");
@@ -220,7 +245,7 @@ void toggleFavoriteCurrent() {
 const char* currentBankLabel() {
     if(manualMode)return "TEST";
     if(catalogView==CatalogView::Favorites)return "FAVS";
-    if(catalogView==CatalogView::Directory)return "REGION";
+    if(catalogView==CatalogView::Directory)return "EXPLORE";
     if(catalogView==CatalogView::Search)return "SEARCH";
     return catalog::bankName(catalog::currentBank());
 }
@@ -273,7 +298,7 @@ void openBrowser() {
         browserCursor=roamer_selected();
     } else {
         browserTab=catalog::bankCount()+1;
-        browserCursor=roamer_selected();
+        browserCursor=(globeState.aimIdx>=0)?unsigned(globeState.aimIdx):unsigned(roamer_selected());
     }
     unsigned n=browserItemCount(browserTab);
     if(n&&browserCursor>=n)browserCursor=n-1;
@@ -290,6 +315,8 @@ void tuneFromBrowser() {
         network::open();network::render();
         return;
     }
+    globeState.exploreMode=false;
+    explorePending=false;
     if(browserTab<catalog::bankCount()){
         catalog::useBank(browserTab);
         catalogView=CatalogView::Bank;
@@ -309,6 +336,8 @@ void runSearch(unsigned offset) {
     searchOffset=offset;
     searchExecuted=true;
     searchCursor=0;
+    globeState.exploreMode=false;
+    explorePending=false;
     if(useRelay){
         unsigned total=0;
         if(catalog::searchRelay(radio::relayUrl(),searchQuery,offset,total)){
@@ -319,7 +348,6 @@ void runSearch(unsigned offset) {
             return;
         }
     }
-    // Fallback to instant offline search across all 108 built-in presets.
     unsigned found=catalog::searchLocal(searchQuery,12);
     searchTotal=found;
     if(found){
@@ -331,23 +359,91 @@ void runSearch(unsigned offset) {
     }
 }
 
+static void present();
+
+// Populate the globe viewport with up to 24 spatially spread stations around
+// the crosshair (lon, lat, zoom) without moving the camera or stopping audio.
+bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false) {
+    if(manualMode)return false;
+    const float lon=roamer_longitude(),lat=roamer_latitude();
+    const int zoom=roamer_zoom_level();
+    const bool lanOk=radio::relayConfigured()&&network::status()==network::Connected;
+    if(lanOk){
+        globeState.scanning=true;
+        globeNeedsPush=true;
+        present();
+        bool ok=catalog::exploreRelay(radio::relayUrl(),lon,lat,zoom,page);
+        globeState.scanning=false;
+        if(ok){
+            catalogView=CatalogView::Directory;
+            globeState.exploreMode=true;
+            lastExploredLon=lon;lastExploredLat=lat;lastExploredZoom=zoom;
+            installCatalogKeepCamera();
+            if(forceToast)setNotice("AREA UPDATED",1400);
+            return true;
+        }
+        globeNeedsPush=true;dirty=true;
+        if(forceToast)setNotice("NO MORE PAGES");
+        return false;
+    }
+    // Offline or Direct mode: instantly fill globe with closest 24 of 108 built-in stations.
+    if(page==catalog::DirectoryPage::First&&catalog::loadNearbyLocal(lon,lat,24)){
+        catalogView=CatalogView::Directory;
+        globeState.exploreMode=true;
+        lastExploredLon=lon;lastExploredLat=lat;lastExploredZoom=zoom;
+        installCatalogKeepCamera();
+        if(forceToast)setNotice("24 NEARBY PRESETS",1500);
+        return true;
+    }
+    return false;
+}
+
 static void present() {
     auto audio=radio::stats();
     auto& d=M5Cardputer.Display;
+    if(!canvasReady)return;
+
     const uint32_t now=millis();
     const char* activeNotice=(hudNotice[0]&&int32_t(hudNoticeUntil-now)>0)?hudNotice:"";
-    const auto& cur=catalog::get(roamer_selected());
-    const bool playingDiff=audioRequested&&nowPlayingId[0]&&!favorites::sameId(cur.id,nowPlayingId);
+    const float curLon=roamer_longitude(),curLat=roamer_latitude();
+    const char* regionCC=directoryCountry(curLon,curLat);
+
+    // Recompute live projected beacons & crosshair aim lock whenever on Globe view
+    if(currentView==ui::View::Globe){
+        ui::computeGlobeBeacons(globeState,catalog::count(),manualMode,nowPlayingId,audioRequested,isFavId);
+        globeState.inViewTotal=catalog::regionInView();
+    }
+
+    // Determine which station (if any) the right panel previews:
+    // - If crosshair is locked onto a beacon, ALWAYS preview that beacon live!
+    // - If user is actively exploring open Earth/Ocean with no lock, show open-earth telemetry!
+    // - Otherwise (Sky mode / manual / bank focused), show roamer_selected().
+    const bool skyMode=roamer_mode()!=0;
+    const bool hasLock=!manualMode&&!skyMode&&globeState.aimIdx>=0&&globeState.aimIdx<int(catalog::count());
+    const bool openExplore=!manualMode&&!skyMode&&globeState.exploreMode&&!hasLock;
+    const unsigned displayIdx=hasLock?unsigned(globeState.aimIdx):unsigned(roamer_selected());
+    const auto& cur=catalog::get(displayIdx);
+    const bool isTargetPlaying=audioRequested&&nowPlayingId[0]&&(manualMode?!strcmp(nowPlayingId,"manual"):favorites::sameId(cur.id,nowPlayingId));
+    const bool playingDiff=audioRequested&&nowPlayingId[0]&&!isTargetPlaying;
 
     ui::HudModel hud={
         currentBankLabel(),
-        static_cast<unsigned>(roamer_selected()),
+        displayIdx,
         catalog::count(),
         manualMode?"TEST STREAM":cur.displayName,
         manualMode?"LOCAL":cur.country,
         manualMode?"MP3":cur.genre,
         manualMode?ROAMER_BITRATE_HINT:cur.bitrate,
+        manualMode?1u:catalog::stationCluster(displayIdx),
         manualMode?(roamer_favorites()&1)!=0:isFavId(cur.id),
+        hasLock,
+        isTargetPlaying,
+        openExplore,
+        regionCC,
+        curLon,
+        curLat,
+        globeState.inViewTotal,
+        globeState.scanning,
         economyMode,
         radio::relayConfigured(),
         manualMode,
@@ -361,19 +457,28 @@ static void present() {
         audio
     };
 
-    if(currentView==ui::View::Diagnostics){ui::drawDiagnosticsScreen(d,hud);return;}
-    if(currentView==ui::View::Help){ui::drawHelpScreen(d);return;}
+    if(currentView==ui::View::Diagnostics){
+        ui::composeDiagnosticsScreen(screenBuf,hud);
+        screenBuf.pushSprite(&d,0,0);
+        return;
+    }
+    if(currentView==ui::View::Help){
+        ui::composeHelpScreen(screenBuf);
+        screenBuf.pushSprite(&d,0,0);
+        return;
+    }
     if(currentView==ui::View::Browser){
         const char* tabNames[16]={};
         unsigned tc=totalBrowserTabs();
         for(unsigned i=0;i<catalog::bankCount();++i)tabNames[i]=catalog::bankName(i);
         tabNames[catalog::bankCount()]="FAVS";
-        tabNames[catalog::bankCount()+1]=(catalogView==CatalogView::Search)?"SEARCH":"REGION";
+        tabNames[catalog::bankCount()+1]=(catalogView==CatalogView::Search)?"SEARCH":"AREA";
         ui::BrowserItem items[favorites::capacity];
         unsigned ic=0;
         buildBrowserItems(browserTab,items,ic);
         if(ic&&browserCursor>=ic)browserCursor=ic-1;
-        ui::drawBrowserScreen(d,tabNames,tc,browserTab,items,ic,browserCursor,nowPlayingName,audio);
+        ui::composeBrowserScreen(screenBuf,tabNames,tc,browserTab,items,ic,browserCursor,nowPlayingName,audio);
+        screenBuf.pushSprite(&d,0,0);
         return;
     }
     if(currentView==ui::View::Search){
@@ -391,26 +496,33 @@ static void present() {
         }
         if(ic&&searchCursor>=ic)searchCursor=ic-1;
         const bool onlineScope=radio::relayConfigured()&&network::status()==network::Connected;
-        ui::drawSearchScreen(d,searchQuery,searchEditing,onlineScope,searchTotal,searchOffset,
-                             searchExecuted,items,ic,searchCursor,nowPlayingName,audio);
+        ui::composeSearchScreen(screenBuf,searchQuery,searchEditing,onlineScope,searchTotal,searchOffset,
+                                searchExecuted,items,ic,searchCursor,nowPlayingName,audio);
+        screenBuf.pushSprite(&d,0,0);
         return;
     }
 
-    // View::Globe — left 135x135 3D pixel globe + right 105x135 redesigned M5GFX HUD
+    // View::Globe — 100% off-screen composed into 4-bit M5Canvas, then atomically blitted!
     roamer_render();
-    const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0;
-    d.startWrite();
+    // Pulse broadcast ring gently on the playing beacon when on-screen
+    bool playingBeaconVisible=false;
+    for(unsigned i=0;i<globeState.count;++i)
+        if(globeState.beacons[i].visible&&globeState.beacons[i].isPlaying){playingBeaconVisible=true;break;}
+    const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0||playingBeaconVisible;
     if(redrawGlobe){
-        d.setAddrWindow(0,0,135,ROAMER_HEIGHT);
-        for(int y=0;y<ROAMER_HEIGHT;y++){
-            for(int x=0;x<135;x++)scanline[x]=palette565[roamer_pixel_at(y*ROAMER_WIDTH+x)];
-            d.writePixels(scanline,135);
-        }
-        ui::drawGlobeCornerOverlay(d,hud);
+        ui::composeGlobe(screenBuf,globeState,hud);
         globeNeedsPush=false;
     }
-    ui::drawRightPanel(d,hud);
-    d.endWrite();
+    ui::composeRightPanel(screenBuf,hud);
+
+    if(redrawGlobe){
+        screenBuf.pushSprite(&d,0,0);
+    } else {
+        // Atomic partial blit of ONLY the right 105x135 HUD panel — ZERO flicker!
+        d.setClipRect(135,0,ROAMER_WIDTH-135,ROAMER_HEIGHT);
+        screenBuf.pushSprite(&d,0,0);
+        d.clearClipRect();
+    }
 }
 
 void setup() {
@@ -424,9 +536,9 @@ void setup() {
     M5Cardputer.Speaker.end();
     M5Cardputer.Display.setRotation(1);
     M5Cardputer.Display.setBrightness(power::ACTIVE_BRIGHTNESS);
+    canvasReady=ui::initCanvas(screenBuf);
     lastInteraction=millis();
     roamer_init();
-    for(unsigned i=0;i<16;++i)palette565[i]=display::fromRgb(roamer_palette()[i]);
     manualMode=strlen(ROAMER_STREAM_URL)>0;
     if(manualMode){roamer_catalog_begin(1);roamer_station_set(0,"TEST STREAM","LOCAL TEST","MP3",0,0,0);}
     prefs.begin("pixelroamer",false);
@@ -445,8 +557,14 @@ void setup() {
         } else if(isFavId(last.c_str())&&loadFavoriteView()){
             installCatalogToGlobe(last.c_str());
         } else {
-            syncGlobeFavBadges();
+            catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24);
+            catalogView=CatalogView::Directory;
+            installCatalogKeepCamera();
         }
+    } else if(!manualMode){
+        catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24);
+        catalogView=CatalogView::Directory;
+        installCatalogKeepCamera();
     } else {
         syncGlobeFavBadges();
     }
@@ -458,7 +576,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.20: %u built-in presets + 28K relay search; C browser; S search; [ ] vol; R relay; D diag.\n",catalog::totalBuiltIn());
+    Serial.printf("Pixel Roamer 0.21: zero-flicker M5Canvas + 28K zoom-aware globe exploration (%u presets).\n",catalog::totalBuiltIn());
 }
 
 void loop() {
@@ -495,6 +613,15 @@ void loop() {
     if(anyPressed){
         lastInteraction=now;
         if(wifiDozing){WiFi.setSleep(false);wifiDozing=false;}
+    }
+
+    // Once Wi-Fi comes online with LAN relay, enrich the initial globe view with 24 live beacons!
+    if(!initialGlobePopulated&&!manualMode&&currentView==ui::View::Globe&&
+       radio::relayConfigured()&&network::status()==network::Connected&&!anyPressed){
+        initialGlobePopulated=true;
+        if(catalogView==CatalogView::Directory){
+            scanCurrentViewport(catalog::DirectoryPage::First,false);
+        }
     }
 
     // Dedicated text-input handler while typing in Search view.
@@ -565,7 +692,7 @@ void loop() {
             if(kstate.del)keys|=1u<<30;
         }
         const uint32_t newlyPressed=keys&~previousKeys;
-        const bool repeat=now-lastRepeat>=90;
+        const bool repeat=now-lastRepeat>=80;
 
         // Global volume & mute keys (work in EVERY view, with NVS write debounce!)
         const uint32_t volumeKeys=(newlyPressed|(repeat?keys:0))&((1u<<21)|(1u<<22));
@@ -674,30 +801,34 @@ void loop() {
                 else if(n){roamer_select(int(searchCursor));if(audioReady)audioRequested=startSelected();dirty=true;}
             }
         } else if(currentView==ui::View::Globe){
-            // Region explore: fast LAN relay works even while playing; direct HTTPS requires idle audio.
+            // Manual region refresh / pagination (B = scan now, V / Shift+V = next/prev 24)
             if((newlyPressed&((1u<<13)|(1u<<14)|(1u<<25)))&&!manualMode){
                 auto s=radio::stats();
                 const auto page=newlyPressed&(1u<<25)?catalog::DirectoryPage::Previous:
                     newlyPressed&(1u<<14)?catalog::DirectoryPage::Next:catalog::DirectoryPage::First;
                 const bool lanOk=radio::relayConfigured()&&network::status()==network::Connected;
                 if(lanOk){
-                    setNotice("LOADING REGION...",4000);present();
-                    if(catalog::exploreRelay(radio::relayUrl(),roamer_longitude(),roamer_latitude(),page)){
-                        catalogView=CatalogView::Directory;
-                        installCatalogToGlobe("");setNotice("REGION READY");
-                    } else setNotice("NO MORE PAGES");
+                    explorePending=false;
+                    scanCurrentViewport(page,true);
                 } else if(s.idle&&(!audioRequested||s.state==radio::State::Error)&&network::status()==network::Connected){
                     audioRequested=false;
-                    setNotice("LOADING REGION...",6000);present();
-                    if(catalog::explore(roamer_longitude(),roamer_latitude(),page)){
+                    globeState.scanning=true;globeNeedsPush=true;present();
+                    bool ok=catalog::explore(roamer_longitude(),roamer_latitude(),page);
+                    globeState.scanning=false;
+                    if(ok){
                         catalogView=CatalogView::Directory;
-                        installCatalogToGlobe("");setNotice("REGION READY");
-                    } else setNotice("DIR UNAVAILABLE");
+                        globeState.exploreMode=true;
+                        installCatalogKeepCamera();
+                        setNotice("AREA UPDATED",1400);
+                    } else {
+                        setNotice("DIR UNAVAILABLE");
+                    }
                 } else {
-                    setNotice("STOP AUDIO FIRST");
+                    scanCurrentViewport(catalog::DirectoryPage::First,true);
                 }
             }
             if((newlyPressed&(1u<<24))&&!manualMode){
+                explorePending=false;globeState.exploreMode=false;
                 if(catalogView==CatalogView::Favorites){
                     catalog::useBank(0);catalogView=CatalogView::Bank;
                     installCatalogToGlobe("");setNotice("FEATURED BANK");
@@ -707,24 +838,105 @@ void loop() {
             }
             for(int action=LEFT;action<=ZOOM_OUT;action++){
                 if((newlyPressed&(1u<<action))||(action<=DOWN&&repeat&&(keys&(1u<<action)))){
-                    int before=roamer_selected();
                     if(action==AUDIO_NOTICE){
-                        if(audioRequested&&radio::stats().state!=radio::State::Error){radio::stop();audioRequested=false;}
-                        else if(network::status()!=network::Connected){network::open();network::render();}
-                        else if(audioReady)audioRequested=startSelected();
-                    } else if(action==FAVORITE){toggleFavoriteCurrent();dirty=true;continue;}
-                    else roamer_input(action);
-                    if(roamer_selected()!=before){
-                        scheduleStationSave();
-                        if(audioRequested&&action!=LEFT&&action!=RIGHT&&action!=UP&&action!=DOWN)
-                            audioRequested=startSelected();
+                        // SPACE: stop if playing, or play locked/selected station!
+                        if(audioRequested&&radio::stats().state!=radio::State::Error){
+                            radio::stop();audioRequested=false;
+                        } else if(network::status()!=network::Connected){
+                            network::open();network::render();
+                        } else if(audioReady){
+                            int idx=(globeState.aimIdx>=0&&roamer_mode()==0)?globeState.aimIdx:roamer_selected();
+                            audioRequested=playSelectedFromCatalog(unsigned(idx));
+                        }
+                        dirty=true;continue;
                     }
-                    dirty=true;
+                    if(action==FAVORITE){
+                        int idx=(globeState.aimIdx>=0&&roamer_mode()==0)?globeState.aimIdx:roamer_selected();
+                        toggleFavoriteIdx(idx);dirty=true;continue;
+                    }
+                    if(action==FOCUS){
+                        // ENTER: If crosshair locked on a beacon -> tune & play immediately!
+                        // If over open earth -> snap to nearest visible beacon (or scan area)!
+                        if(roamer_mode()==0&&!manualMode){
+                            if(globeState.aimIdx>=0&&globeState.aimIdx<int(catalog::count())){
+                                int target=globeState.aimIdx;
+                                roamer_select(target);
+                                if(network::status()!=network::Connected){network::open();network::render();}
+                                else if(audioReady)audioRequested=playSelectedFromCatalog(unsigned(target));
+                                globeNeedsPush=true;dirty=true;continue;
+                            }
+                            if(globeState.nearestVisIdx>=0){
+                                roamer_select(globeState.nearestVisIdx);
+                                globeNeedsPush=true;dirty=true;continue;
+                            }
+                            scanCurrentViewport(catalog::DirectoryPage::First,true);
+                            continue;
+                        }
+                        roamer_input(FOCUS);
+                        if(audioReady&&network::status()==network::Connected)audioRequested=startSelected();
+                        globeNeedsPush=true;dirty=true;continue;
+                    }
+                    if(action==ZOOM_IN&&roamer_mode()==0&&!manualMode){
+                        // If aiming at a station/cluster when zooming in, gently pull it toward center
+                        // so zooming into Tokyo/London/Beijing lands directly inside that city!
+                        if(globeState.aimIdx>=0&&globeState.aimIdx<int(catalog::count())){
+                            const auto& ts=catalog::get(unsigned(globeState.aimIdx));
+                            if(ts.hasGeo){
+                                float dlon=ts.lon-roamer_longitude();
+                                if(dlon>180.f)dlon-=360.f;
+                                if(dlon<-180.f)dlon+=360.f;
+                                float dlat=ts.lat-roamer_latitude();
+                                roamer_orbit(dlon*0.75f,dlat*0.75f);
+                            }
+                        }
+                        roamer_input(ZOOM_IN);
+                        globeState.exploreMode=true;
+                        explorePending=true;lastCameraMoveAt=now;
+                        globeNeedsPush=true;dirty=true;continue;
+                    }
+                    if(action==ZOOM_OUT&&roamer_mode()==0&&!manualMode){
+                        roamer_input(ZOOM_OUT);
+                        globeState.exploreMode=true;
+                        explorePending=true;lastCameraMoveAt=now;
+                        globeNeedsPush=true;dirty=true;continue;
+                    }
+                    if(action>=LEFT&&action<=DOWN&&roamer_mode()==0&&!manualMode){
+                        roamer_input(action);
+                        globeState.exploreMode=true;
+                        explorePending=true;lastCameraMoveAt=now;
+                        globeNeedsPush=true;dirty=true;continue;
+                    }
+                    // NEXT / PREVIOUS / TOGGLE_SCENE
+                    int before=roamer_selected();
+                    roamer_input(action);
+                    if(action==NEXT||action==PREVIOUS){
+                        explorePending=false;
+                        if(roamer_selected()!=before){
+                            scheduleStationSave();
+                            if(audioRequested)audioRequested=startSelected();
+                        }
+                    }
+                    globeNeedsPush=true;dirty=true;
                 }
             }
         }
         if(repeat||newlyPressed)lastRepeat=now;
         previousKeys=keys;
+    }
+
+    // Auto-explore: 350 ms after user stops panning/zooming, refresh viewport beacons!
+    if(explorePending&&!manualMode&&currentView==ui::View::Globe&&roamer_mode()==0&&
+       !anyPressed&&now-lastCameraMoveAt>=350){
+        explorePending=false;
+        const float lon=roamer_longitude(),lat=roamer_latitude();
+        const int zoom=roamer_zoom_level();
+        float dlon=fabsf(lon-lastExploredLon);
+        if(dlon>180.f)dlon=360.f-dlon;
+        const float dlat=fabsf(lat-lastExploredLat);
+        const float minMove=28.f/float(1<<(zoom<6?zoom:6));
+        if(zoom!=lastExploredZoom||dlon>=minMove||dlat>=minMove*0.75f){
+            scanCurrentViewport(catalog::DirectoryPage::First,false);
+        }
     }
 
     // Debounced NVS commits (never write Flash during rapid keypresses!)
@@ -737,7 +949,7 @@ void loop() {
         stationSavePending=false;
     }
 
-    // Periodic 1 Hz telemetry + subtle 4 Hz live EQ animation while playing on Globe view.
+    // Smooth 4 Hz live EQ + broadcast ripple animation (ZERO flicker via off-screen M5Canvas!)
     static uint32_t lastEq=0;
     if(currentView==ui::View::Globe&&!screenOff&&audioRequested&&now-lastEq>=250){
         if(radio::stats().state==radio::State::Playing&&!radio::muted()){
@@ -780,7 +992,7 @@ void loop() {
         WiFi.setSleep(powerState.wifiDoze);
         wifiDozing=powerState.wifiDoze;
     }
-    if(dirty&&!screenOff&&!network::active()&&now-lastFrame>=66&&(currentView!=ui::View::Globe||!audioConfigured||radio::allowFrame())){
+    if(dirty&&!screenOff&&!network::active()&&now-lastFrame>=55&&(currentView!=ui::View::Globe||!audioConfigured||radio::allowFrame())){
         present();
         dirty=false;lastFrame=now;
     }

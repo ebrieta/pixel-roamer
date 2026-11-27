@@ -1,4 +1,5 @@
 #include "stations_data.h"
+#include <math.h>
 #include <string.h>
 #ifdef ARDUINO
 #include "favorites_store.h"
@@ -14,7 +15,7 @@ struct Bank {
 #include "preset_banks.inc"
 constexpr unsigned BANK_COUNT=sizeof(banks)/sizeof(banks[0]);
 unsigned selectedBank=0;
-const Station* localSearchResults[12]={};
+const Station* localSearchResults[24]={};
 unsigned localSearchCount=0;
 
 bool containsIgnoreCase(const char* hay,const char* needle) {
@@ -47,7 +48,9 @@ bool equalsIgnoreCase(const char* a,const char* b) {
 
 #ifdef ARDUINO
 Station activeStations[favorites::capacity];
+uint16_t activeClusters[favorites::capacity]={};
 unsigned activeCount=0;
+unsigned activeInView=0;
 #endif
 
 unsigned bankCount(){return BANK_COUNT;}
@@ -63,11 +66,25 @@ unsigned totalBuiltIn(){
     for(unsigned b=0;b<BANK_COUNT;b++)n+=banks[b].count;
     return n;
 }
+unsigned stationCluster(unsigned index){
+#ifdef ARDUINO
+    if(activeCount)return activeClusters[index%activeCount]?activeClusters[index%activeCount]:1u;
+#endif
+    (void)index;
+    return 1u;
+}
+unsigned regionInView(){
+#ifdef ARDUINO
+    if(activeCount)return activeInView?activeInView:activeCount;
+#endif
+    return count();
+}
 void useBank(unsigned bank){
     selectedBank=bank%BANK_COUNT;
     localSearchCount=0;
 #ifdef ARDUINO
     activeCount=0;
+    activeInView=0;
 #endif
 }
 bool findPreset(const char* id,unsigned& bankOut,unsigned& indexOut){
@@ -82,7 +99,7 @@ bool findPreset(const char* id,unsigned& bankOut,unsigned& indexOut){
     return false;
 }
 unsigned searchLocal(const char* query,unsigned maxResults){
-    if(maxResults>12)maxResults=12;
+    if(maxResults>24)maxResults=24;
     localSearchCount=0;
     for(unsigned b=0;b<BANK_COUNT&&localSearchCount<maxResults;b++){
         for(unsigned i=0;i<banks[b].count&&localSearchCount<maxResults;i++){
@@ -95,7 +112,44 @@ unsigned searchLocal(const char* query,unsigned maxResults){
         }
     }
 #ifdef ARDUINO
-    if(localSearchCount)activeCount=0;
+    if(localSearchCount){activeCount=0;activeInView=localSearchCount;}
+#endif
+    return localSearchCount;
+}
+unsigned loadNearbyLocal(float longitude,float latitude,unsigned maxResults){
+    if(maxResults>24)maxResults=24;
+    constexpr float RAD=0.01745329252f;
+    const float sa=sinf(latitude*RAD),ca=cosf(latitude*RAD);
+    const Station* bestPtr[24]={};
+    float bestScore[24];
+    unsigned found=0;
+    for(unsigned b=0;b<BANK_COUNT;b++){
+        for(unsigned i=0;i<banks[b].count;i++){
+            const Station& s=banks[b].stations[i];
+            if(!s.hasGeo)continue;
+            float sc=sinf(s.lat*RAD)*sa+cosf(s.lat*RAD)*ca*cosf((s.lon-longitude)*RAD);
+            // Insert sorted descending by cosine similarity (closest first)
+            unsigned pos=found;
+            if(found<maxResults){
+                found++;
+            } else if(sc<=bestScore[maxResults-1]){
+                continue;
+            } else {
+                pos=maxResults-1;
+            }
+            while(pos>0&&sc>bestScore[pos-1]){
+                bestScore[pos]=bestScore[pos-1];
+                bestPtr[pos]=bestPtr[pos-1];
+                --pos;
+            }
+            bestScore[pos]=sc;
+            bestPtr[pos]=&s;
+        }
+    }
+    localSearchCount=found;
+    for(unsigned i=0;i<found;i++)localSearchResults[i]=bestPtr[i];
+#ifdef ARDUINO
+    if(localSearchCount){activeCount=0;activeInView=localSearchCount;}
 #endif
     return localSearchCount;
 }

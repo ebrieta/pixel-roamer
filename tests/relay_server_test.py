@@ -90,6 +90,31 @@ def test_device_catalog_endpoints():
         assert reg['total']==4
         assert [s['id'] for s in reg['stations']]==['bj-1','tk-1','ld-1','ny-1']
 
+        # Zoom-aware viewport clustering + city geocoding for non-geo stations
+        stations_extra=stations+[
+            {'id':'sh-1','name':'Shanghai Classical FM','displayName':'SHANGHAI FM','country':'China','countryCode':'CN','genre':'CLASSICAL','longitude':0,'latitude':0,'hasGeo':False,'bitrate':128,'urls':['https://example.com/sh.mp3']},
+            {'id':'bj-2','name':'Beijing Music 974','displayName':'BEIJING MUSIC','country':'China','countryCode':'CN','genre':'POP','longitude':0,'latitude':0,'hasGeo':False,'bitrate':96,'urls':['https://example.com/bj2.mp3']},
+        ]
+        srv2=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':stations_extra}),allow_private=True)
+        t2=threading.Thread(target=srv2.serve_forever,daemon=True);t2.start()
+        try:
+            b2=f'http://127.0.0.1:{srv2.server_port}'
+            with urllib.request.urlopen(f'{b2}/api/device/region?lon=116.4&lat=39.9&zoom=2&limit=24',timeout=5) as resp:
+                z2=json.loads(resp.read().decode())
+            assert z2['inView']>=3,z2
+            ids=[s['id'] for s in z2['stations']]
+            assert 'bj-1' in ids and 'sh-1' in ids and 'bj-2' in ids
+            # Beijing cluster should report cluster count >= 2 at continental zoom
+            bj_entry=next(s for s in z2['stations'] if s['id'] in ('bj-1','bj-2') and s['c']>=2)
+            assert bj_entry['c']>=2
+            try:
+                urllib.request.urlopen(f'{b2}/api/device/region?lon=116.4&lat=39.9&zoom=9',timeout=5)
+                raise AssertionError('Expected 400 for invalid zoom')
+            except urllib.error.HTTPError as err:
+                assert err.code==400
+        finally:
+            srv2.shutdown();srv2.server_close()
+
         # Invalid coordinates rejected with 400
         try:
             urllib.request.urlopen(f'{base}/api/device/region?lon=999&lat=0',timeout=5)
