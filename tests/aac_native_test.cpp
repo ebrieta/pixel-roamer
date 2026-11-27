@@ -15,10 +15,9 @@ int main(int argc,char** argv){
     roamer_audio::RouteHealth health;health.reset(0xfffffff0u);
     assert(!health.unstable(2));assert(!health.unstable(5000));assert(health.unstable(20000));
     assert(!health.unstable(70000));
-    radio::SourceRoutes routes;routes.add("https://example.org/original.mp3",128);
-    radio::preferEconomy("unknown",routes);assert(routes.count==1);
-    radio::preferEconomy("1c3e8be2-5b14-4933-bad3-87cbc227cba4",routes);
-    assert(routes.count==2&&routes.hints[0]==48&&routes.hints[1]==128);
+    assert(radio::economyRoutes("unknown").count==0);
+    const auto eco=radio::economyRoutes("1c3e8be2-5b14-4933-bad3-87cbc227cba4");
+    assert(eco.count==1&&eco.entries[0].bitrate==48);
     for(int arg=1;arg<argc;arg++){
         std::ifstream f(argv[arg],std::ios::binary);assert(f.good());
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)),{});

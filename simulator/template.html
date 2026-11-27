@@ -53,7 +53,7 @@
       <button type="button" data-action="10" class="cursor-interaction" aria-label="播放当前电台">SPACE<small>播放</small></button>
     <button class="pin-station" type="button" aria-pressed="false">L · 固定当前电台</button></div>
     <details class="help-panel"><summary>操作说明 · H / ?</summary>
-    <p>拖动或方向键移动地球，滚轮或 + / − 缩放，双击地点放大。Space 开始收听；播放后准星停稳会自动调台，L 固定当前收听。</p>
+    <p>拖动或方向键移动地球，滚轮或 + / − 缩放，双击地点放大。Space 开始收听；播放后准星停稳会自动调台，L 固定当前收听。[ / ] 调整音量，M 静音。</p>
     <p>白点代表目录中的实际电台；黄色为选中或准星候选电台。暗蓝空心点表示 10° 网格的电台密度，并非精确台址。电台能否播放仍取决于实时连接。LOCAL 为当前候选电台坐标对应的当地时间，按时区处理夏令时；未知显示 --:--。码率来自目录，不是实测网速。</p>
     <p>设备固件空闲 1 分钟降低屏幕亮度，3 分钟关闭背光；黑屏时任意键仅唤醒，下一次按键才执行操作。音频连接和播放期间保持 Wi-Fi 低延迟设置。浏览器不会模拟硬件背光或 Wi-Fi 耗电。</p>
     <p class="aim-status" role="status" aria-live="polite">中心准星定位 · 拖动地球寻找电台</p>
@@ -79,12 +79,13 @@
       <div><button class="nearby">探索屏幕中心</button><button class="page-prev">上一页</button><button class="page-next">下一页</button></div>
       <p class="directory-info">本地缓存目录</p>
       <select id="station-picker" class="station-picker" aria-label="选择真实电台"></select>
-      <button type="button" class="refresh">刷新目录</button>
+      <div><button type="button" class="favorites-filter" aria-pressed="false">仅看收藏</button>
+      <button type="button" class="refresh">刷新目录</button></div>
       <span class="location-note"></span>
     </div>
     </details>
     <p class="source-status" role="status" aria-live="polite">正在加载目录…</p>
-    <label class="volume-control">音量 <input class="volume" aria-label="音量" type="range" min="0" max="1" step="0.05" value="0.25"></label>
+    <label class="volume-control">音量 <input class="volume" aria-label="音量" type="range" min="0" max="10" step="1" value="5"></label>
     <details><summary>预览信息</summary><div class="footer">
       <span class="status" role="status" aria-live="polite">正在启动…</span>
       <button class="scale cursor-interaction" type="button" aria-pressed="false">1:1 像素</button>

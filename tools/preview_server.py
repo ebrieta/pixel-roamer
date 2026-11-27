@@ -2,10 +2,16 @@
 Binds to 127.0.0.1. Audio is relayed in memory, never saved to disk.
 """
 import argparse
+import collections
 import copy
 import http.server
 import json
+import os
 import pathlib
+import random
+import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -20,9 +26,217 @@ def station_timezone(station):
     meta=TIMEZONES.get(station.get('id'),{})
     return meta.get('timezone','') if station.get('hasGeo') and meta.get('longitude')==station.get('longitude') and meta.get('latitude')==station.get('latitude') else ''
 
+# Country centroids (lon, lat, spread_deg) + major city keyword matchers so the
+# ~22K stations without raw geo_lat/geo_long in Radio-Browser still appear in
+# realistic geographic locations when exploring the 3D globe.
+COUNTRY_COORDS={
+    'CN':(114.3,34.3,7.5),'JP':(138.2,36.2,2.4),'HK':(114.17,22.32,0.10),'TW':(121.0,23.8,0.8),
+    'KR':(127.4,36.8,1.0),'SG':(103.85,1.35,0.08),'MY':(101.9,3.9,1.4),'TH':(100.9,14.8,2.2),
+    'VN':(106.3,16.2,2.2),'ID':(110.4,-6.9,4.5),'PH':(121.8,13.6,2.0),'IN':(78.9,21.1,6.5),
+    'PK':(71.5,30.4,3.0),'BD':(90.4,23.8,1.0),'LK':(80.7,7.9,0.7),'NP':(84.1,28.4,1.2),
+    'MM':(96.1,19.8,2.0),'KH':(104.9,12.6,1.2),'KP':(125.8,39.0,0.8),'MN':(106.9,47.9,3.0),
+    'AU':(146.5,-33.0,5.5),'NZ':(174.8,-40.9,2.0),
+    'GB':(-1.5,52.8,2.0),'IE':(-7.7,53.3,1.2),'FR':(2.3,46.6,3.0),'DE':(10.4,51.2,2.5),
+    'NL':(5.3,52.1,0.9),'BE':(4.5,50.8,0.7),'LU':(6.1,49.8,0.2),'CH':(8.2,46.8,0.9),
+    'AT':(14.5,47.5,1.4),'IT':(12.6,42.5,2.6),'ES':(-3.7,40.4,3.0),'PT':(-8.2,39.6,1.2),
+    'SE':(16.3,60.1,3.0),'NO':(10.4,61.5,2.8),'DK':(10.0,56.0,1.1),'FI':(25.7,62.9,2.5),
+    'IS':(-19.0,64.9,1.8),'PL':(19.4,52.1,2.4),'CZ':(15.5,49.8,1.3),'SK':(19.7,48.7,1.2),
+    'HU':(19.5,47.2,1.4),'RO':(25.0,45.9,2.0),'BG':(25.5,42.7,1.5),'GR':(22.9,39.1,1.8),
+    'HR':(16.0,45.1,1.3),'RS':(20.9,44.0,1.2),'SI':(14.8,46.1,0.7),'BA':(17.7,43.9,0.9),
+    'UA':(31.2,49.0,3.8),'BY':(27.9,53.7,1.8),'LT':(23.9,55.2,1.0),'LV':(24.6,56.9,1.0),
+    'EE':(25.0,58.6,0.9),'MD':(28.8,47.0,0.6),'AL':(20.0,41.2,0.6),'MK':(21.7,41.6,0.5),
+    'RU':(44.0,56.2,9.0),'TR':(32.9,39.3,3.5),'KZ':(67.0,48.0,5.0),'GE':(43.5,42.0,1.2),
+    'AM':(44.5,40.2,0.5),'AZ':(47.6,40.4,1.2),'CY':(33.4,35.1,0.4),
+    'US':(-96.0,38.5,11.0),'CA':(-86.0,49.5,9.0),'MX':(-101.5,21.8,4.8),'CU':(-79.5,22.0,1.8),
+    'PR':(-66.5,18.2,0.5),'DO':(-70.2,18.9,0.8),'JM':(-77.3,18.1,0.5),'GT':(-90.2,15.8,0.9),
+    'CR':(-84.0,9.9,0.8),'PA':(-80.1,8.5,0.9),'HN':(-86.2,15.2,1.0),'SV':(-88.9,13.8,0.5),
+    'NI':(-85.2,12.9,0.9),'CO':(-74.1,4.6,2.8),'VE':(-66.6,7.1,2.6),'EC':(-78.2,-1.8,1.5),
+    'PE':(-75.0,-9.2,3.0),'BO':(-64.7,-16.3,2.5),'CL':(-70.7,-33.4,3.5),'AR':(-63.6,-34.6,4.5),
+    'UY':(-56.0,-32.5,1.2),'PY':(-58.4,-23.4,1.5),'BR':(-47.9,-18.8,7.0),
+    'ZA':(24.7,-29.0,3.5),'EG':(31.2,27.0,2.2),'MA':(-6.8,32.0,2.0),'DZ':(3.0,32.0,3.0),
+    'TN':(9.5,34.0,1.0),'NG':(7.5,9.0,2.5),'KE':(37.9,-0.5,2.0),'GH':(-1.0,7.9,1.2),
+    'ET':(39.5,9.0,2.2),'TZ':(34.9,-6.4,2.2),'AE':(54.4,24.4,1.0),'SA':(45.1,24.0,4.0),
+    'IL':(34.9,31.5,0.6),'JO':(36.2,31.2,0.8),'LB':(35.8,33.9,0.4),'IQ':(43.7,33.2,2.0),
+    'IR':(53.7,32.4,3.5),'QA':(51.2,25.3,0.3),'KW':(47.5,29.3,0.4),'OM':(57.5,21.5,1.5),
+}
+CITY_HINTS=(
+    ('beijing',116.40,39.90,'CN'),('北京',116.40,39.90,'CN'),('cnr',116.40,39.90,'CN'),('cri',116.40,39.90,'CN'),
+    ('shanghai',121.47,31.23,'CN'),('上海',121.47,31.23,'CN'),('guangzhou',113.26,23.13,'CN'),('广州',113.26,23.13,'CN'),('广东',113.26,23.13,'CN'),
+    ('shenzhen',114.06,22.54,'CN'),('深圳',114.06,22.54,'CN'),('chengdu',104.07,30.67,'CN'),('四川',104.07,30.67,'CN'),('成都',104.07,30.67,'CN'),
+    ('chongqing',106.55,29.56,'CN'),('重庆',106.55,29.56,'CN'),('hangzhou',120.15,30.27,'CN'),('浙江',120.15,30.27,'CN'),('杭州',120.15,30.27,'CN'),
+    ('nanjing',118.80,32.06,'CN'),('江苏',118.80,32.06,'CN'),('南京',118.80,32.06,'CN'),('suzhou',120.58,31.30,'CN'),('苏州',120.58,31.30,'CN'),
+    ('wuhan',114.31,30.59,'CN'),('湖北',114.31,30.59,'CN'),('武汉',114.31,30.59,'CN'),('tianjin',117.20,39.13,'CN'),('天津',117.20,39.13,'CN'),
+    ('xian',108.94,34.34,'CN'),('西安',108.94,34.34,'CN'),('陕西',108.94,34.34,'CN'),('qingdao',120.38,36.07,'CN'),('山东',117.00,36.65,'CN'),
+    ('xiamen',118.09,24.48,'CN'),('福建',119.30,26.08,'CN'),('changsha',112.94,28.23,'CN'),('湖南',112.94,28.23,'CN'),
+    ('shenyang',123.43,41.80,'CN'),('辽宁',123.43,41.80,'CN'),('harbin',126.64,45.75,'CN'),('黑龙江',126.64,45.75,'CN'),
+    ('kunming',102.83,24.88,'CN'),('云南',102.83,24.88,'CN'),('henan',113.62,34.75,'CN'),('河南',113.62,34.75,'CN'),
+    ('hong kong',114.17,22.32,None),('rthk',114.17,22.32,None),('香港',114.17,22.32,None),
+    ('taipei',121.56,25.03,None),('台北',121.56,25.03,None),('臺北',121.56,25.03,None),('taichung',120.67,24.15,'TW'),('kaohsiung',120.30,22.63,'TW'),
+    ('tokyo',139.69,35.69,None),('東京',139.69,35.69,None),('shibuya',139.70,35.66,None),('j-wave',139.73,35.66,None),
+    ('osaka',135.50,34.69,None),('大阪',135.50,34.69,None),('kyoto',135.77,35.01,None),('京都',135.77,35.01,None),
+    ('nagoya',136.91,35.18,'JP'),('fukuoka',130.40,33.59,'JP'),('sapporo',141.35,43.06,'JP'),('okinawa',127.68,26.21,'JP'),
+    ('seoul',126.98,37.57,None),('busan',129.08,35.18,'KR'),('singapore',103.85,1.35,None),
+    ('bangkok',100.50,13.76,None),('jakarta',106.85,-6.21,None),('manila',120.98,14.60,None),('kuala lumpur',101.69,3.14,None),
+    ('london',-0.13,51.51,'GB'),('bbc',-0.13,51.51,'GB'),('manchester',-2.24,53.48,'GB'),('edinburgh',-3.19,55.95,'GB'),('glasgow',-4.25,55.86,'GB'),
+    ('dublin',-6.26,53.35,'IE'),('paris',2.35,48.86,'FR'),('lyon',4.84,45.76,'FR'),('marseille',5.37,43.30,'FR'),
+    ('berlin',13.40,52.52,'DE'),('munich',11.58,48.14,'DE'),('münchen',11.58,48.14,'DE'),('bayern',11.58,48.14,'DE'),
+    ('hamburg',9.99,53.55,'DE'),('frankfurt',8.68,50.11,'DE'),('köln',6.96,50.94,'DE'),('cologne',6.96,50.94,'DE'),
+    ('amsterdam',4.90,52.37,'NL'),('brussels',4.35,50.85,'BE'),('zurich',8.54,47.37,'CH'),('zürich',8.54,47.37,'CH'),('geneva',6.14,46.20,'CH'),
+    ('vienna',16.37,48.21,'AT'),('wien',16.37,48.21,'AT'),('madrid',-3.70,40.42,'ES'),('barcelona',2.17,41.39,'ES'),
+    ('rome',12.50,41.90,'IT'),('roma',12.50,41.90,'IT'),('milan',9.19,45.46,'IT'),('milano',9.19,45.46,'IT'),
+    ('stockholm',18.07,59.33,'SE'),('oslo',10.75,59.91,'NO'),('copenhagen',12.57,55.68,'DK'),('helsinki',24.94,60.17,'FI'),
+    ('warsaw',21.01,52.23,'PL'),('prague',14.44,50.08,'CZ'),('athens',23.73,37.98,'GR'),('istanbul',28.98,41.01,'TR'),('moscow',37.62,55.76,'RU'),
+    ('new york',-74.01,40.71,'US'),('nyc',-74.01,40.71,'US'),('los angeles',-118.24,34.05,'US'),('san francisco',-122.42,37.77,'US'),('somafm',-122.42,37.77,'US'),
+    ('chicago',-87.63,41.88,'US'),('seattle',-122.33,47.61,'US'),('boston',-71.06,42.36,'US'),('miami',-80.19,25.76,'US'),('austin',-97.74,30.27,'US'),
+    ('toronto',-79.38,43.65,'CA'),('vancouver',-123.12,49.28,'CA'),('montreal',-73.57,45.50,'CA'),
+    ('sao paulo',-46.63,-23.55,'BR'),('são paulo',-46.63,-23.55,'BR'),('rio de janeiro',-43.17,-22.91,'BR'),('buenos aires',-58.38,-34.60,'AR'),
+    ('sydney',151.21,-33.87,'AU'),('melbourne',144.96,-37.81,'AU'),('brisbane',153.03,-27.47,'AU'),('perth',115.86,-31.95,'AU'),
+    ('auckland',174.76,-36.85,'NZ'),('johannesburg',28.05,-26.20,'ZA'),('cape town',18.42,-33.92,'ZA'),('cairo',31.24,30.04,'EG'),('dubai',55.27,25.20,'AE'),
+)
+
+def _hash_unit(text,salt):
+    h=2166136261^salt
+    for ch in text:
+        h=((h^ord(ch))*16777619)&0xFFFFFFFF
+    return (h/0xFFFFFFFF)*2.0-1.0
+
+# Lightweight CJK -> readable ASCII callsign tokens so non-ASCII Chinese/Japanese
+# station names show clearly on the 5x7 ASCII Cardputer LCD instead of "CN RADIO".
+CJK_TOKENS=(
+    ('中央人民广播电台','CNR'),('中国之声','CNR VOICE'),('经济之声','CNR BIZ'),('音乐之声','CNR MUSIC'),
+    ('经典音乐','CLASSIC'),('北京','BEIJING'),('上海','SHANGHAI'),('广州','GUANGZHOU'),('广东','GUANGDONG'),
+    ('深圳','SHENZHEN'),('香港','HK'),('澳门','MACAU'),('台北','TAIPEI'),('臺北','TAIPEI'),
+    ('台湾','TAIWAN'),('臺灣','TAIWAN'),('成都','CHENGDU'),('四川','SICHUAN'),('重庆','CHONGQING'),
+    ('杭州','HANGZHOU'),('浙江','ZHEJIANG'),('南京','NANJING'),('江苏','JIANGSU'),('苏州','SUZHOU'),
+    ('武汉','WUHAN'),('湖北','HUBEI'),('天津','TIANJIN'),('西安','XIAN'),('陕西','SHAANXI'),
+    ('青岛','QINGDAO'),('山东','SHANDONG'),('厦门','XIAMEN'),('福建','FUJIAN'),('长沙','CHANGSHA'),
+    ('湖南','HUNAN'),('沈阳','SHENYANG'),('辽宁','LIAONING'),('哈尔滨','HARBIN'),('黑龙江','HLJ'),
+    ('昆明','KUNMING'),('云南','YUNNAN'),('河南','HENAN'),('安徽','ANHUI'),('河北','HEBEI'),
+    ('东京','TOKYO'),('東京','TOKYO'),('大阪','OSAKA'),('京都','KYOTO'),('北海道','HOKKAIDO'),
+    ('新闻','NEWS'),('音乐','MUSIC'),('交通','TRAFFIC'),('经济','BIZ'),('经典','CLASSIC'),
+    ('文艺','ARTS'),('体育','SPORTS'),('都市','CITY'),('流行','POP'),('爵士','JAZZ'),
+    ('古典','CLASSICAL'),('故事','STORY'),('戏曲','OPERA'),('生活','LIFE'),('综合','MIX'),
+    ('之声','VOICE'),('第一台','R1'),('第二台','R2'),('第三台','R3'),('第四台','R4'),('第五台','R5'),
+    ('ラジオ','RADIO'),('广播','FM'),('电台','FM'),('電台','FM'),('頻道','CH'),('频道','CH'),
+)
+
+def _readable_label(s):
+    raw=(s.get('name') or '').strip()
+    ascii_only=re.sub(r'\s+',' ',''.join(c for c in raw if 32<=ord(c)<127)).strip()
+    has_cjk=any(ord(c)>=0x2E80 for c in raw)
+    letter_count=sum(c.isalpha() for c in ascii_only)
+    if (not has_cjk and sum(c.isalnum() for c in ascii_only)>=4 or letter_count>=4) and ascii_only and ascii_only[0].isalnum() and not ascii_only.lower().startswith(('http','www')):
+        return ascii_only[:24],True
+    # Transliterate common CJK radio words + preserve any ASCII callsign/frequency
+    tokens=[]
+    for src,dst in CJK_TOKENS:
+        if src in raw and dst not in tokens:
+            tokens.append(dst)
+            if len(tokens)>=3:break
+    nums=re.findall(r'(?:FM|AM)?\s*\d+(?:\.\d+)?',ascii_only,flags=re.I)
+    if nums and len(tokens)<3:
+        tok=nums[0].replace(' ','').upper()
+        if tok not in tokens:tokens.append(tok)
+    if tokens:
+        label=' '.join(tokens)[:24]
+        return label,True
+    disp=(s.get('displayName') or '').strip()
+    disp_ascii=re.sub(r'\s+',' ',''.join(c for c in disp if 32<=ord(c)<127)).strip()
+    if len(disp_ascii)>=3:
+        return disp_ascii[:24],False
+    cc=(s.get('countryCode') or 'WORLD')[:2].upper()
+    return f'{cc} RADIO',False
+
+def _load_curated_presets():
+    root=catalog.ROOT
+    out=[];seen=set()
+    cat_path=root/'assets/catalog.json'
+    if cat_path.exists():
+        try:
+            for s in json.loads(cat_path.read_text()).get('stations',[]):
+                if s.get('id') and s['id'] not in seen and s.get('urls'):
+                    seen.add(s['id']);out.append(s)
+        except Exception:pass
+    banks_path=root/'assets/preset-banks.json'
+    if banks_path.exists():
+        try:
+            for b in json.loads(banks_path.read_text()).get('banks',[]):
+                for s in b.get('stations',[]):
+                    if s.get('id') and s['id'] not in seen and s.get('urls'):
+                        seen.add(s['id']);out.append(s)
+        except Exception:pass
+    return out,seen
+
+CURATED_STATIONS,CURATED_IDS=_load_curated_presets()
+
 class Store:
     def __init__(self,data):
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self._geo_index=[]
+        self._rebuild_geo_index()
+    def _rebuild_geo_index(self):
+        stations=list(self.data.get('stations',[]))
+        # When running against the real global catalog, merge our 108 verified presets
+        # into the geo index so major world hubs always showcase reliable, crisp stations.
+        if len(stations)>=100 and CURATED_STATIONS:
+            existing={s.get('id') for s in stations}
+            for ps in CURATED_STATIONS:
+                if ps['id'] not in existing:
+                    stations.append(ps)
+        idx=[]
+        for s in stations:
+            cc=(s.get('countryCode') or '').upper()
+            uid=s.get('id','')
+            if s.get('hasGeo'):
+                lo,la,exact=float(s['longitude']),float(s['latitude']),True
+            else:
+                lo=la=None;exact=False
+                hay=(s.get('name','')+' '+s.get('genre','')).casefold()
+                for kw,clo,cla,req_cc in CITY_HINTS:
+                    if (req_cc is None or req_cc==cc) and kw in hay:
+                        lo=clo+_hash_unit(uid,17)*0.12
+                        la=cla+_hash_unit(uid,53)*0.10
+                        break
+                if lo is None:
+                    base=COUNTRY_COORDS.get(cc)
+                    if not base:continue
+                    clo,cla,spread=base
+                    lo=clo+_hash_unit(uid,101)*spread
+                    la=cla+_hash_unit(uid,211)*spread*0.65
+                lo=((lo+180.0)%360.0)-180.0
+                la=max(-78.0,min(78.0,la))
+            la_r=math.radians(la);lo_r=math.radians(lo)
+            has_https=any(u.startswith('https://') for u in s.get('urls',[]))
+            br=int(s.get('bitrate',0))
+            label,good_label=_readable_label(s)
+            is_curated=uid in CURATED_IDS
+            # Tier -1: verified curated preset; 0: clean 6-22 char label; 1: good label; 2: fallback
+            name_tier=-1 if is_curated else (0 if (good_label and 6<=len(label)<=22) else 1 if good_label else 2)
+            qrank=(name_tier,0 if has_https else 1,0 if exact else 1,0 if 48<=br<=128 else 1,abs(len(label)-14))
+            idx.append((s,lo,la,math.sin(la_r),math.cos(la_r),lo_r,exact,qrank))
+        self._geo_index=idx
+    def mark_bad_url(self,url,ttl=600):
+        with self.lock:
+            self.failed[url]=time.monotonic()+ttl
+    def _is_downranked(self,s,now):
+        urls=s.get('urls',[])
+        return bool(urls) and all(self.failed.get(u,0)>now for u in urls[:2])
+    def device_random(self):
+        now=time.monotonic()
+        with self.lock:
+            geo_index=list(self._geo_index)
+            failed=dict(self.failed)
+        good=[e for e in geo_index if e[7][0]<=0 and e[7][1]==0 and not (e[0].get('urls') and all(failed.get(u,0)>now for u in e[0]['urls'][:2]))]
+        pool=good or geo_index
+        if not pool:return {'station':None}
+        # Weight toward diverse curated & clean global stations
+        curated=[e for e in pool if e[7][0]==-1]
+        if curated and random.random()<0.45:
+            pick=random.choice(curated)
+        else:
+            pick=random.choice(pool)
+        s,lo,la=pick[0],pick[1],pick[2]
+        return {'station':self._compact(s,lo,la,1)}
     def snapshot(self):
         with self.lock:return copy.deepcopy(self.data)
     def station(self,uid):
@@ -36,6 +250,7 @@ class Store:
                 if station['id'] in old:
                     station['urls']=list(dict.fromkeys(station['urls']+old[station['id']]['urls']))[:3]
             self.data=fresh
+            self._rebuild_geo_index()
         return self.snapshot()
     def check_station(self,station):
         ok=False
@@ -50,6 +265,124 @@ class Store:
         with self.lock:
             self.checks[station['id']]={'ok':ok,'expires':time.monotonic()+(900 if ok else 120)}
             self.pending.discard(station['id'])
+    def device_search(self,query='',offset=0,limit=12):
+        q=query.strip().casefold()
+        with self.lock:
+            all_stations=self.data['stations']
+            if q:
+                terms=q.split()
+                matches=[s for s in all_stations if all(
+                    t in (s.get('name','')+' '+s.get('country','')+' '+s.get('countryCode','')+' '+s.get('genre','')).casefold()
+                    for t in terms)]
+            else:
+                matches=list(all_stations)
+            matches.sort(key=lambda s:(
+                not any(u.startswith('https://') for u in s.get('urls',[])),
+                not s.get('hasGeo',False),
+                not (48<=s.get('bitrate',0)<=128),
+                len(s.get('name',''))
+            ))
+            total=len(matches)
+            page=matches[offset:offset+limit]
+            return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
+    def device_region(self,longitude,latitude,offset=0,limit=24,zoom=None):
+        a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a);lo0=math.radians(longitude)
+        now=time.monotonic()
+        with self.lock:
+            geo_index=list(self._geo_index)
+            failed=dict(self.failed)
+        def is_bad(s):
+            urls=s.get('urls',[])
+            return 1 if (urls and all(failed.get(u,0)>now for u in urls[:2])) else 0
+        if zoom is None:
+            scored=[]
+            for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+                dot=sl*sa+cl*ca*math.cos(lr-lo0)
+                scored.append((-dot,s['id'],s,lo,la))
+            scored.sort(key=lambda item:(item[0],item[1]))
+            total=len(scored)
+            page=scored[offset:offset+limit]
+            return {'total':total,'inView':total,'offset':offset,
+                    'stations':[self._compact(s,lo,la,1) for _,_,s,lo,la in page]}
+        z=max(0,min(7,int(zoom)))
+        radius=[39,60,100,160,256,410,656,1050][z]
+        cell_px=[16,14,12,10,9,8,7,6][z]
+        visible=[]
+        for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+            dl=lr-lo0;cd=math.cos(dl);sd=math.sin(dl)
+            cz=cl*cd
+            pz=sl*sa+cz*ca
+            if pz<=0.08:continue
+            px=cl*sd*radius
+            if px<-63 or px>63:continue
+            py=-(sl*ca-cz*sa)*radius
+            if py<-63 or py>63:continue
+            visible.append((px*px+py*py,px,py,(is_bad(s),)+qrank,s,lo,la))
+        in_view=len(visible)
+        if visible:
+            cells={}
+            for dist2,px,py,qrank,s,lo,la in visible:
+                key=(int((px+67)//cell_px),int((py+67)//cell_px))
+                cells.setdefault(key,[]).append((qrank,dist2,s['id'],s,lo,la))
+            for bucket in cells.values():
+                bucket.sort(key=lambda item:(item[0],item[1],item[2]))
+            center_key=min(cells.keys(),key=lambda k:cells[k][0][1])
+            ordered=[]
+            hub_keys=[center_key]+sorted(
+                (k for k in cells if k!=center_key),
+                key=lambda k:(-len(cells[k]),cells[k][0][1])
+            )
+            remaining={}
+            for k in hub_keys:
+                bucket=cells[k]
+                c_count=len(bucket)
+                _,_,_,s,lo,la=bucket[0]
+                ordered.append((s,lo,la,c_count))
+                if c_count>1:
+                    remaining[k]=bucket[1:]
+            if remaining:
+                rem_keys=sorted(remaining.keys(),key=lambda k:remaining[k][0][1])
+                idx_pos=0
+                while remaining:
+                    next_keys=[]
+                    for k in rem_keys:
+                        b=remaining[k]
+                        _,_,_,s,lo,la=b.pop(0)
+                        ordered.append((s,lo,la,1))
+                        if b:next_keys.append(k)
+                        else:del remaining[k]
+                    rem_keys=next_keys
+                    idx_pos+=1
+                    if len(ordered)>=offset+limit+24 and idx_pos>0:break
+            page=ordered[offset:offset+limit]
+            return {'total':in_view,'inView':in_view,'offset':offset,'zoom':z,
+                    'stations':[self._compact(s,lo,la,c) for s,lo,la,c in page]}
+        nearest=[]
+        for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+            dot=sl*sa+cl*ca*math.cos(lr-lo0)
+            nearest.append((-dot,(is_bad(s),)+qrank,s['id'],s,lo,la))
+        nearest.sort(key=lambda item:(item[0],item[1],item[2]))
+        page=nearest[offset:offset+limit]
+        return {'total':len(geo_index),'inView':0,'offset':offset,'zoom':z,
+                'stations':[self._compact(s,lo,la,1) for _,_,_,s,lo,la in page]}
+    @staticmethod
+    def _compact(s,lo=None,la=None,cluster=1):
+        label,_=_readable_label(s)
+        lon_v=float(s.get('longitude',0)) if lo is None else float(lo)
+        lat_v=float(s.get('latitude',0)) if la is None else float(la)
+        has_g=1 if (lo is not None or s.get('hasGeo')) else 0
+        return {
+            'id':s['id'],
+            'n':label,
+            'cc':(s.get('countryCode') or '??')[:2].upper(),
+            'g':(s.get('genre') or 'RADIO')[:12].upper(),
+            'lo':round(lon_v,3),
+            'la':round(lat_v,3),
+            'geo':has_g,
+            'br':int(s.get('bitrate',128)),
+            'c':int(cluster),
+            'u':s.get('urls',[])[:2],
+        }
     def explore(self,query='',offset=0,longitude=0,latitude=0,zoom=None,verify=False):
         with self.lock:
             all_stations=self.data['stations'];now=time.monotonic()
@@ -117,19 +450,24 @@ class Store:
             h=self.health.setdefault(uid,{})
             h.update(state='switching',reason=str(reason)[:180],failures=h.get('failures',0)+1)
 
-def stream(store,station,allow_private=False):
+def stream(store,station,allow_private=False,on_format=None):
     uid=station['id'];last='no routes';received=0
-    routes=store.routes(station);refreshed=False
+    routes=store.routes(station);refreshed=False;codec=None
     for attempt,url in enumerate(routes):
         response=None
         try:
             store.set_health(uid,state='connecting',route=attempt+1,routeCount=len(routes))
             response,parser,prefix,bitrate=catalog.verified_stream(url,10,allow_private)
+            if codec and parser.codec!=codec:
+                raise catalog.SourceError('audio format changed during relay')
+            if not codec:
+                codec=parser.codec
+                if on_format:on_format(codec)
             # Independent read timeout after the slower DNS/TLS/header phase.
             try:response.fp.raw._sock.settimeout(12)
             except AttributeError:pass
             store.promote(uid,url)
-            store.set_health(uid,state='receiving',source=url,bitrate=bitrate,readTimeoutSeconds=12)
+            store.set_health(uid,state='receiving',source=url,bitrate=bitrate,codec=codec,readTimeoutSeconds=12)
             received+=len(prefix);store.set_health(uid,bytes=received)
             yield prefix
             while True:
@@ -154,7 +492,209 @@ def stream(store,station,allow_private=False):
     store.set_health(uid,state='error',reason=last)
     raise catalog.SourceError('all compatible routes failed')
 
-def create_server(address,store,allow_private=False):
+class _FrameAligner:
+    """Buffers trailing incomplete MP3/ADTS frames so upstream drops never emit
+    truncated half-frames before a silent reconnect splices the next frame."""
+    def __init__(self,codec):
+        self.codec=codec
+        self.buf=bytearray()
+    def reset(self):
+        self.buf.clear()
+    def feed(self,data):
+        if not data:return b''
+        self.buf.extend(data)
+        pos=0;n=len(self.buf)
+        parse=catalog.adts_header if self.codec=='AAC' else catalog.mp3_header
+        min_hdr=7 if self.codec=='AAC' else 4
+        out=bytearray()
+        while pos+min_hdr<=n:
+            h=parse(self.buf,pos)
+            if h is None:
+                pos+=1
+                continue
+            flen=h[0]
+            if pos+flen>n:
+                break
+            out.extend(self.buf[pos:pos+flen])
+            pos+=flen
+        if out:
+            del self.buf[:pos]
+            return bytes(out)
+        if pos>0:
+            # Trim confirmed non-sync junk before an incomplete frame or tail
+            del self.buf[:pos]
+        if len(self.buf)>8192:
+            raw=bytes(self.buf);self.buf.clear();return raw
+        return b''
+
+
+class BufferedRelay:
+    """Server-side buffered audio relay for constrained clients (e.g. Cardputer ADV).
+
+    Keeps a large in-memory FIFO (default 512 KiB: ~87 s @ 48 kbps, ~32 s @ 128 kbps)
+    and silently reconnects upstream on clean frame boundaries if the public broadcaster
+    drops, shielding the ESP32-S3 from TLS RAM pressure and cross-border TCP jitter.
+    """
+    def __init__(self,url,allow_private=False,buffer_bytes=512*1024,transcode_kbps=0):
+        self.url=url
+        self.allow_private=allow_private
+        self.buffer_bytes=max(32*1024,int(buffer_bytes))
+        self.transcode_kbps=max(0,int(transcode_kbps))
+        self._lock=threading.Lock()
+        self._cond=threading.Condition(self._lock)
+        self._chunks=collections.deque()
+        self._queued=0
+        self._stop=threading.Event()
+        self._ready=threading.Event()
+        self._done=False
+        self.error=None
+        self.content_type='audio/mpeg'
+        self.bitrate=128
+        self._proc=None
+        self._thread=threading.Thread(target=self._run,daemon=True)
+
+    def start(self,wait_timeout=12.0):
+        self._thread.start()
+        self._ready.wait(wait_timeout)
+        if not self._ready.is_set():
+            self.close()
+            raise catalog.SourceError('relay upstream timed out before audio frames arrived')
+        if self.error and self._queued==0:
+            self.close()
+            raise catalog.SourceError(self.error)
+        return self.content_type,self.bitrate
+
+    def _push(self,data):
+        if not data:return
+        with self._cond:
+            while self._queued>=self.buffer_bytes and not self._stop.is_set():
+                self._cond.wait(timeout=0.1)
+            if self._stop.is_set():return
+            self._chunks.append(data)
+            self._queued+=len(data)
+            self._cond.notify_all()
+
+    def _run_transcode(self):
+        ffmpeg=shutil.which('ffmpeg')
+        if not ffmpeg:return False
+        catalog.public_address(self.url,self.allow_private)
+        cmd=[
+            ffmpeg,'-nostdin','-hide_banner','-loglevel','error',
+            '-reconnect','1','-reconnect_streamed','1','-reconnect_delay_max','4',
+            '-i',self.url,'-vn','-ac','1','-ar','44100',
+            '-c:a','libmp3lame','-b:a',f'{self.transcode_kbps}k','-f','mp3','pipe:1',
+        ]
+        self.content_type='audio/mpeg'
+        self.bitrate=self.transcode_kbps
+        proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        self._proc=proc
+        try:
+            first=proc.stdout.read(4096)
+            if not first:
+                raise catalog.SourceError('ffmpeg relay produced no audio')
+            self._push(first)
+            self._ready.set()
+            while not self._stop.is_set():
+                chunk=proc.stdout.read(4096)
+                if not chunk:break
+                self._push(chunk)
+        finally:
+            try:proc.terminate()
+            except OSError:pass
+            try:proc.wait(timeout=2)
+            except Exception:
+                try:proc.kill()
+                except OSError:pass
+            self._proc=None
+        return True
+
+    def _run(self):
+        try:
+            if self.transcode_kbps and self._run_transcode():
+                return
+            codec=None;aligner=None
+            failures=0;reconnects=0
+            while not self._stop.is_set() and failures<6:
+                response=None
+                t0=time.monotonic()
+                try:
+                    response,parser,prefix,br=catalog.verified_stream(self.url,10,self.allow_private)
+                    if codec and parser.codec!=codec:
+                        raise catalog.SourceError('upstream codec changed during relay reconnect')
+                    if not codec:
+                        codec=parser.codec
+                        aligner=_FrameAligner(codec)
+                        self.content_type='audio/aac' if codec=='AAC' else 'audio/mpeg'
+                        self.bitrate=br or 128
+                        self._ready.set()
+                    else:
+                        aligner.reset()
+                        reconnects+=1
+                        print(f'[relay] upstream reconnected #{reconnects} in {time.monotonic()-t0:.2f}s ({codec} {self.bitrate}k)',flush=True)
+                    try:response.fp.raw._sock.settimeout(12)
+                    except AttributeError:pass
+                    failures=0
+                    aligned=aligner.feed(prefix)
+                    if aligned:self._push(aligned)
+                    last_rx=time.monotonic()
+                    while not self._stop.is_set():
+                        raw=response.read1(4096)
+                        now=time.monotonic()
+                        if now-last_rx>3.0:
+                            print(f'[relay] upstream stall {now-last_rx:.1f}s (queued={self._queued//1024}KiB)',flush=True)
+                        last_rx=now
+                        if not raw:raise catalog.SourceError('upstream closed')
+                        clean=parser.feed(raw)
+                        if clean:
+                            aligned=aligner.feed(clean)
+                            if aligned:self._push(aligned)
+                except Exception as exc:
+                    failures+=1
+                    if not self._ready.is_set():
+                        self.error=str(exc)
+                        break
+                    if not self._stop.is_set():
+                        print(f'[relay] upstream drop ({exc}); reconnecting (attempt {failures}/6, queued={self._queued//1024}KiB)',flush=True)
+                    self._stop.wait(min(0.5*failures,2.0))
+                finally:
+                    if response:
+                        try:response.close()
+                        except Exception:pass
+        except Exception as exc:
+            self.error=str(exc)
+        finally:
+            self._ready.set()
+            with self._cond:
+                self._done=True
+                self._cond.notify_all()
+
+    def iter_chunks(self):
+        while True:
+            with self._cond:
+                while not self._chunks and not self._done and not self._stop.is_set():
+                    self._cond.wait(timeout=0.25)
+                if self._chunks:
+                    chunk=self._chunks.popleft()
+                    self._queued-=len(chunk)
+                    self._cond.notify_all()
+                elif self._done or self._stop.is_set():
+                    return
+                else:
+                    continue
+            yield chunk
+
+    def close(self):
+        self._stop.set()
+        proc=self._proc
+        if proc:
+            try:proc.terminate()
+            except OSError:pass
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
+
+def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0):
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(catalog.ROOT/'simulator'),**kwargs)
         def json(self,data,status=200):
@@ -164,6 +704,56 @@ def create_server(address,store,allow_private=False):
             self.end_headers();self.wfile.write(body)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path=='/api/device/search':
+                try:
+                    q=urllib.parse.parse_qs(path.query)
+                    query=(q.get('q') or [''])[0][:80]
+                    offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
+                    self.json(store.device_search(query,offset,12))
+                except ValueError:self.json({'error':'Invalid query'},400)
+                return
+            if path.path=='/api/device/region':
+                try:
+                    q=urllib.parse.parse_qs(path.query)
+                    lon=float((q.get('lon') or ['0'])[0]);lat=float((q.get('lat') or ['0'])[0])
+                    offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
+                    limit=max(1,min(24,int((q.get('limit') or ['24'])[0])))
+                    zoom=int(q['zoom'][0]) if 'zoom' in q else None
+                    if zoom is not None and not 0<=zoom<=7:raise ValueError()
+                    if not math.isfinite(lon+lat) or not -180<=lon<=180 or not -90<=lat<=90:raise ValueError()
+                    self.json(store.device_region(lon,lat,offset,limit,zoom))
+                except ValueError:self.json({'error':'Invalid coordinates'},400)
+                return
+            if path.path=='/api/device/random':
+                self.json(store.device_random())
+                return
+            if path.path=='/relay':
+                q=urllib.parse.parse_qs(path.query)
+                target=(q.get('url') or [''])[0]
+                if not catalog.valid_url(target):
+                    self.json({'error':'Invalid stream URL'},400);return
+                relay=BufferedRelay(target,allow_private=allow_private,
+                                    buffer_bytes=relay_buffer_kb*1024,
+                                    transcode_kbps=transcode_kbps)
+                try:
+                    content_type,bitrate=relay.start()
+                except Exception as exc:
+                    store.mark_bad_url(target)
+                    self.json({'error':str(exc)[:180]},502);return
+                self.send_response(200)
+                self.send_header('Content-Type',content_type)
+                self.send_header('icy-br',str(bitrate))
+                self.send_header('X-Roamer-Relay','1')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Connection','close')
+                self.end_headers()
+                self.close_connection=True
+                try:
+                    for chunk in relay.iter_chunks():
+                        self.wfile.write(chunk);self.wfile.flush()
+                except (BrokenPipeError,ConnectionResetError,OSError):pass
+                finally:relay.close()
+                return
             if path.path=='/api/explore':
                 try:
                     q=urllib.parse.parse_qs(path.query)
@@ -188,10 +778,14 @@ def create_server(address,store,allow_private=False):
             if path.path.startswith('/stream/'):
                 station=store.station(path.path.rsplit('/',1)[-1])
                 if station is None:self.json({'error':'Unknown station'},404);return
-                generator=stream(store,station,allow_private)
+                content_type='audio/mpeg'
+                def set_format(codec):
+                    nonlocal content_type
+                    content_type='audio/aac' if codec=='AAC' else 'audio/mpeg'
+                generator=stream(store,station,allow_private,set_format)
                 try:first=next(generator)
                 except Exception:self.json({'error':'当前电台的所有兼容线路均连接失败，请重试或换台。'},502);return
-                self.send_response(200);self.send_header('Content-Type','audio/mpeg')
+                self.send_response(200);self.send_header('Content-Type',content_type)
                 self.send_header('Cache-Control','no-store');self.send_header('Connection','close');self.end_headers()
                 self.close_connection=True
                 try:
@@ -204,11 +798,20 @@ def create_server(address,store,allow_private=False):
     return http.server.ThreadingHTTPServer(address,Handler)
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--port',type=int,default=8765);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--bind',default='127.0.0.1',help='Bind address (use 0.0.0.0 for LAN Cardputer relay)')
+    p.add_argument('--port',type=int,default=8765)
+    p.add_argument('--relay-buffer-kb',type=int,default=512,help='In-memory server ring buffer per /relay client (KiB)')
+    p.add_argument('--transcode-kbps',type=int,default=0,help='Optional ffmpeg MP3 transcode bitrate (e.g. 64; 0=passthrough)')
+    p.add_argument('--proxy',default='',help='Optional upstream HTTP/HTTPS proxy URL (e.g. http://192.168.10.2:7890)')
+    a=p.parse_args()
+    if a.proxy:
+        os.environ['HTTP_PROXY']=a.proxy;os.environ['HTTPS_PROXY']=a.proxy
+        os.environ['http_proxy']=a.proxy;os.environ['https_proxy']=a.proxy
     path=catalog.ROOT/'assets/global-catalog.json'
     data=json.loads((path if path.exists() else catalog.ROOT/'assets/catalog.json').read_text())
-    server=create_server(('127.0.0.1',a.port),Store(data))
-    print(f'Pixel Roamer: http://127.0.0.1:{a.port}/index.html',flush=True)
+    server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,transcode_kbps=a.transcode_kbps)
+    print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (relay: /relay?url=... buffer={a.relay_buffer_kb}KiB catalog={len(data["stations"])} stations)',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
     finally:server.server_close()

@@ -7,6 +7,6 @@ int main(){
         assert(controls::lowerLetter(c)==c);
         assert(controls::lowerLetter(char(c-'a'+'A'))==c);
     }
-    for(char c: {';',',','/','.','+','-','0'})assert(controls::lowerLetter(c)==c);
+    for(char c: {';',',','/','.','+','-','[',']','0'})assert(controls::lowerLetter(c)==c);
     puts("PASS controls: lower/uppercase letters, punctuation unchanged");
 }

@@ -1,4 +1,4 @@
-"""Bounded Radio Browser client, MP3 validation, seed generation and source health.
+"""Bounded Radio Browser client, MP3 and ADTS validation, seed generation and source health.
 No audio is saved. Directory health is a hint; real playback checks each route.
 """
 import concurrent.futures
@@ -43,7 +43,8 @@ def ascii_label(s,length=14):
 def normalize(records):
     groups={}
     for s in records:
-        if str(s.get('codec','')).upper()!='MP3' or s.get('hls') or s.get('lastcheckok')!=1:continue
+        codec=str(s.get('codec','')).upper()
+        if codec not in ('MP3','AAC','AAC+') or s.get('hls') or s.get('lastcheckok')!=1:continue
         bitrate=s.get('bitrate')
         if not isinstance(bitrate,(int,float)) or not 32<=bitrate<=192:continue
         name=str(s.get('name','')).strip();uid=str(s.get('stationuuid',''))
@@ -65,7 +66,7 @@ def normalize(records):
         groups[key]={'id':uid,'name':name[:160],'displayName':ascii_label(name) or ascii_label(cc+' RADIO'),
                      'country':country[:80],'countryCode':cc[:2], 'displayCountry':ascii_label(country),
                      'genre':ascii_label(str(s.get('tags','')).split(',')[0]) or 'RADIO',
-                     'codec':'MP3','bitrate':int(bitrate),'hasGeo':bool(geo),
+                     'codec':codec,'bitrate':int(bitrate),'hasGeo':bool(geo),
                      'latitude':la if geo else 0,'longitude':lo if geo else 0,'urls':routes,
                      'homepage':s.get('homepage',''),'directoryCheckedAt':s.get('lastcheckoktime_iso8601','')}
     return list(groups.values())
@@ -85,11 +86,11 @@ def directory(params,mirrors=MIRRORS):
     raise SourceError('directory mirrors unavailable: '+', '.join(failures))
 
 def fetch_catalog(limit=12):
-    global_records,host=directory({'codec':'MP3','hidebroken':'true','has_geo_info':'true','bitrateMax':192,'limit':100,'order':'clickcount','reverse':'true'})
+    global_records,host=directory({'hidebroken':'true','has_geo_info':'true','bitrateMax':192,'limit':100,'order':'clickcount','reverse':'true'})
     # Keep the user's original station in the catalogue even if coordinates are unknown.
-    try:original,_=directory({'name':'AutoLife Radio Azerbaijan','nameExact':'true','codec':'MP3','hidebroken':'true','limit':5})
+    try:original,_=directory({'name':'AutoLife Radio Azerbaijan','nameExact':'true','hidebroken':'true','limit':5})
     except SourceError:original=[]
-    try:soma,_=directory({'name':'Groove Salad','codec':'MP3','hidebroken':'true','bitrateMax':192,'limit':20})
+    try:soma,_=directory({'name':'Groove Salad','hidebroken':'true','bitrateMax':192,'limit':20})
     except SourceError:soma=[]
     stations=normalize(original+soma+global_records)
     for station in stations:
@@ -102,11 +103,11 @@ def fetch_catalog(limit=12):
         if countries.get(cc,0)>=2:continue
         selected.append(station);countries[cc]=countries.get(cc,0)+1
         if len(selected)>=min(limit,MAX_STATIONS):break
-    if not selected:raise SourceError('no compatible MP3 stations')
+    if not selected:raise SourceError('no compatible MP3 or AAC stations')
     return {'version':3,'fetchedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'provider':'Radio Browser','mirror':host,'stations':selected}
 
 def refreshed_routes(station):
-    records,_=directory({'name':station['name'],'nameExact':'true','countrycode':station['countryCode'],'codec':'MP3','hidebroken':'true','bitrateMax':192,'limit':8})
+    records,_=directory({'name':station['name'],'nameExact':'true','countrycode':station['countryCode'],'hidebroken':'true','bitrateMax':192,'limit':8})
     variants=normalize(records)
     urls=[]
     for item in variants:
@@ -139,11 +140,11 @@ def open_stream(url,timeout=10,allow_private=False):
     public_address(url,allow_private)
     redirect=SafeRedirect(lambda u:public_address(u,allow_private));redirect.max_redirections=3;redirect.max_repeats=1
     opener=urllib.request.build_opener(redirect,urllib.request.HTTPSHandler(context=TLS))
-    req=urllib.request.Request(url,headers={'User-Agent':'PixelRoamer/0.3','Icy-MetaData':'0','Accept':'audio/mpeg, application/octet-stream'})
+    req=urllib.request.Request(url,headers={'User-Agent':'PixelRoamer/0.3','Icy-MetaData':'0','Accept':'audio/mpeg, audio/aac, audio/aacp, application/octet-stream'})
     response=opener.open(req,timeout=timeout)
     content=response.headers.get_content_type()
-    if response.status!=200 or content not in ('audio/mpeg','audio/mp3','application/octet-stream'):
-        response.close();raise SourceError('not an MP3 stream')
+    if response.status!=200 or content not in ('audio/mpeg','audio/mp3','audio/aac','audio/aacp','application/octet-stream'):
+        response.close();raise SourceError('unsupported audio content type')
     return response
 
 class IcyFilter:
@@ -181,28 +182,58 @@ def mp3_sync(data):
             if b and c and a[2:]==b[2:]==c[2:]:return p,a[1]
     return None
 
+ADTS_RATES=(96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000)
+
+def adts_header(data,p):
+    # Keep the same LC, channel, rate, frame-size and raw-block limits as firmware.
+    if p+7>len(data):return None
+    if data[p]!=255 or data[p+1]&0xf6!=0xf0 or data[p+2]>>6!=1 or data[p+6]&3:return None
+    index=(data[p+2]>>2)&15
+    channels=((data[p+2]&1)<<2)|(data[p+3]>>6)
+    length=((data[p+3]&3)<<11)|(data[p+4]<<3)|(data[p+5]>>5)
+    header=7 if data[p+1]&1 else 9
+    if not 3<=index<len(ADTS_RATES) or not 1<=channels<=2 or not header<=length<=1600:return None
+    return length,ADTS_RATES[index],channels
+
+def adts_sync(data):
+    for p in range(max(0,len(data)-6)):
+        if data[p]!=255:continue
+        a=adts_header(data,p)
+        if a:
+            b=adts_header(data,p+a[0])
+            c=adts_header(data,p+a[0]+b[0]) if b else None
+            if b and c and a[1:]==b[1:]==c[1:]:
+                return p,max(32,(a[0]+b[0]+c[0])*8*a[1]//3072000)
+    return None
+
 def verified_stream(url,timeout=10,allow_private=False):
     response=open_stream(url,timeout,allow_private)
     try:
         parser=IcyFilter(int(response.headers.get('icy-metaint','0')))
+        content=response.headers.get_content_type()
+        formats=(('AAC',adts_sync),) if content in ('audio/aac','audio/aacp') else (('MP3',mp3_sync),)
+        if content=='application/octet-stream':formats+=(('AAC',adts_sync),)
         prefix=bytearray();total=0
         while total<65536:
-            raw=response.read1(2048)
-            if not raw:raise SourceError('stream ended before MP3 validation')
+            raw=response.read1(min(2048,65536-total))
+            if not raw:raise SourceError('stream ended before audio validation')
             clean=parser.feed(raw);total+=len(clean);prefix.extend(clean)
             if len(prefix)>8192:del prefix[:-8192]
-            valid=mp3_sync(prefix)
-            if valid:return response,parser,bytes(prefix[valid[0]:]),valid[1]
-        raise SourceError('no valid MP3 frames in first 64 KiB')
+            for codec,sync in formats:
+                valid=sync(prefix)
+                if valid:
+                    parser.codec=codec
+                    return response,parser,bytes(prefix[valid[0]:]),valid[1]
+        raise SourceError('no valid MP3 or ADTS frames in first 64 KiB')
     except Exception:
         response.close();raise
 
 def probe(url,allow_private=False):
     started=time.monotonic()
     try:
-        response,_,prefix,bitrate=verified_stream(url,8,allow_private)
+        response,parser,prefix,bitrate=verified_stream(url,8,allow_private)
         final=response.url;response.close()
-        return {'ok':True,'url':url,'finalUrl':final,'bitrate':bitrate,'seconds':round(time.monotonic()-started,3),'audioBytes':len(prefix)}
+        return {'ok':True,'url':url,'finalUrl':final,'bitrate':bitrate,'codec':parser.codec,'seconds':round(time.monotonic()-started,3),'audioBytes':len(prefix)}
     except Exception as exc:return {'ok':False,'url':url,'reason':str(exc)[:180],'seconds':round(time.monotonic()-started,3)}
 
 def write_catalog(data):

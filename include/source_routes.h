@@ -14,6 +14,20 @@ inline bool validStreamUrl(const char* url) {
     if(end-url>=5&&!strncmp(end-5,".m3u8",5))return false;
     return true;
 }
+inline bool isHttps(const char* url){return !strncmp(url,"https://",8);}
+
+inline int checkStreamRedirect(const char* url,bool& usedHttps) {
+    if(!validStreamUrl(url))return -7;
+    bool https=isHttps(url);
+    if(usedHttps&&!https)return -8;
+    usedHttps|=https;
+    return 0;
+}
+
+inline constexpr bool shouldResolveStation(unsigned attempt,unsigned initialRouteCount,bool alreadyResolved){
+    return !alreadyResolved&&attempt>=initialRouteCount;
+}
+
 struct SourceRoutes {
     char urls[3][384]={};unsigned hints[3]={};unsigned count=0;
     bool add(const char* url,unsigned hint=0) {

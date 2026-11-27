@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <vector>
 int main(int argc,char** argv){
+    for(unsigned count=0;count<=5;++count){
+        for(unsigned attempt=0;attempt<8;++attempt){
+            assert(radio::shouldResolveStation(attempt,count,false)==(attempt>=count));
+            assert(!radio::shouldResolveStation(attempt,count,true));
+        }
+    }
+    puts("PASS lazy directory resolution after known and ECO routes");
     assert(argc==2);
     radio::SourceRoutes r;
     assert(!r.add("file:///tmp/test"));assert(!r.add("https://host/list.m3u"));assert(!r.add("https://host/list.pls?x=1"));

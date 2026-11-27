@@ -23,11 +23,13 @@ public:
     explicit Mp3Probe(bool allowAac=false):allowAac_(allowAac){}
     bool aac()const{return aac_;}
     void reset(){used_=total_=start_=0;bitrate_=0;aac_=false;}
-    // 1=valid MP3, 0=need more bytes, -1=rejected after bounded inspection.
-    int feed(const uint8_t* data,size_t count) {
+    // 1=verified, 0=need more bytes, -1=rejected after bounded inspection.
+    // On success, bytes after consumed still belong to the stream.
+    int feed(const uint8_t* data,size_t count,size_t& consumed) {
+        consumed=0;
         if(total_>=65536)return -1;
         if(count>65536-total_)count=65536-total_;
-        total_+=count;
+        consumed=count;total_+=count;
         if(count>=sizeof(data_)){data+=count-sizeof(data_);count=sizeof(data_);used_=0;}
         if(used_+count>sizeof(data_)) {
             size_t discard=used_+count-sizeof(data_);memmove(data_,data_+discard,used_-discard);used_-=discard;
@@ -51,6 +53,9 @@ public:
             }
         }
         return total_>=65536?-1:0;
+    }
+    int feed(const uint8_t* data,size_t count) {
+        size_t consumed;return feed(data,count,consumed);
     }
     const uint8_t* data()const{return data_+start_;}
     size_t size()const{return used_-start_;}

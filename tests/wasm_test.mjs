@@ -1,7 +1,10 @@
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
+const bytes=readFileSync(new URL("../simulator/roamer.wasm",import.meta.url));
+const index=readFileSync(new URL("../simulator/index.html",import.meta.url),'utf8');
+assert.deepEqual(Buffer.from(index.match(/id="wasm-data"[^>]*>([^<]+)/)[1],'base64'),bytes);
 const {instance}=await WebAssembly.instantiate(
-  readFileSync(new URL("../simulator/roamer.wasm",import.meta.url)),
+  bytes,
   {env:{sinf:Math.sin,cosf:Math.cos,sqrtf:Math.sqrt,fmodf:(a,b)=>a%b,atan2f:Math.atan2}}
 );
 const c=instance.exports;
@@ -34,3 +37,22 @@ c.roamer_zoom(-100);
 const dense=hash();c.roamer_density_set(-1,99);c.roamer_density_set(648,99);assert.equal(hash(),dense);
 for(let i=0;i<648;i++)c.roamer_density_set(i,0);assert.notEqual(hash(),dense);
 console.log('PASS bounded density grid, invalid cell guard, all zoom levels');
+
+for(const name of ['volume','audio_codec','network_status','directory_notice','pixel_at','dirty_x'])
+  assert.equal(typeof c['roamer_'+name],'function',name);
+const snapshot=()=>Array.from(new Uint8Array(c.memory.buffer,c.roamer_pixels(),32400));
+c.roamer_init();c.roamer_render();assert.equal(c.roamer_dirty_x(),0);
+const original=snapshot();
+c.roamer_volume(80,1);c.roamer_audio_codec(1);c.roamer_network_status(1);c.roamer_directory_notice(4);
+c.roamer_render();assert.equal(c.roamer_dirty_x(),135);
+const partial=snapshot();
+assert.notDeepEqual(partial,original);
+for(let i=0;i<partial.length;i++){
+  assert.equal(partial[i],c.roamer_pixel_at(i));
+  if(i%240<135)assert.equal(partial[i],original[i]);
+}
+c.roamer_orbit(360,0);c.roamer_render();assert.equal(c.roamer_dirty_x(),0);
+assert.deepEqual(snapshot(),partial);
+c.roamer_input(15);c.roamer_render();assert.equal(c.roamer_dirty_x(),0);
+c.roamer_input(15);c.roamer_render();assert.deepEqual(snapshot(),partial);
+console.log('PASS offline WASM embedding, six new exports, partial render and help recovery');

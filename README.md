@@ -143,9 +143,9 @@ Launcher 安装包：`../PixelRoamer-v0.11-Cardputer-Adv.bin`（仅 app 镜像�
 
 浏览器可搜索电台名、国家和类型；停止播放后旋转地球会在操作结束 450ms 后加载附近电台，按球面距离排序，每页 24 台，可继续翻页。没有坐标的电台仍可搜索和播放，但不会被虚构到地图上。星空展示当前页，属于艺术布局，不代表天文位置。目录的健康标记不等于每条源已经实际试听。
 
-固件通过 **B** 查询当前视线附近国家的电台，**V** 加载该国下一页，每次最多 12 条。国家选择依据目录中有坐标的代表电台近似，边境可能选中邻国；不是精确地图行政区判定。设备直接连接 Radio Browser，不依赖电脑代理。密度图是随固件生成的快照，在线查询结果可能随时间变化。
+停止播放后，按 **B** 查询准星附近国家的电台。结果按流行度排序，每页最多 12 台。**V** 加载下一页，**Shift+V** 返回上一页，最多可回退八页。国家由地理参考点估算，边境附近可能选中邻国。查询失败或结果为空时保留当前页。
 
-为避免目录 TLS 请求挤占音频资源，目录查询仅允许在停止播放后进行；失败或空页保留旧页。设备暂未实现文字搜索、上一页键和跨页收藏列表；收藏按 UUID 保留，重新访问页面时恢复。重启回到内置种子目录。
+**F** 添加或移除收藏，设备最多保存 12 台。**K** 从内置目录打开收藏，或从收藏及在线目录返回内置目录。重启时会恢复上次选中的内置电台或收藏电台。
 
 ## 电脑预览
 
@@ -155,7 +155,7 @@ python3 tools/preview_server.py --port 8767
 
 打开 <http://127.0.0.1:8767/index.html>。选择电台后按播放或 Space。服务只监听本机；音频在内存中转发，不保存录音。直开 `simulator/index.html` 只使用 12 台种子缓存，全球分页需要本地服务。`template.html` 是构建模板。
 
-真实 MP3 链路会检查连续音频帧、尝试同台备用源，并在失效后查询最新地址。浏览器使用自身音频缓冲，不模拟 ESP32 的实时任务和 I2S。
+试听链路会检查连续 MP3 或 ADTS AAC 帧，尝试同台备用源，并在线路失效后查询最新地址。浏览器使用自身音频缓冲，不模拟 ESP32 的实时任务和 I2S。
 
 ## 设备
 
@@ -176,25 +176,24 @@ python3 -m venv .venv
 | 视线中心锁定 | Enter | Enter |
 | 切换地球 / 星空 | G | G |
 | 收藏 | F | F |
+| 查看收藏 | 仅看收藏按钮 | K |
+| 音量 / 静音 | `[ ]` / M | `[ ]` / M |
 | 缩放 | 滚轮 / + / − | = / − |
 | 播放 / 停止 | Space | Space |
 | Wi-Fi 设置 | 使用电脑网络 | W |
 | 音频诊断 | 浏览器播放栏 | D |
 | 区域目录 | 自动加载 / 探索按钮 | 停止播放后 B |
-| 下一页 | 下一页按钮 | 停止播放后 V |
+| 上一页 / 下一页 | 翻页按钮 | 停止播放后 Shift+V / V |
 
 ## 目录和验证
 
-全球快照 `assets/global-catalog.json` 来自 Radio Browser；筛选 MP3、32–192 kbps、非 HLS、目录健康源。可运行 `python3 tools/large_catalog.py` 更新，再运行 `python3 tools/build_density.py` 更新固件密度图。下载分批进行，失败保留断点；目录更新不批量请求音频流。
+全球快照 `assets/global-catalog.json` 来自 Radio Browser；当前快照为 MP3。刷新时筛选 MP3 或 AAC、32–192 kbps、非 HLS、目录健康源。可运行 `python3 tools/large_catalog.py` 更新，再运行 `python3 tools/build_density.py` 更新固件密度图。下载分批进行，失败保留断点；目录更新不批量请求音频流。
 
 ```sh
 WASI_SDK_PATH=/path/to/wasi-sdk python3 tools/build_preview.py
-python3 tests/catalog_test.py
-python3 tests/explore_test.py
-node tests/player_test.mjs
-node tests/wasm_test.mjs
-c++ -std=c++17 -Iinclude src/roamer.cpp src/station_catalog.cpp tests/core_test.cpp -o /tmp/roamer-test
-/tmp/roamer-test
+python3 tools/run_tests.py --ubsan
 ```
+
+运行主机测试需要 PlatformIO 的 M5GFX 依赖，或将 `M5GFX_SRC` 指向 M5GFX 的 `src` 目录。JavaScript 测试使用 Node.js。
 
 音频实现与抖动模型见 [AUDIO.md](AUDIO.md)，源验证见 [STATIONS.md](STATIONS.md)，本版范围和结果见 [BUILD-REPORT.md](BUILD-REPORT.md)。依赖与地图署名见 [THIRD_PARTY.md](THIRD_PARTY.md)。

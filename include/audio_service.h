@@ -15,12 +15,26 @@ struct Stats {
     unsigned toneStage; // 0=none, 1=queued, 2=running, 3=finished, 4=failed
     bool labStream;
     bool aac;
+    bool idle;
+    bool relayActive;
+    unsigned playoutPermille;
+    uint32_t bufferCapacity;
+    uint32_t sdBuffered;
+    bool sdActive;
 };
 bool begin();
 bool play(const char* url,unsigned bitrateHint=128);
 bool playStation(unsigned index);
 void stop();
+void setVolume(uint8_t step);
+void setMuted(bool muted);
+uint8_t volume();
+bool muted();
 void setEconomy(bool enabled);
+void setRelay(const char* baseUrl,bool enabled);
+bool relayConfigured();
+bool relayEnabled();
+const char* relayUrl();
 bool testTone();
 bool testStream(const char* url);
 Stats stats();
