@@ -89,7 +89,7 @@ extern Station activeStations[favorites::capacity];
 extern unsigned activeCount;
 namespace {
 struct StationText {
-    char id[37],name[64],country[16],label[15],genre[15],urls[2][384];
+    char id[37],name[64],country[16],label[28],genre[15],urls[2][384];
 };
 StationText activeText[favorites::capacity];
 char lastCountry[3]="";
@@ -187,7 +187,7 @@ bool explore(float longitude,float latitude,DirectoryPage page){
                 memcpy(text.name,name,length);text.name[length]=0;
                 strcpy(text.country,strlen(code)==2?code:"??");
                 unsigned used=0;
-                for(const unsigned char* p=(const unsigned char*)name;*p&&used<14;p++)
+                for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
                     if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
                 text.label[used]=0;
                 if(!used)snprintf(text.label,sizeof(text.label),"%s RADIO",country);
@@ -218,5 +218,109 @@ bool explore(float longitude,float latitude,DirectoryPage page){
     }
     if(continuing&&page==DirectoryPage::Next)nextOffset=offset+consumed;
     return false; // Keep the prior page, including when the next page is empty.
+}
+
+namespace {
+bool loadCompactRelayCatalog(const char* url,unsigned& totalOut) {
+    totalOut=0;
+    esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=2500;
+    cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
+    auto client=esp_http_client_init(&cfg);if(!client)return false;
+    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.20");
+    unsigned n=0;
+    if(esp_http_client_open(client,0)==ESP_OK&&esp_http_client_fetch_headers(client)>=0&&esp_http_client_get_status_code(client)==200){
+        DynamicJsonDocument doc(10240);
+        radio::BoundedHttpStream stream(client);
+        auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
+        if(!err&&doc.is<JsonObject>()&&doc["stations"].is<JsonArray>()){
+            totalOut=doc["total"]|0u;
+            for(auto item:doc["stations"].as<JsonArray>()){
+                if(n>=favorites::capacity)break;
+                const char* id=item["id"]|"";
+                if(!favorites::validId(id))continue;
+                unsigned br=item["br"]|128u;
+                if(br<32||br>320)br=128;
+                auto& text=activeText[n];
+                Station candidate={};
+                if(item["u"].is<JsonArray>()){
+                    for(auto u:item["u"].as<JsonArray>()){
+                        if(candidate.routeCount>=2)break;
+                        const char* route=u|"";
+                        if(!radio::validStreamUrl(route))continue;
+                        if(candidate.routeCount&&!strcmp(route,text.urls[0]))continue;
+                        strcpy(text.urls[candidate.routeCount],route);
+                        candidate.urls[candidate.routeCount]=text.urls[candidate.routeCount];
+                        candidate.routeCount++;
+                    }
+                }
+                if(!candidate.routeCount)continue;
+                strcpy(text.id,id);
+                const char* name=item["n"]|"RADIO";
+                size_t nlen=strnlen(name,sizeof(text.name)-1);
+                memcpy(text.name,name,nlen);text.name[nlen]=0;
+                unsigned used=0;
+                for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
+                    if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
+                text.label[used]=0;
+                if(!used)strcpy(text.label,"RADIO");
+                const char* cc=item["cc"]|"??";
+                strcpy(text.country,strlen(cc)==2?cc:"??");
+                copyTag(text.genre,item["g"]|"RADIO");
+                candidate.id=text.id;candidate.name=text.name;candidate.displayName=text.label;
+                candidate.country=text.country;candidate.genre=text.genre;candidate.bitrate=br;
+                candidate.lon=item["lo"]|0.f;candidate.lat=item["la"]|0.f;
+                candidate.hasGeo=(item["geo"]|0)!=0&&favorites::validGeo(candidate.lon,candidate.lat);
+                activeStations[n++]=candidate;
+            }
+        }
+    }
+    esp_http_client_close(client);esp_http_client_cleanup(client);
+    if(n){activeCount=n;return true;}
+    return false;
+}
+unsigned relayRegionOffset=0;
+float relayRegionLon=0,relayRegionLat=0;
+}
+
+bool exploreRelay(const char* relayBase,float longitude,float latitude,DirectoryPage page) {
+    if(!relayBase||!*relayBase)return false;
+    if(page==DirectoryPage::Previous){
+        if(relayRegionOffset<12)return false;
+        relayRegionOffset-=12;
+    } else if(page==DirectoryPage::Next){
+        relayRegionOffset+=12;
+    } else {
+        relayRegionOffset=0;relayRegionLon=longitude;relayRegionLat=latitude;
+    }
+    size_t blen=strlen(relayBase);
+    while(blen>0&&relayBase[blen-1]=='/')blen--;
+    char url[256];
+    snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&offset=%u",
+             int(blen),relayBase,relayRegionLon,relayRegionLat,relayRegionOffset);
+    unsigned total=0;
+    if(loadCompactRelayCatalog(url,total))return true;
+    if(page==DirectoryPage::Next&&relayRegionOffset>=12)relayRegionOffset-=12;
+    return false;
+}
+
+bool searchRelay(const char* relayBase,const char* query,unsigned offset,unsigned& totalOut) {
+    totalOut=0;
+    if(!relayBase||!*relayBase)return false;
+    size_t blen=strlen(relayBase);
+    while(blen>0&&relayBase[blen-1]=='/')blen--;
+    char encoded[180]={};size_t pos=0;
+    static const char hex[]="0123456789ABCDEF";
+    for(const unsigned char* p=(const unsigned char*)(query?query:"");*p&&pos+4<sizeof(encoded);p++){
+        unsigned char c=*p;
+        if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'){
+            encoded[pos++]=char(c);
+        } else {
+            encoded[pos++]='%';encoded[pos++]=hex[c>>4];encoded[pos++]=hex[c&15];
+        }
+    }
+    encoded[pos]=0;
+    char url[320];
+    snprintf(url,sizeof(url),"%.*s/api/device/search?q=%s&offset=%u",int(blen),relayBase,encoded,offset);
+    return loadCompactRelayCatalog(url,totalOut);
 }
 }

@@ -91,6 +91,8 @@ def main():
                     extra += ['-DROAMER_PACKED_FRAMEBUFFER=1']
                 if test.stem in ('core_test', 'framebuffer_parity_test', 'display_color_test'):
                     sources += CORE
+                if test.stem == 'preset_banks_test':
+                    sources += ['src/station_catalog.cpp']
                 if test.stem == 'display_color_test':
                     extra += ['-isystem', str(find_m5gfx())]
                 if test.stem == 'source_routes_test':

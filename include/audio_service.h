@@ -34,6 +34,7 @@ void setEconomy(bool enabled);
 void setRelay(const char* baseUrl,bool enabled);
 bool relayConfigured();
 bool relayEnabled();
+const char* relayUrl();
 bool testTone();
 bool testStream(const char* url);
 Stats stats();

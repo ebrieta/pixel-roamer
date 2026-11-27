@@ -740,7 +740,7 @@ bool begin() {
         commands=jobs=nullptr;state=State::Error;errorCode=-15;return false;
     }
     if(xTaskCreatePinnedToCore(networkTask,"radio-net",10240,nullptr,2,&networkHandle,0)!=pdPASS||
-       xTaskCreatePinnedToCore(storageTask,"radio-sd",4096,nullptr,1,&storageHandle,0)!=pdPASS||
+       xTaskCreatePinnedToCore(storageTask,"radio-sd",4096,nullptr,2,&storageHandle,0)!=pdPASS||
        xTaskCreatePinnedToCore(decoderTask,"radio-mp3",8192,nullptr,3,&decoderHandle,1)!=pdPASS) {
         if(networkHandle)vTaskDelete(networkHandle);
         if(storageHandle)vTaskDelete(storageHandle);
@@ -779,6 +779,7 @@ void setRelay(const char* baseUrl,bool enabled) {
 }
 bool relayConfigured(){return relayBaseUrl[0]!=0;}
 bool relayEnabled(){return relayMode.load()&&relayBaseUrl[0]!=0;}
+const char* relayUrl(){return relayBaseUrl;}
 bool testTone(){
     if(!initialized)return false;
     Command cmd={};cmd.test=true;

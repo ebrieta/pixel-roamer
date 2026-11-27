@@ -6,6 +6,7 @@ import collections
 import copy
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -53,6 +54,53 @@ class Store:
         with self.lock:
             self.checks[station['id']]={'ok':ok,'expires':time.monotonic()+(900 if ok else 120)}
             self.pending.discard(station['id'])
+    def device_search(self,query='',offset=0,limit=12):
+        q=query.strip().casefold()
+        with self.lock:
+            all_stations=self.data['stations']
+            if q:
+                terms=q.split()
+                matches=[s for s in all_stations if all(
+                    t in (s.get('name','')+' '+s.get('country','')+' '+s.get('countryCode','')+' '+s.get('genre','')).casefold()
+                    for t in terms)]
+            else:
+                matches=list(all_stations)
+            matches.sort(key=lambda s:(
+                not any(u.startswith('https://') for u in s.get('urls',[])),
+                not s.get('hasGeo',False),
+                not (48<=s.get('bitrate',0)<=128),
+                len(s.get('name',''))
+            ))
+            total=len(matches)
+            page=matches[offset:offset+limit]
+            return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
+    def device_region(self,longitude,latitude,offset=0,limit=12):
+        a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a)
+        def score(s):
+            c,d=math.radians(s['latitude']),math.radians(s['longitude']-longitude)
+            return math.sin(c)*sa+math.cos(c)*ca*math.cos(d)
+        with self.lock:
+            matches=[s for s in self.data['stations'] if s.get('hasGeo')]
+            matches.sort(key=lambda s:(-score(s),s['id']))
+            total=len(matches)
+            page=matches[offset:offset+limit]
+            return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
+    @staticmethod
+    def _compact(s):
+        raw=(s.get('name') or '').strip()
+        ascii_name=''.join(c for c in raw if 32<=ord(c)<127).strip()
+        label=(ascii_name if len(ascii_name)>=3 else (s.get('displayName') or raw or 'RADIO'))[:27]
+        return {
+            'id':s['id'],
+            'n':label,
+            'cc':(s.get('countryCode') or '??')[:2].upper(),
+            'g':(s.get('genre') or 'RADIO')[:14].upper(),
+            'lo':round(float(s.get('longitude',0)),4),
+            'la':round(float(s.get('latitude',0)),4),
+            'geo':1 if s.get('hasGeo') else 0,
+            'br':int(s.get('bitrate',128)),
+            'u':s.get('urls',[])[:2],
+        }
     def explore(self,query='',offset=0,longitude=0,latitude=0,zoom=None,verify=False):
         with self.lock:
             all_stations=self.data['stations'];now=time.monotonic()
@@ -162,12 +210,48 @@ def stream(store,station,allow_private=False,on_format=None):
     store.set_health(uid,state='error',reason=last)
     raise catalog.SourceError('all compatible routes failed')
 
+class _FrameAligner:
+    """Buffers trailing incomplete MP3/ADTS frames so upstream drops never emit
+    truncated half-frames before a silent reconnect splices the next frame."""
+    def __init__(self,codec):
+        self.codec=codec
+        self.buf=bytearray()
+    def reset(self):
+        self.buf.clear()
+    def feed(self,data):
+        if not data:return b''
+        self.buf.extend(data)
+        pos=0;n=len(self.buf)
+        parse=catalog.adts_header if self.codec=='AAC' else catalog.mp3_header
+        min_hdr=7 if self.codec=='AAC' else 4
+        out=bytearray()
+        while pos+min_hdr<=n:
+            h=parse(self.buf,pos)
+            if h is None:
+                pos+=1
+                continue
+            flen=h[0]
+            if pos+flen>n:
+                break
+            out.extend(self.buf[pos:pos+flen])
+            pos+=flen
+        if out:
+            del self.buf[:pos]
+            return bytes(out)
+        if pos>0:
+            # Trim confirmed non-sync junk before an incomplete frame or tail
+            del self.buf[:pos]
+        if len(self.buf)>8192:
+            raw=bytes(self.buf);self.buf.clear();return raw
+        return b''
+
+
 class BufferedRelay:
     """Server-side buffered audio relay for constrained clients (e.g. Cardputer ADV).
 
     Keeps a large in-memory FIFO (default 512 KiB: ~87 s @ 48 kbps, ~32 s @ 128 kbps)
-    and silently reconnects upstream if the public broadcaster drops, shielding the
-    ESP32-S3 from TLS RAM pressure and cross-border TCP jitter.
+    and silently reconnects upstream on clean frame boundaries if the public broadcaster
+    drops, shielding the ESP32-S3 from TLS RAM pressure and cross-border TCP jitter.
     """
     def __init__(self,url,allow_private=False,buffer_bytes=512*1024,transcode_kbps=0):
         self.url=url
@@ -246,33 +330,49 @@ class BufferedRelay:
         try:
             if self.transcode_kbps and self._run_transcode():
                 return
-            codec=None
-            failures=0
+            codec=None;aligner=None
+            failures=0;reconnects=0
             while not self._stop.is_set() and failures<6:
                 response=None
+                t0=time.monotonic()
                 try:
                     response,parser,prefix,br=catalog.verified_stream(self.url,10,self.allow_private)
                     if codec and parser.codec!=codec:
                         raise catalog.SourceError('upstream codec changed during relay reconnect')
                     if not codec:
                         codec=parser.codec
+                        aligner=_FrameAligner(codec)
                         self.content_type='audio/aac' if codec=='AAC' else 'audio/mpeg'
                         self.bitrate=br or 128
                         self._ready.set()
+                    else:
+                        aligner.reset()
+                        reconnects+=1
+                        print(f'[relay] upstream reconnected #{reconnects} in {time.monotonic()-t0:.2f}s ({codec} {self.bitrate}k)',flush=True)
                     try:response.fp.raw._sock.settimeout(12)
                     except AttributeError:pass
                     failures=0
-                    self._push(prefix)
+                    aligned=aligner.feed(prefix)
+                    if aligned:self._push(aligned)
+                    last_rx=time.monotonic()
                     while not self._stop.is_set():
                         raw=response.read1(4096)
+                        now=time.monotonic()
+                        if now-last_rx>3.0:
+                            print(f'[relay] upstream stall {now-last_rx:.1f}s (queued={self._queued//1024}KiB)',flush=True)
+                        last_rx=now
                         if not raw:raise catalog.SourceError('upstream closed')
                         clean=parser.feed(raw)
-                        if clean:self._push(clean)
+                        if clean:
+                            aligned=aligner.feed(clean)
+                            if aligned:self._push(aligned)
                 except Exception as exc:
                     failures+=1
                     if not self._ready.is_set():
                         self.error=str(exc)
                         break
+                    if not self._stop.is_set():
+                        print(f'[relay] upstream drop ({exc}); reconnecting (attempt {failures}/6, queued={self._queued//1024}KiB)',flush=True)
                     self._stop.wait(min(0.5*failures,2.0))
                 finally:
                     if response:
@@ -322,6 +422,23 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             self.end_headers();self.wfile.write(body)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path=='/api/device/search':
+                try:
+                    q=urllib.parse.parse_qs(path.query)
+                    query=(q.get('q') or [''])[0][:80]
+                    offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
+                    self.json(store.device_search(query,offset,12))
+                except ValueError:self.json({'error':'Invalid query'},400)
+                return
+            if path.path=='/api/device/region':
+                try:
+                    q=urllib.parse.parse_qs(path.query)
+                    lon=float((q.get('lon') or ['0'])[0]);lat=float((q.get('lat') or ['0'])[0])
+                    offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
+                    if not math.isfinite(lon+lat) or not -180<=lon<=180 or not -90<=lat<=90:raise ValueError()
+                    self.json(store.device_region(lon,lat,offset,12))
+                except ValueError:self.json({'error':'Invalid coordinates'},400)
+                return
             if path.path=='/relay':
                 q=urllib.parse.parse_qs(path.query)
                 target=(q.get('url') or [''])[0]
@@ -397,11 +514,15 @@ if __name__=='__main__':
     p.add_argument('--port',type=int,default=8765)
     p.add_argument('--relay-buffer-kb',type=int,default=512,help='In-memory server ring buffer per /relay client (KiB)')
     p.add_argument('--transcode-kbps',type=int,default=0,help='Optional ffmpeg MP3 transcode bitrate (e.g. 64; 0=passthrough)')
+    p.add_argument('--proxy',default='',help='Optional upstream HTTP/HTTPS proxy URL (e.g. http://192.168.10.2:7890)')
     a=p.parse_args()
+    if a.proxy:
+        os.environ['HTTP_PROXY']=a.proxy;os.environ['HTTPS_PROXY']=a.proxy
+        os.environ['http_proxy']=a.proxy;os.environ['https_proxy']=a.proxy
     path=catalog.ROOT/'assets/global-catalog.json'
     data=json.loads((path if path.exists() else catalog.ROOT/'assets/catalog.json').read_text())
     server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,transcode_kbps=a.transcode_kbps)
-    print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (device relay: /relay?url=... buffer={a.relay_buffer_kb}KiB)',flush=True)
+    print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (relay: /relay?url=... buffer={a.relay_buffer_kb}KiB catalog={len(data["stations"])} stations)',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
     finally:server.server_close()

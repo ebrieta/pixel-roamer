@@ -1,5 +1,6 @@
-"""Tests for the buffered companion relay endpoint (/relay?url=...)."""
+"""Tests for the buffered companion relay (/relay) and device search/region APIs."""
 import http.server
+import json
 import pathlib
 import sys
 import threading
@@ -14,6 +15,89 @@ import preview_server
 
 MP3_BYTES=(ROOT/'assets/test-tone.mp3').read_bytes()
 assert len(MP3_BYTES)>32768
+
+
+def make_adts_frame(payload_len=64):
+    total=7+payload_len
+    # Sync 0xFFF, MPEG-4, layer 0, no CRC (1), profile AAC-LC (1), 44.1kHz (4), stereo (2)
+    b0=0xFF
+    b1=0xF1
+    b2=(1<<6)|(4<<2)|0
+    b3=(2<<6)|((total>>11)&0x03)
+    b4=(total>>3)&0xFF
+    b5=((total&0x07)<<5)|0x1F
+    b6=0xFC
+    return bytes([b0,b1,b2,b3,b4,b5,b6])+bytes([0x5A]*payload_len)
+
+
+def test_frame_aligner():
+    # MP3: feed 2 full frames + half of 3rd (handles 417/418 padding-bit frames)
+    sync_info=catalog.mp3_sync(MP3_BYTES)
+    assert sync_info is not None
+    sync=sync_info[0]
+    flen1=catalog.mp3_header(MP3_BYTES,sync)[0]
+    flen2=catalog.mp3_header(MP3_BYTES,sync+flen1)[0]
+    flen3=catalog.mp3_header(MP3_BYTES,sync+flen1+flen2)[0]
+    two_and_half=MP3_BYTES[sync:sync+flen1+flen2+flen3//2]
+    aligner=preview_server._FrameAligner('MP3')
+    out1=aligner.feed(two_and_half)
+    assert len(out1)==flen1+flen2,f'expected {flen1+flen2}, got {len(out1)}'
+    assert len(aligner.buf)==flen3//2
+    # Resetting on reconnect discards the incomplete half-frame cleanly
+    aligner.reset()
+    assert len(aligner.buf)==0
+    out2=aligner.feed(MP3_BYTES[sync:sync+flen1])
+    assert len(out2)==flen1
+
+    # ADTS: feed 2.5 frames, then remainder
+    f1=make_adts_frame(40)
+    f2=make_adts_frame(52)
+    f3=make_adts_frame(36)
+    a=preview_server._FrameAligner('AAC')
+    part=a.feed(f1+f2+f3[:15])
+    assert part==f1+f2
+    rest=a.feed(f3[15:])
+    assert rest==f3
+
+
+def test_device_catalog_endpoints():
+    stations=[
+        {'id':'bj-1','name':'Beijing Classical FM','displayName':'BEIJING CLASSICAL','country':'China','countryCode':'CN','genre':'CLASSICAL','longitude':116.4,'latitude':39.9,'hasGeo':True,'bitrate':128,'urls':['https://example.com/bj.mp3']},
+        {'id':'tk-1','name':'Tokyo Smooth Jazz','displayName':'TOKYO JAZZ','country':'Japan','countryCode':'JP','genre':'JAZZ','longitude':139.7,'latitude':35.7,'hasGeo':True,'bitrate':96,'urls':['https://example.com/tk.mp3']},
+        {'id':'ny-1','name':'New York Jazz Club','displayName':'NYC JAZZ','country':'United States','countryCode':'US','genre':'JAZZ','longitude':-74.0,'latitude':40.7,'hasGeo':True,'bitrate':64,'urls':['http://example.com/ny.mp3']},
+        {'id':'ld-1','name':'London News Radio','displayName':'LONDON NEWS','country':'United Kingdom','countryCode':'GB','genre':'NEWS','longitude':-0.1,'latitude':51.5,'hasGeo':True,'bitrate':128,'urls':['https://example.com/ld.mp3']},
+    ]
+    srv=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':stations}),allow_private=True)
+    t=threading.Thread(target=srv.serve_forever,daemon=True);t.start()
+    try:
+        base=f'http://127.0.0.1:{srv.server_port}'
+        with urllib.request.urlopen(f'{base}/api/device/search?q=jazz&offset=0',timeout=5) as resp:
+            data=json.loads(resp.read().decode())
+        assert data['total']==2
+        assert len(data['stations'])==2
+        # HTTPS station sorts before HTTP station
+        assert data['stations'][0]['id']=='tk-1'
+        assert data['stations'][1]['id']=='ny-1'
+        assert data['stations'][0]['cc']=='JP'
+
+        with urllib.request.urlopen(f'{base}/api/device/search?q=jazz&offset=1',timeout=5) as resp:
+            page2=json.loads(resp.read().decode())
+        assert page2['total']==2 and len(page2['stations'])==1 and page2['stations'][0]['id']=='ny-1'
+
+        # Nearest to Beijing (116.4, 39.9): Beijing -> Tokyo -> London -> New York
+        with urllib.request.urlopen(f'{base}/api/device/region?lon=116.4&lat=39.9&offset=0',timeout=5) as resp:
+            reg=json.loads(resp.read().decode())
+        assert reg['total']==4
+        assert [s['id'] for s in reg['stations']]==['bj-1','tk-1','ld-1','ny-1']
+
+        # Invalid coordinates rejected with 400
+        try:
+            urllib.request.urlopen(f'{base}/api/device/region?lon=999&lat=0',timeout=5)
+            raise AssertionError('Expected 400 for out-of-range longitude')
+        except urllib.error.HTTPError as err:
+            assert err.code==400
+    finally:
+        srv.shutdown();srv.server_close()
 
 
 def start_flaky_upstream():
@@ -42,6 +126,8 @@ def start_flaky_upstream():
 
 
 def main():
+    test_frame_aligner()
+    test_device_catalog_endpoints()
     upstream,up_state=start_flaky_upstream()
     up_url=f'http://127.0.0.1:{upstream.server_port}/live.mp3'
 
