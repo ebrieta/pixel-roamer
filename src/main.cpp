@@ -3,6 +3,11 @@
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <math.h>
+#include <time.h>
+#include <memory>
+#include <new>
+#include "preset_slots.h"
+#include "sleep_timer.h"
 #include "roamer.h"
 #include "audio_service.h"
 #include "audio_buffer.h"
@@ -62,6 +67,15 @@ enum class CatalogView : uint8_t {Bank,Directory,Favorites,Search};
 CatalogView catalogView=CatalogView::Bank;
 char nowPlayingId[37]="";
 char nowPlayingName[32]="";
+char nowPlayingCountry[16]="",nowPlayingUrl[384]="";
+unsigned nowPlayingBitrate=128;
+char trackTitle[96]="",polledTitle[96]="",titleAtTune[96]="";
+uint32_t titleStartedAt=0,lastTuneAt=0;
+bool waitingForRelayTitle=false;
+bool sleepScreenOff=false;
+sleep_timer::SleepTimer sleepTimer;
+preset_slots::Table presets;
+using roamer_audio::EqPreset;
 
 // Live globe exploration state: async background viewport scan so slow/offline
 // relays NEVER block keyboard input (volume, stop, navigation) or interrupt playback!
@@ -71,7 +85,8 @@ uint32_t lastCameraMoveAt=0;
 float lastExploredLon=999.f,lastExploredLat=999.f;
 int lastExploredZoom=-1;
 bool initialGlobePopulated=false;
-uint32_t activeExploreGen=0;
+uint32_t activeExploreGen=0,activeSearchGen=0,activeRandomGen=0;
+bool pendingPublicExplore=false;
 float pendingExploreLon=0,pendingExploreLat=0;
 int pendingExploreZoom=1;
 catalog::DirectoryPage pendingExplorePage=catalog::DirectoryPage::First;
@@ -80,6 +95,9 @@ uint32_t relayExploreBackoffUntil=0;
 
 // Browser state: 9 built-in banks + FAVS + ONLINE/SEARCH
 unsigned browserTab=0,browserCursor=0;
+radio::SdTrack sdTracks[radio::sdTrackLimit];
+unsigned sdTrackCount=0;
+bool sdScanning=false;
 // Search state
 char searchQuery[40]="";
 bool searchEditing=true,searchExecuted=false;
@@ -198,21 +216,97 @@ void migrateFavoriteBadges() {
 const char* selectedId(){return manualMode?"manual":catalog::get(roamer_selected()).id;}
 void scheduleStationSave(){stationSavePending=true;stationChangedAt=millis();}
 
+void setNowPlaying(const char* id,const char* name,const char* country,const char* url,unsigned bitrate) {
+    strlcpy(nowPlayingId,id,sizeof(nowPlayingId));
+    ui::copyTrunc(nowPlayingName,sizeof(nowPlayingName),name,30);
+    strlcpy(nowPlayingCountry,country,sizeof(nowPlayingCountry));
+    strlcpy(nowPlayingUrl,url,sizeof(nowPlayingUrl));
+    nowPlayingBitrate=bitrate;
+    strlcpy(titleAtTune,polledTitle,sizeof(titleAtTune));
+    waitingForRelayTitle=titleAtTune[0]!=0;
+    lastTuneAt=millis();
+    trackTitle[0]=0;
+    globeNeedsPush=true;dirty=true;
+}
+
 bool playSelectedFromCatalog(unsigned idx) {
     if(manualMode){
-        strcpy(nowPlayingId,"manual");
-        ui::copyTrunc(nowPlayingName,sizeof(nowPlayingName),"TEST STREAM",28);
-        return radio::play(ROAMER_STREAM_URL,ROAMER_BITRATE_HINT);
+        if(!radio::play(ROAMER_STREAM_URL,ROAMER_BITRATE_HINT))return false;
+        setNowPlaying("manual","TEST STREAM","LOCAL",ROAMER_STREAM_URL,ROAMER_BITRATE_HINT);
+        return true;
     }
-    if(idx>=catalog::count())return false;
+    if(idx>=catalog::count()||!radio::playStation(idx))return false;
     const auto& s=catalog::get(idx);
-    strcpy(nowPlayingId,s.id);
-    ui::copyTrunc(nowPlayingName,sizeof(nowPlayingName),s.displayName,28);
+    setNowPlaying(s.id,s.displayName,s.country,s.urls[0],s.bitrate);
     scheduleStationSave();
-    globeNeedsPush=true;
-    return radio::playStation(idx);
+    return true;
 }
 bool startSelected(){return playSelectedFromCatalog(roamer_selected());}
+
+void stopPlayback() {
+    radio::stop();audioRequested=false;trackTitle[0]=0;globeNeedsPush=true;dirty=true;
+}
+
+void setEq(EqPreset preset) {
+    radio::setEq(preset);
+    prefs.putUChar("eq",static_cast<uint8_t>(preset));
+    char msg[24];snprintf(msg,sizeof(msg),"EQ: %s",roamer_audio::eqPresetName(preset));
+    setNotice(msg);
+}
+
+void sleepNotice(unsigned minutes) {
+    char msg[24]="SLEEP: OFF";
+    if(minutes)snprintf(msg,sizeof(msg),"SLEEP: %u MIN",minutes);
+    setNotice(msg);
+}
+
+bool recOpening=false;
+void toggleRecording(int value=-1) {
+    const bool active=radio::recordingPending();
+    if(value==0||(value<0&&active)){
+        radio::stopRecording();
+        if(!radio::recording())setNotice("REC CANCELED");
+    } else if(!active){
+        recOpening=radio::startRecording();
+        setNotice(recOpening?"REC STARTING":"REC UNAVAILABLE");
+    }
+}
+
+void usePreset(unsigned index,bool save) {
+    const auto* slot=presets.get(index);
+    char msg[48];
+    if(save){
+        const int idx=globeState.aimIdx>=0&&currentView==ui::View::Globe&&roamer_mode()==0?
+            globeState.aimIdx:roamer_selected();
+        const auto& station=catalog::get(idx);
+        const bool playing=audioRequested&&nowPlayingUrl[0]&&radio::validStreamUrl(nowPlayingUrl);
+        const auto old=*slot;
+        char name[sizeof(slot->name)];
+        ui::copyTrunc(name,sizeof(name),playing?nowPlayingName:station.displayName,sizeof(name)-1);
+        if(!presets.set(index,playing?nowPlayingId:station.id,name,
+                        playing?nowPlayingCountry:station.country,playing?nowPlayingUrl:station.urls[0],
+                        playing?nowPlayingBitrate:station.bitrate)){
+            setNotice("MEM SAVE FAILED");return;
+        }
+        const size_t size=presets.serialize(nullptr,0)+1;
+        std::unique_ptr<char[]> data(new(std::nothrow) char[size]);
+        if(!data||!presets.serialize(data.get(),size)||prefs.putBytes("slots",data.get(),size)!=size){
+            if(old.occupied)presets.set(index,old.id,old.name,old.country,old.url,old.bitrate);
+            else presets.clear(index);
+            setNotice("MEM SAVE FAILED");return;
+        }
+        snprintf(msg,sizeof(msg),"SAVED MEM %u",index+1);
+    } else if(!slot->occupied){
+        snprintf(msg,sizeof(msg),"MEM %u EMPTY",index+1);
+    } else if(radio::play(slot->url,slot->bitrate)){
+        setNowPlaying(slot->id,slot->name,slot->country,slot->url,slot->bitrate);
+        audioRequested=true;
+        snprintf(msg,sizeof(msg),"MEM %u: %s",index+1,slot->name);
+    } else {
+        snprintf(msg,sizeof(msg),"MEM %u FAILED",index+1);
+    }
+    setNotice(msg);
+}
 
 favorites::Result toggleFavStation(const catalog::Station& st) {
     favorites::Result result=favorites::Result::WriteFailed;
@@ -258,16 +352,25 @@ const char* currentBankLabel() {
 }
 
 // Browser tab layout: [0..bankCount-1] built-in banks, [bankCount] FAVS, [bankCount+1] ONLINE
-unsigned totalBrowserTabs(){return catalog::bankCount()+2;}
+unsigned sdBrowserTab(){return catalog::bankCount()+2;}
+unsigned totalBrowserTabs(){return sdBrowserTab()+1;}
+void refreshSdTracks(){radio::scanSdTracks();sdScanning=audioReady;dirty=true;}
 unsigned browserItemCount(unsigned tab) {
+    if(tab==sdBrowserTab())return sdTrackCount;
     if(tab<catalog::bankCount())return catalog::bankSize(tab);
     if(tab==catalog::bankCount())return favCacheCount;
     return (catalogView==CatalogView::Directory||catalogView==CatalogView::Search)?catalog::count():0;
 }
 
-void buildBrowserItems(unsigned tab,ui::BrowserItem (&items)[favorites::capacity],unsigned& countOut) {
+void buildBrowserItems(unsigned tab,ui::BrowserItem* items,unsigned& countOut) {
     countOut=0;
-    if(tab<catalog::bankCount()){
+    if(tab==sdBrowserTab()){
+        for(unsigned i=0;i<sdTrackCount;++i){
+            const char* path=sdTracks[i].path;
+            items[i]={strrchr(path,'/')+1,"SD",0,false,audioRequested&&!strcmp(nowPlayingUrl,path)};
+        }
+        countOut=sdTrackCount;
+    } else if(tab<catalog::bankCount()){
         unsigned n=catalog::bankSize(tab);
         if(n>favorites::capacity)n=favorites::capacity;
         for(unsigned i=0;i<n;++i){
@@ -297,7 +400,9 @@ void buildBrowserItems(unsigned tab,ui::BrowserItem (&items)[favorites::capacity
 
 void openBrowser() {
     refreshFavCache();
-    if(catalogView==CatalogView::Bank){
+    if(manualMode){
+        browserTab=sdBrowserTab();browserCursor=0;refreshSdTracks();
+    } else if(catalogView==CatalogView::Bank){
         browserTab=catalog::currentBank();
         browserCursor=roamer_selected();
     } else if(catalogView==CatalogView::Favorites){
@@ -317,6 +422,15 @@ void openBrowser() {
 void tuneFromBrowser() {
     unsigned n=browserItemCount(browserTab);
     if(!n||browserCursor>=n)return;
+    if(browserTab==sdBrowserTab()){
+        const char* path=sdTracks[browserCursor].path;
+        if(radio::playFile(path)){
+            setNowPlaying("sd",strrchr(path,'/')+1,"SD",path,0);
+            audioRequested=true;
+        } else setNotice("SD PLAY FAILED");
+        return;
+    }
+    if(manualMode)return;
     if(network::status()!=network::Connected){
         currentView=ui::View::Globe;
         network::open();network::render();
@@ -340,51 +454,45 @@ void tuneFromBrowser() {
     dirty=true;
 }
 
-void runSearch(unsigned offset) {
-    const bool useRelay=radio::relayConfigured()&&network::status()==network::Connected;
-    searchOffset=offset;
+void finishSearch(bool online,unsigned total=0) {
     searchExecuted=true;
-    searchCursor=0;
-    globeState.exploreMode=false;
-    explorePending=false;
-    catalog::cancelExploreRelayAsync();
-    activeExploreGen=0;globeState.scanning=false;
-    if(useRelay){
-        unsigned total=0;
-        if(catalog::searchRelay(radio::relayUrl(),searchQuery,offset,total)){
-            searchTotal=total;
-            catalogView=CatalogView::Search;
-            installCatalogToGlobe("",0);
-            searchEditing=false;
-            return;
-        }
-    }
-    unsigned found=catalog::searchLocal(searchQuery,12);
-    searchTotal=found;
-    if(found){
+    if(!online)total=catalog::searchLocal(searchQuery,12);
+    searchTotal=total;
+    if(total){
         catalogView=CatalogView::Search;
         installCatalogToGlobe("",0);
         searchEditing=false;
-    } else {
-        searchEditing=true;
-    }
+    } else searchEditing=true;
+    dirty=true;
+}
+
+void runSearch(unsigned offset) {
+    searchOffset=offset;searchExecuted=false;searchCursor=0;searchTotal=0;
+    globeState.exploreMode=false;explorePending=false;
+    catalog::cancelExploreRelayAsync();
+    activeExploreGen=0;activeRandomGen=0;globeState.scanning=false;
+    const bool useRelay=radio::relayConfigured()&&network::status()==network::Connected;
+    activeSearchGen=useRelay?catalog::startSearchRelayAsync(radio::relayUrl(),searchQuery,offset):0;
+    if(activeSearchGen)searchEditing=false;
+    else finishSearch(false);
 }
 
 static void present();
 
 // Populate the globe viewport with up to 24 spatially spread stations around
 // the crosshair (lon, lat, zoom) asynchronously without blocking input or audio.
-bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false) {
+bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false,bool publicDirectory=false) {
     if(manualMode)return false;
     const float lon=roamer_longitude(),lat=roamer_latitude();
     const int zoom=roamer_zoom_level();
     const uint32_t now=millis();
     const bool lanOk=radio::relayConfigured()&&network::status()==network::Connected;
     const bool inBackoff=!forceToast&&relayExploreBackoffUntil&&int32_t(relayExploreBackoffUntil-now)>0;
-    if(lanOk&&!inBackoff){
-        uint32_t gen=catalog::startExploreRelayAsync(radio::relayUrl(),lon,lat,zoom,page);
+    if((lanOk&&!inBackoff)||publicDirectory){
+        uint32_t gen=publicDirectory?catalog::startExploreAsync(lon,lat,page):
+            catalog::startExploreRelayAsync(radio::relayUrl(),lon,lat,zoom,page);
         if(gen){
-            activeExploreGen=gen;
+            activeExploreGen=gen;pendingPublicExplore=publicDirectory;
             pendingExploreLon=lon;pendingExploreLat=lat;pendingExploreZoom=zoom;
             pendingExplorePage=page;pendingExploreToast=forceToast;
             globeState.scanning=true;
@@ -406,52 +514,129 @@ bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false) {
 
 // One-key Random Global Teleport (X): fly camera to a random world station,
 // tune it immediately, and populate the surrounding regional beacons!
+void finishRandom(bool online) {
+    unsigned idx=0;
+    if(!online){
+        unsigned bank=esp_random()%catalog::bankCount();
+        idx=esp_random()%catalog::bankSize(bank);
+        catalog::useBank(bank);
+        catalogView=CatalogView::Bank;
+    } else catalogView=CatalogView::Directory;
+    const auto& station=catalog::get(idx);
+    const float targetLon=station.lon,targetLat=station.lat;
+    char country[16];strlcpy(country,station.country,sizeof(country));
+    installCatalogToGlobe("",int(idx));
+    if(audioReady)audioRequested=playSelectedFromCatalog(idx);
+    if(roamer_mode()!=0)roamer_input(TOGGLE_SCENE);
+    roamer_zoom(3-roamer_zoom_level());
+    float dlon=targetLon-roamer_longitude();
+    if(dlon>180.f)dlon-=360.f;
+    if(dlon<-180.f)dlon+=360.f;
+    roamer_orbit(dlon,targetLat-roamer_latitude());
+    if(radio::relayConfigured())scanCurrentViewport(catalog::DirectoryPage::First);
+    char msg[24];snprintf(msg,sizeof(msg),"FLY -> %.10s",ui::countryName(country));
+    setNotice(msg,2400);
+    globeNeedsPush=true;dirty=true;
+}
+
 void randomTeleport() {
     if(manualMode)return;
     if(network::status()!=network::Connected){
         network::open();network::render();return;
     }
     explorePending=false;
-    const bool lanOk=radio::relayConfigured();
-    float targetLon=0,targetLat=0;
-    char flyCountry[8]="WORLD";
-    bool picked=false;
-    if(lanOk){
-        globeState.scanning=true;globeNeedsPush=true;present();
-        picked=catalog::randomRelay(radio::relayUrl(),targetLon,targetLat);
-        globeState.scanning=false;
-        if(picked){
-            ui::copyTrunc(flyCountry,sizeof(flyCountry),catalog::get(0).country,4);
-            if(audioReady)audioRequested=playSelectedFromCatalog(0);
-        }
+    catalog::cancelExploreRelayAsync();
+    activeExploreGen=activeSearchGen=activeRandomGen=0;
+    if(radio::relayConfigured()){
+        activeRandomGen=catalog::startRandomRelayAsync(radio::relayUrl());
     }
-    if(!picked){
-        unsigned b=esp_random()%catalog::bankCount();
-        unsigned i=esp_random()%catalog::bankSize(b);
-        catalog::useBank(b);
-        catalogView=CatalogView::Bank;
-        const auto& s=catalog::get(i);
-        targetLon=s.lon;targetLat=s.lat;
-        ui::copyTrunc(flyCountry,sizeof(flyCountry),s.country,4);
-        installCatalogToGlobe("",int(i));
-        if(audioReady)audioRequested=playSelectedFromCatalog(i);
-        picked=true;
-    }
-    if(picked){
-        if(roamer_mode()!=0)roamer_input(TOGGLE_SCENE);
-        // Set country-level zoom (3 = 4.1X) and center camera cleanly on the destination
-        roamer_zoom(3-roamer_zoom_level());
-        float dlon=targetLon-roamer_longitude();
-        if(dlon>180.f)dlon-=360.f;
-        if(dlon<-180.f)dlon+=360.f;
-        roamer_orbit(dlon,targetLat-roamer_latitude());
-        if(lanOk){
-            // Populate 24 surrounding beacons around our random destination without stopping audio
-            scanCurrentViewport(catalog::DirectoryPage::First,false);
+    globeState.scanning=activeRandomGen!=0;
+    if(activeRandomGen){setNotice("FINDING STATION");globeNeedsPush=true;}
+    else finishRandom(false);
+}
+
+void serviceRemote(uint32_t now) {
+    const bool enabled=radio::relayConfigured()&&radio::relayEnabled()&&network::status()==network::Connected;
+    catalog::configureRemote(radio::relayUrl(),enabled);
+    static bool posted=false;
+    static catalog::RemoteState last{};
+    if(!enabled){posted=false;polledTitle[0]=0;return;}
+    const auto cmd=catalog::takeRemoteCommand(polledTitle,sizeof(polledTitle));
+    using Action=catalog::RemoteAction;
+    switch(cmd.action){
+        case Action::Tune: {
+            const unsigned hint=std::clamp(cmd.value,32,320);
+            if(radio::play(cmd.url,hint)){
+                setNowPlaying("remote",cmd.name[0]?cmd.name:"RADIO",cmd.country,cmd.url,hint);
+                audioRequested=true;
+                char msg[40];snprintf(msg,sizeof(msg),"RMT: %.30s",nowPlayingName);setNotice(msg);
+            }
+            break;
         }
-        char msg[24];snprintf(msg,sizeof(msg),"FLY -> %.10s",ui::countryName(flyCountry));
-        setNotice(msg,2400);
-        globeNeedsPush=true;dirty=true;
+        case Action::Stop: stopPlayback();break;
+        case Action::Volume: {
+            // The phone sends +/-1 for the buttons. Absolute values use the published 0–100 scale.
+            const int step=cmd.value==-1||cmd.value==1?radio::volume()+cmd.value:(std::clamp(cmd.value,0,100)+5)/10;
+            radio::setVolume(std::clamp(step,0,int(roamer_audio::maxVolume)));
+            volumeSavePending=true;volumeChangedAt=now;dirty=true;
+            break;
+        }
+        case Action::Mute: radio::setMuted(cmd.value<0?!radio::muted():cmd.value!=0);dirty=true;break;
+        case Action::Eq: setEq(static_cast<EqPreset>(cmd.value));break;
+        case Action::Sleep: {
+            const unsigned minutes=std::clamp(cmd.value,0,60);
+            sleepTimer.setMinutes(minutes,now);sleepNotice(minutes);
+            break;
+        }
+        case Action::Record: toggleRecording(cmd.value);break;
+        case Action::Random: randomTeleport();break;
+        case Action::None: break;
+    }
+    if(cmd.action!=Action::None)roamer_volume(radio::volume()*10,radio::muted());
+    catalog::RemoteState snapshot{};
+    snapshot.playing=audioRequested;
+    if(audioRequested){
+        strlcpy(snapshot.station,nowPlayingName,sizeof(snapshot.station));
+        if(radio::validStreamUrl(nowPlayingUrl))strlcpy(snapshot.url,nowPlayingUrl,sizeof(snapshot.url));
+    }
+    snapshot.vol=radio::volume()*10;snapshot.muted=radio::muted();
+    snapshot.eq=static_cast<unsigned>(radio::eq());snapshot.sleepMin=sleepTimer.remainingMinCeil(now);
+    snapshot.rec=radio::recording();snapshot.theme=currentTheme;
+    if(!posted||strcmp(snapshot.station,last.station)||strcmp(snapshot.url,last.url)||
+       snapshot.playing!=last.playing||snapshot.vol!=last.vol||snapshot.muted!=last.muted||
+       snapshot.eq!=last.eq||snapshot.sleepMin!=last.sleepMin||snapshot.rec!=last.rec||snapshot.theme!=last.theme){
+        if(catalog::publishRemoteState(snapshot)){posted=true;last=snapshot;}
+    }
+}
+
+void updatePlaybackUi(uint32_t now) {
+    static bool wasRecording=false;
+    const bool recording=radio::recording();
+    if(recording!=wasRecording){
+        if(recording){
+            char msg[32];snprintf(msg,sizeof(msg),"REC %s",radio::recordingFile()+3);
+            setNotice(msg);
+        } else {
+            if(browserTab==sdBrowserTab())refreshSdTracks();
+            setNotice(radio::recordingFailed()?"REC SD ERROR":"REC SAVED");
+        }
+        wasRecording=recording;
+        recOpening=false;
+    } else if(recOpening&&!radio::recordingPending()){
+        setNotice(radio::recordingFailed()?"REC SD ERROR":"REC CANCELED");recOpening=false;
+    }
+    if(radio::pollSdTracks(sdTracks,sdTrackCount)){sdScanning=false;dirty=true;}
+
+    char latest[96]={};
+    if(audioRequested){
+        radio::streamTitle(latest,sizeof(latest));
+        if(waitingForRelayTitle&&(strcmp(polledTitle,titleAtTune)||now-lastTuneAt>=8000))waitingForRelayTitle=false;
+        if(!latest[0]&&!waitingForRelayTitle&&radio::stats().relayActive)
+            strlcpy(latest,polledTitle,sizeof(latest));
+    }
+    if(strcmp(trackTitle,latest)){
+        strlcpy(trackTitle,latest,sizeof(trackTitle));
+        titleStartedAt=now;dirty=true;
     }
 }
 
@@ -483,6 +668,7 @@ static void present() {
     const bool isTargetPlaying=audioRequested&&nowPlayingId[0]&&(manualMode?!strcmp(nowPlayingId,"manual"):favorites::sameId(cur.id,nowPlayingId));
     const bool playingDiff=audioRequested&&nowPlayingId[0]&&!isTargetPlaying;
 
+    const int64_t utcEpoch=time(nullptr);
     ui::HudModel hud={
         currentBankLabel(),
         displayIdx,
@@ -511,9 +697,20 @@ static void present() {
         receiveKbps,
         pcmPerSecond,
         eqPhase,
-        audio
+        audio,
+        utcEpoch,
+        utcEpoch>=1700000000&&currentView==ui::View::Globe?solar::subsolarPoint(utcEpoch):solar::SunPos{},
+        !manualMode&&cur.hasGeo?cur.lon:NAN,
+        !manualMode&&cur.hasGeo?cur.lat:NAN,
+        trackTitle,now-titleStartedAt,now,
+        sleepTimer.remainingMinCeil(now),radio::recording()
     };
 
+    if(currentView==ui::View::Clock){
+        ui::composeClockScreen(screenBuf,hud);
+        screenBuf.pushSprite(&d,0,0);
+        return;
+    }
     if(currentView==ui::View::Diagnostics){
         ui::composeDiagnosticsScreen(screenBuf,hud);
         screenBuf.pushSprite(&d,0,0);
@@ -530,11 +727,12 @@ static void present() {
         for(unsigned i=0;i<catalog::bankCount();++i)tabNames[i]=catalog::bankName(i);
         tabNames[catalog::bankCount()]="FAVS";
         tabNames[catalog::bankCount()+1]=(catalogView==CatalogView::Search)?"SEARCH":"AREA";
-        ui::BrowserItem items[favorites::capacity];
+        tabNames[sdBrowserTab()]="SD";
+        ui::BrowserItem items[radio::sdTrackLimit];
         unsigned ic=0;
         buildBrowserItems(browserTab,items,ic);
         if(ic&&browserCursor>=ic)browserCursor=ic-1;
-        ui::composeBrowserScreen(screenBuf,tabNames,tc,browserTab,items,ic,browserCursor,nowPlayingName,audio);
+        ui::composeBrowserScreen(screenBuf,tabNames,tc,browserTab,items,ic,browserCursor,nowPlayingName,audio,browserTab==sdBrowserTab(),sdScanning,activeNotice);
         screenBuf.pushSprite(&d,0,0);
         return;
     }
@@ -554,7 +752,7 @@ static void present() {
         if(ic&&searchCursor>=ic)searchCursor=ic-1;
         const bool onlineScope=radio::relayConfigured()&&network::status()==network::Connected;
         ui::composeSearchScreen(screenBuf,searchQuery,searchEditing,onlineScope,searchTotal,searchOffset,
-                                searchExecuted,items,ic,searchCursor,nowPlayingName,audio);
+                                searchExecuted,items,ic,searchCursor,nowPlayingName,audio,activeSearchGen!=0);
         screenBuf.pushSprite(&d,0,0);
         return;
     }
@@ -565,7 +763,10 @@ static void present() {
     bool playingBeaconVisible=false;
     for(unsigned i=0;i<globeState.count;++i)
         if(globeState.beacons[i].visible&&globeState.beacons[i].isPlaying){playingBeaconVisible=true;break;}
-    const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0||playingBeaconVisible;
+    static int64_t lastSolarMinute=-1;
+    const int64_t solarMinute=hud.utcEpoch>=1700000000?hud.utcEpoch/60:-1;
+    const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0||playingBeaconVisible||solarMinute!=lastSolarMinute;
+    lastSolarMinute=solarMinute;
     if(redrawGlobe){
         ui::composeGlobe(screenBuf,globeState,hud,currentTheme);
         globeNeedsPush=false;
@@ -602,6 +803,16 @@ void setup() {
     if(manualMode){roamer_catalog_begin(1);roamer_station_set(0,"TEST STREAM","LOCAL TEST","MP3",0,0,0);}
     economyMode=prefs.getBool("economy",true);radio::setEconomy(economyMode);
     radio::setVolume(prefs.getUChar("volume",roamer_audio::defaultVolume));
+    radio::setEq(static_cast<EqPreset>(prefs.getUChar("eq",0)));
+    if(prefs.getType("slots")==PT_BLOB){
+        const size_t size=prefs.getBytesLength("slots");
+        if(size&&size<=14000){
+            std::unique_ptr<char[]> data(new(std::nothrow) char[size]);
+            if(data&&prefs.getBytes("slots",data.get(),size)==size&&data[size-1]==0)presets.deserialize(data.get());
+        }
+    } else if(prefs.getType("slots")==PT_STR){
+        presets.deserialize(prefs.getString("slots","").c_str());
+    }
     roamer_volume(radio::volume()*10,radio::muted());
     migrateFavoriteBadges();
     refreshFavCache();
@@ -634,7 +845,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.24: lossless SD-fail buffer, async viewport explore, N/P preview-only.\n");
+    Serial.printf("Pixel Roamer 0.25\n");
 }
 
 void loop() {
@@ -642,6 +853,16 @@ void loop() {
     auto& kb=M5Cardputer.Keyboard;
     const uint32_t now=millis();
     static bool releaseSettingsKeys=false;
+    serviceRemote(now);
+    radio::setVolumeScale(sleepTimer.volumeScale(now));
+    if(sleepTimer.pollExpired(now)){
+        stopPlayback();radio::setVolumeScale(1.0f);
+        sleepScreenOff=true;screenOff=true;currentBrightness=0;
+        M5Cardputer.Display.setBrightness(0);
+    }
+    updatePlaybackUi(now);
+    if(sleepScreenOff&&network::active()&&!kb.isPressed()){delay(50);return;}
+    if(sleepScreenOff&&network::active()&&kb.isPressed())sleepScreenOff=false;
     if(network::update()){
         releaseSettingsKeys=true;
         lastInteraction=now;screenOff=false;dirty=true;globeNeedsPush=true;previousKeys=0;
@@ -662,6 +883,7 @@ void loop() {
 
     // Wake screen on keypress; allow blind [ / ] volume & M mute to act IMMEDIATELY!
     if(anyPressed&&screenOff){
+        sleepScreenOff=false;
         lastInteraction=now;screenOff=false;dirty=true;globeNeedsPush=true;
         currentBrightness=power::ACTIVE_BRIGHTNESS;
         M5Cardputer.Display.setBrightness(currentBrightness);
@@ -769,6 +991,16 @@ void loop() {
             if(kstate.del)keys|=1ull<<30;
             if(letterPressed('x'))keys|=1ull<<31;
             if(letterPressed('z'))keys|=1ull<<32;
+            if(letterPressed('o'))keys|=1ull<<33;
+            if(letterPressed('u'))keys|=1ull<<34;
+            if(letterPressed('e'))keys|=1ull<<35;
+            if(letterPressed('j'))keys|=1ull<<36;
+            constexpr char symbols[]="!@#$%^&*(";
+            for(char key:kstate.word){
+                if(key>='1'&&key<='9')keys|=1ull<<(37+key-'1');
+                else if(const char* symbol=key?strchr(symbols,key):nullptr)
+                    keys|=1ull<<(46+unsigned(symbol-symbols));
+            }
         }
         const uint64_t newlyPressed=keys&~previousKeys;
         const bool repeat=now-lastRepeat>=80;
@@ -794,19 +1026,30 @@ void loop() {
         }
         roamer_volume(radio::volume()*10,radio::muted());
 
+        if(newlyPressed&(1ull<<33))sleepNotice(sleepTimer.cycle(now));
+        if(newlyPressed&(1ull<<35))setEq(static_cast<EqPreset>((unsigned(radio::eq())+1)%unsigned(EqPreset::Count)));
+        if(newlyPressed&(1ull<<36))toggleRecording();
+        for(unsigned i=0;i<preset_slots::Table::capacity;++i){
+            if(newlyPressed&(1ull<<(46+i)))usePreset(i,true);
+            else if(newlyPressed&(1ull<<(37+i)))usePreset(i,kstate.shift);
+        }
+
         // Global view / utility keys
         if(newlyPressed&(1u<<16)){
-            radio::stop();audioRequested=false;
+            stopPlayback();
             currentView=ui::View::Globe;
             network::open();network::render();previousKeys=keys;dirty=true;return;
         }
-        if(newlyPressed&(1u<<17)){
+        if(newlyPressed&(1ull<<34)){
+            currentView=currentView==ui::View::Clock?ui::View::Globe:ui::View::Clock;
+            globeNeedsPush=true;dirty=true;
+        } else if(newlyPressed&(1u<<17)){
             currentView=(currentView==ui::View::Diagnostics)?ui::View::Globe:ui::View::Diagnostics;
             globeNeedsPush=true;dirty=true;
         } else if(newlyPressed&(1u<<15)){
             currentView=(currentView==ui::View::Help)?ui::View::Globe:ui::View::Help;
             globeNeedsPush=true;dirty=true;
-        } else if((newlyPressed&(1u<<27))&&!manualMode){
+        } else if(newlyPressed&(1u<<27)){
             if(currentView==ui::View::Browser){currentView=ui::View::Globe;globeNeedsPush=true;dirty=true;}
             else openBrowser();
         } else if((newlyPressed&(1u<<28))&&!manualMode){
@@ -822,16 +1065,16 @@ void loop() {
             economyMode=!economyMode;radio::setEconomy(economyMode);
             prefs.putBool("economy",economyMode);
             setNotice(economyMode?"ECO AAC MODE":"STD STREAM");
-            if(audioRequested)audioRequested=startSelected();
+            if(audioRequested&&!radio::stats().localFile)audioRequested=startSelected();
         } else if(newlyPressed&(1u<<26)){
             if(radio::relayConfigured()||strlen(ROAMER_RELAY_URL)>0){
                 relayPreferred=!relayPreferred;
                 radio::setRelay(ROAMER_RELAY_URL,relayPreferred);
                 prefs.putBool("relay",relayPreferred);
                 setNotice(relayPreferred?"RELAY MODE":"DIRECT MODE");
-                if(audioRequested)audioRequested=startSelected();
+                if(audioRequested&&!radio::stats().localFile)audioRequested=startSelected();
             } else {
-                setNotice("NO /relay.txt");
+                setNotice("NO /RELAY.TXT");
             }
         } else if(newlyPressed&(1u<<19)){
             audioRequested=radio::testStream(ROAMER_LAB_STREAM_URL);
@@ -840,18 +1083,19 @@ void loop() {
             audioRequested=radio::testTone();
             currentView=ui::View::Diagnostics;dirty=true;
         } else if(currentView==ui::View::Browser){
-            const unsigned tc=totalBrowserTabs();
+            const unsigned tc=totalBrowserTabs(),oldTab=browserTab;
             if(newlyPressed&(1u<<LEFT)){browserTab=(browserTab+tc-1)%tc;browserCursor=0;dirty=true;}
             if(newlyPressed&(1u<<RIGHT)){browserTab=(browserTab+1)%tc;browserCursor=0;dirty=true;}
+            if(browserTab==sdBrowserTab()&&browserTab!=oldTab)refreshSdTracks();
             const unsigned n=browserItemCount(browserTab);
             if(n&&((newlyPressed&(1u<<UP))||(repeat&&(keys&(1u<<UP))))){browserCursor=(browserCursor+n-1)%n;dirty=true;}
             if(n&&((newlyPressed&(1u<<DOWN))||(repeat&&(keys&(1u<<DOWN))))){browserCursor=(browserCursor+1)%n;dirty=true;}
             if(newlyPressed&(1u<<FOCUS)){tuneFromBrowser();}
             if(newlyPressed&(1u<<AUDIO_NOTICE)){
-                if(audioRequested&&radio::stats().state!=radio::State::Error){radio::stop();audioRequested=false;dirty=true;}
+                if(audioRequested&&radio::stats().state!=radio::State::Error){stopPlayback();dirty=true;}
                 else tuneFromBrowser();
             }
-            if((newlyPressed&(1u<<FAVORITE))&&n){
+            if((newlyPressed&(1u<<FAVORITE))&&n&&browserTab!=sdBrowserTab()){
                 if(browserTab<catalog::bankCount()){
                     toggleFavStation(catalog::bankStation(browserTab,browserCursor));
                 } else if(browserTab==catalog::bankCount()&&browserCursor<favCacheCount){
@@ -868,7 +1112,10 @@ void loop() {
             }
         } else if(currentView==ui::View::Search){
             const unsigned n=(searchExecuted&&catalogView==CatalogView::Search)?catalog::count():0;
-            if(newlyPressed&(1u<<30)){searchEditing=true;dirty=true;}
+            if(newlyPressed&(1u<<30)){
+                if(activeSearchGen){catalog::cancelExploreRelayAsync();activeSearchGen=0;}
+                searchEditing=true;dirty=true;
+            }
             if(n&&((newlyPressed&(1u<<UP))||(repeat&&(keys&(1u<<UP))))){searchCursor=(searchCursor+n-1)%n;dirty=true;}
             if(n&&((newlyPressed&(1u<<DOWN))||(repeat&&(keys&(1u<<DOWN))))){searchCursor=(searchCursor+1)%n;dirty=true;}
             if((newlyPressed&(1u<<LEFT))&&searchOffset>=12){runSearch(searchOffset-12);dirty=true;}
@@ -884,8 +1131,17 @@ void loop() {
                 syncGlobeFavBadges();dirty=true;
             }
             if(newlyPressed&(1u<<AUDIO_NOTICE)){
-                if(audioRequested&&radio::stats().state!=radio::State::Error){radio::stop();audioRequested=false;dirty=true;}
+                if(audioRequested&&radio::stats().state!=radio::State::Error){stopPlayback();dirty=true;}
                 else if(n){roamer_select(int(searchCursor));if(audioReady)audioRequested=startSelected();dirty=true;}
+            }
+        } else if(currentView==ui::View::Clock){
+            if(newlyPressed&(1ull<<AUDIO_NOTICE)){
+                if(audioRequested)stopPlayback();
+                else if(nowPlayingUrl[0]){
+                    audioRequested=radio::validStreamUrl(nowPlayingUrl)?radio::play(nowPlayingUrl,nowPlayingBitrate):
+                        radio::playFile(nowPlayingUrl);
+                } else if(audioReady)audioRequested=startSelected();
+                dirty=true;
             }
         } else if(currentView==ui::View::Globe){
             if((newlyPressed&(1u<<31))&&!manualMode){
@@ -902,17 +1158,7 @@ void loop() {
                     scanCurrentViewport(page,true);
                 } else if(s.idle&&(!audioRequested||s.state==radio::State::Error)&&network::status()==network::Connected){
                     audioRequested=false;
-                    globeState.scanning=true;globeNeedsPush=true;present();
-                    bool ok=catalog::explore(roamer_longitude(),roamer_latitude(),page);
-                    globeState.scanning=false;
-                    if(ok){
-                        catalogView=CatalogView::Directory;
-                        globeState.exploreMode=true;
-                        installCatalogKeepCamera();
-                        setNotice("AREA UPDATED",1400);
-                    } else {
-                        setNotice("DIR UNAVAILABLE");
-                    }
+                    if(!scanCurrentViewport(page,true,true))setNotice("DIR UNAVAILABLE");
                 } else {
                     scanCurrentViewport(catalog::DirectoryPage::First,true);
                 }
@@ -932,7 +1178,7 @@ void loop() {
                     if(action==AUDIO_NOTICE){
                         // SPACE: stop if playing, or play locked/selected station!
                         if(audioRequested&&radio::stats().state!=radio::State::Error){
-                            radio::stop();audioRequested=false;
+                            stopPlayback();
                         } else if(network::status()!=network::Connected){
                             network::open();network::render();
                         } else if(audioReady){
@@ -1020,6 +1266,26 @@ void loop() {
         previousKeys=keys;
     }
 
+    if(activeSearchGen){
+        if(currentView!=ui::View::Search){
+            catalog::cancelExploreRelayAsync();activeSearchGen=0;
+        } else {
+            unsigned total=0;
+            const auto result=catalog::pollExploreRelayAsync(activeSearchGen,&total);
+            if(result!=catalog::AsyncExploreStatus::Pending){
+                activeSearchGen=0;
+                finishSearch(result==catalog::AsyncExploreStatus::Applied,total);
+            }
+        }
+    }
+    if(activeRandomGen){
+        const auto result=catalog::pollExploreRelayAsync(activeRandomGen);
+        if(result!=catalog::AsyncExploreStatus::Pending){
+            activeRandomGen=0;globeState.scanning=false;
+            if(result!=catalog::AsyncExploreStatus::Idle)finishRandom(result==catalog::AsyncExploreStatus::Applied);
+        }
+    }
+
     // Poll background non-blocking viewport scan (stale responses are discarded automatically).
     if(activeExploreGen){
         auto st=catalog::pollExploreRelayAsync(activeExploreGen);
@@ -1034,10 +1300,12 @@ void loop() {
             lastExploredZoom=pendingExploreZoom;
             installCatalogKeepCamera();
             if(pendingExploreToast)setNotice("AREA UPDATED",1400);
+        } else if(st==catalog::AsyncExploreStatus::Idle){
+            activeExploreGen=0;globeState.scanning=activeRandomGen!=0;dirty=true;
         } else if(st==catalog::AsyncExploreStatus::Failed){
             activeExploreGen=0;
             globeState.scanning=false;
-            relayExploreBackoffUntil=now+15000u;
+            if(!pendingPublicExplore)relayExploreBackoffUntil=now+15000u;
             // Automatic fallback to local 108-station nearby presets so globe stays populated!
             if(pendingExplorePage==catalog::DirectoryPage::First&&
                catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24)){
@@ -1050,14 +1318,14 @@ void loop() {
                 if(pendingExploreToast)setNotice("LOCAL 24 FALLBACK",1800);
             } else {
                 globeNeedsPush=true;dirty=true;
-                if(pendingExploreToast)setNotice("NO MORE PAGES");
+                if(pendingExploreToast)setNotice(pendingPublicExplore?"DIR UNAVAILABLE":"NO MORE PAGES");
             }
         }
     }
 
     // Snappy auto-explore: 200 ms over fast LAN relay (350 ms offline) after pan/zoom settles!
     const uint32_t settleMs=(radio::relayConfigured()&&network::status()==network::Connected)?200u:350u;
-    if(explorePending&&!manualMode&&currentView==ui::View::Globe&&roamer_mode()==0&&
+    if(explorePending&&!activeRandomGen&&!manualMode&&currentView==ui::View::Globe&&roamer_mode()==0&&
        !anyPressed&&now-lastCameraMoveAt>=settleMs){
         explorePending=false;
         const float lon=roamer_longitude(),lat=roamer_latitude();
@@ -1087,12 +1355,14 @@ void loop() {
 
     // Smooth 4 Hz live EQ + broadcast ripple animation (ZERO flicker via off-screen M5Canvas!)
     static uint32_t lastEq=0;
-    if(currentView==ui::View::Globe&&!screenOff&&audioRequested&&now-lastEq>=250){
+    if((currentView==ui::View::Globe||currentView==ui::View::Clock)&&!screenOff&&audioRequested&&now-lastEq>=250){
         if(radio::stats().state==radio::State::Playing&&!radio::muted()){
             eqPhase++;dirty=true;
         }
         lastEq=now;
     }
+    if(!screenOff&&(currentView==ui::View::Clock||currentView==ui::View::Globe)&&trackTitle[0]&&now-lastFrame>=75)dirty=true;
+    if(hudNoticeUntil&&int32_t(now-hudNoticeUntil)>=0){hudNoticeUntil=0;dirty=true;}
     if(now-lastStats>=1000){
         audioConfigured=network::configured();
         static int previousNetwork=-2;
@@ -1113,12 +1383,16 @@ void loop() {
             radio::stateName(s.state),s.relayActive?"relay":"direct",s.sdActive?"sd":"ram",s.buffered,s.bufferCapacity,s.sdBuffered,
             s.underruns,s.reconnects,s.pcmBlocks,s.playoutPermille,ESP.getFreeHeap(),
             heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),s.error,s.route,s.routeCount);
-        if(!screenOff&&(audioRequested||lastReportedRadioState!=(int)s.state))dirty=true;
+        if(!screenOff&&(currentView==ui::View::Clock||currentView==ui::View::Globe||audioRequested||lastReportedRadioState!=(int)s.state))dirty=true;
         lastReportedRadioState=(int)s.state;
         lastStats=now;
     }
     const bool streamBusy=!radio::stats().idle;
-    const auto powerState=power::decide(now-lastInteraction,streamBusy||network::status()==network::Connecting);
+    auto powerState=power::decide(now-lastInteraction,streamBusy||network::status()==network::Connecting);
+    if(sleepScreenOff){powerState.screenOff=true;powerState.brightness=0;}
+    else if(currentView==ui::View::Clock){
+        powerState.screenOff=false;powerState.brightness=power::DIM_BRIGHTNESS;
+    }
     if(currentBrightness!=powerState.brightness){
         currentBrightness=powerState.brightness;
         M5Cardputer.Display.setBrightness(currentBrightness);

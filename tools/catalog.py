@@ -3,6 +3,7 @@ No audio is saved. Directory health is a hint; real playback checks each route.
 """
 import concurrent.futures
 import datetime
+import http.client
 import ipaddress
 import json
 import math
@@ -118,53 +119,196 @@ def refreshed_routes(station):
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
         if not valid_url(newurl):raise SourceError('unsupported redirect URL')
-        if req.full_url.startswith('https:') and not newurl.startswith('https:'):raise SourceError('HTTPS downgrade redirect')
+        if urllib.parse.urlsplit(req.full_url).scheme=='https' and urllib.parse.urlsplit(newurl).scheme!='https':raise SourceError('HTTPS downgrade redirect')
         self.check(newurl)
         return super().redirect_request(req,fp,code,msg,headers,newurl)
     def __init__(self,check):self.check=check
 
-def public_address(url,allow_private=False):
+def public_address(url,allow_private=False,*,allow_fake_ip=True):
     if not valid_url(url):raise SourceError('unsupported URL')
     if allow_private:return
     p=urllib.parse.urlsplit(url)
-    for entry in socket.getaddrinfo(p.hostname,p.port or (443 if p.scheme=='https' else 80),type=socket.SOCK_STREAM):
+    addresses=socket.getaddrinfo(p.hostname,p.port or (443 if p.scheme=='https' else 80),type=socket.SOCK_STREAM)
+    if not addresses:raise SourceError('no stream address')
+    for entry in addresses:
         address=ipaddress.ip_address(entry[4][0])
         # Local TUN/Fake-IP DNS proxies map PUBLIC hostnames into this benchmark range.
         # Keep private/LAN destinations blocked, including literal benchmark addresses.
         try:ipaddress.ip_address(p.hostname);literal=True
         except ValueError:literal=False
-        fake_ip=address.version==4 and address in ipaddress.ip_network('198.18.0.0/15') and not literal
-        if not address.is_global and not fake_ip:raise SourceError('non-public stream address')
+        fake_ip=allow_fake_ip and address.version==4 and address in ipaddress.ip_network('198.18.0.0/15') and not literal
+        if (not address.is_global or address.is_multicast) and not fake_ip:raise SourceError('non-public stream address')
+    return addresses
 
-def open_stream(url,timeout=10,allow_private=False):
+def open_stream(url,timeout=10,allow_private=False,icy_metadata=False):
     public_address(url,allow_private)
     redirect=SafeRedirect(lambda u:public_address(u,allow_private));redirect.max_redirections=3;redirect.max_repeats=1
     opener=urllib.request.build_opener(redirect,urllib.request.HTTPSHandler(context=TLS))
-    req=urllib.request.Request(url,headers={'User-Agent':'PixelRoamer/0.3','Icy-MetaData':'0','Accept':'audio/mpeg, audio/aac, audio/aacp, application/octet-stream'})
+    req=urllib.request.Request(url,headers={'User-Agent':'PixelRoamer/0.3','Icy-MetaData':'1' if icy_metadata else '0','Accept':'audio/mpeg, audio/aac, audio/aacp, application/octet-stream'})
     response=opener.open(req,timeout=timeout)
     content=response.headers.get_content_type()
     if response.status!=200 or content not in ('audio/mpeg','audio/mp3','audio/aac','audio/aacp','application/octet-stream'):
         response.close();raise SourceError('unsupported audio content type')
     return response
 
+HLS_PLAYLIST_LIMIT=256*1024
+HLS_SEGMENT_LIMIT=8*1024*1024
+
+
+def _hls_addresses(url):
+    return public_address(url,allow_fake_ip=False)
+
+
+def _connect_hls(addresses,timeout):
+    for family,kind,protocol,_,address in addresses:
+        sock=socket.socket(family,kind,protocol)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            error=exc
+            sock.close()
+    raise error
+
+
+def _hls_connection(connection_type,url,host,**kwargs):
+    # Use the very addresses checked by public_address, preserving the hostname
+    # for the Host header, TLS SNI and certificate validation.
+    addresses=_hls_addresses(url)
+    conn=connection_type(host,**kwargs)
+    conn._create_connection=lambda _address,timeout,_source: _connect_hls(addresses,timeout)
+    return conn
+
+
+class _HlsHTTP(urllib.request.HTTPHandler):
+    def http_open(self,req):
+        return self.do_open(lambda host,**kw:_hls_connection(http.client.HTTPConnection,req.full_url,host,**kw),req)
+
+
+class _HlsHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self,req):
+        return self.do_open(lambda host,**kw:_hls_connection(http.client.HTTPSConnection,req.full_url,host,**kw),
+                            req,context=TLS)
+
+
+def _hls_url(base,uri):
+    url=urllib.parse.urljoin(base,uri)
+    if not valid_url(url) or (urllib.parse.urlsplit(base).scheme=='https' and urllib.parse.urlsplit(url).scheme!='https'):
+        raise SourceError('unsupported HLS URL')
+    return url
+
+
+def _read_hls(opener,url,limit):
+    req=urllib.request.Request(url,headers={'User-Agent':'PixelRoamer/0.3'})
+    with opener.open(req,timeout=8) as response:
+        if response.status!=200:raise SourceError('unsupported HLS response')
+        data=bytearray()
+        deadline=time.monotonic()+12
+        while len(data)<=limit and time.monotonic()<deadline:
+            chunk=response.read1(min(65536,limit+1-len(data)))
+            if not chunk:return response.url,bytes(data)
+            data.extend(chunk)
+        raise SourceError('HLS response exceeded size or time limit')
+
+
+def _hls_manifest(opener,url):
+    url,data=_read_hls(opener,url,HLS_PLAYLIST_LIMIT)
+    lines=[line.strip() for line in data.decode('utf-8-sig').splitlines() if line.strip()]
+    if not lines or lines[0]!='#EXTM3U':raise SourceError('invalid HLS playlist')
+    return url,lines[1:]
+
+
+def hls_audio(url,stop):
+    """Fetch HLS in Python. The decoder receives only bytes through its pipe."""
+    redirect=SafeRedirect(_hls_addresses)
+    redirect.max_redirections=3;redirect.max_repeats=1
+    # A forward proxy could resolve a different address, so HLS uses pinned
+    # direct connections for every manifest, init file, segment and redirect.
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),redirect,_HlsHTTP(),_HlsHTTPS())
+    for _ in range(4):
+        url,lines=_hls_manifest(opener,url)
+        variants=[line for prev,line in zip(lines,lines[1:])
+                  if prev.startswith('#EXT-X-STREAM-INF:') and not line.startswith('#')]
+        if not variants:break
+        audio=next((m[1] for line in lines if line.startswith('#EXT-X-MEDIA:')
+                    and re.search(r'(?:^|[:,])TYPE=AUDIO(?:,|$)',line)
+                    and (m:=re.search(r'(?:^|[:,])URI="([^"]+)"',line))),None)
+        url=_hls_url(url,audio or variants[0])
+    else:raise SourceError('too many nested HLS playlists')
+
+    next_sequence=None
+    last_init=None
+    while not stop.is_set():
+        sequence=0;duration=6;end=False;init=None;segments=[]
+        for line in lines:
+            tag,_,value=line.partition(':')
+            if tag=='#EXT-X-MEDIA-SEQUENCE':
+                sequence=int(value)
+                if sequence<0:raise SourceError('invalid HLS media sequence')
+            elif tag=='#EXT-X-TARGETDURATION':duration=max(1,min(30,int(value)))
+            elif tag=='#EXT-X-ENDLIST':end=True
+            elif tag=='#EXT-X-BYTERANGE' or (tag=='#EXT-X-KEY' and value!='METHOD=NONE'):
+                raise SourceError('encrypted and byte-range HLS are unsupported')
+            elif tag=='#EXT-X-MAP':
+                match=re.fullmatch(r'URI="([^"]+)"',value)
+                if not match:raise SourceError('unsupported HLS initialization map')
+                init=_hls_url(url,match[1])
+            elif not line.startswith('#'):segments.append((_hls_url(url,line),init))
+        if next_sequence is None and not end:
+            next_sequence=sequence+max(0,len(segments)-3)
+        for n,(segment,init) in enumerate(segments,sequence):
+            if stop.is_set():return
+            if next_sequence is not None and n<next_sequence:continue
+            if init and init!=last_init:
+                yield _read_hls(opener,init,HLS_SEGMENT_LIMIT)[1]
+                last_init=init
+            yield _read_hls(opener,segment,HLS_SEGMENT_LIMIT)[1]
+            next_sequence=n+1
+        if end or stop.wait(duration/2):return
+        url,lines=_hls_manifest(opener,url)
+
+
 class IcyFilter:
-    def __init__(self,interval):
+    def __init__(self,interval,on_title=None,*,capture_metadata=False):
         if not 0<=interval<=1048576:raise SourceError('invalid ICY interval')
         self.interval=interval;self.left=interval;self.metadata=0;self.length=False
+        self.on_title=on_title
+        self.last_title=''
+        self.last_metadata=None
+        self._block=bytearray() if capture_metadata or on_title else None
+
     def feed(self,data):
         if not self.interval:return data
         out=bytearray()
-        for b in data:
+        pos=0
+        while pos<len(data):
             if self.metadata:
-                self.metadata-=1
-                if not self.metadata:self.left=self.interval
+                end=min(pos+self.metadata,len(data))
+                if self._block is not None:self._block.extend(data[pos:end])
+                self.metadata-=end-pos;pos=end
+                if not self.metadata:
+                    self.left=self.interval
+                    if self._block is not None:self._finish_block()
             elif self.length:
-                self.metadata=b*16;self.length=False
+                self.metadata=data[pos]*16;pos+=1;self.length=False
                 if not self.metadata:self.left=self.interval
             else:
-                out.append(b);self.left-=1
-                if not self.left:self.length=True
+                end=min(pos+self.left,len(data))
+                out.extend(data[pos:end]);self.left-=end-pos;pos=end
+                self.length=not self.left
         return bytes(out)
+
+    def _finish_block(self):
+        self.last_metadata=bytes(self._block)
+        self._block.clear()
+        match=re.search(rb"(?:^|;)\s*StreamTitle='(.*?)';",self.last_metadata,re.DOTALL)
+        if not match:return
+        decoded=match[1].decode('utf-8','replace')
+        title=' '.join(''.join(c if c.isprintable() else ' ' for c in decoded).split())[:120]
+        if title!=self.last_title:
+            self.last_title=title
+            if self.on_title:self.on_title(title)
 
 def mp3_header(data,p):
     if p+4>len(data):return None
@@ -206,23 +350,27 @@ def adts_sync(data):
                 return p,max(32,(a[0]+b[0]+c[0])*8*a[1]//3072000)
     return None
 
-def verified_stream(url,timeout=10,allow_private=False):
-    response=open_stream(url,timeout,allow_private)
+def verified_stream(url,timeout=10,allow_private=False,icy_metadata=False):
+    response=open_stream(url,timeout,allow_private,icy_metadata)
     try:
-        parser=IcyFilter(int(response.headers.get('icy-metaint','0')))
+        initial_titles=[]
+        parser=IcyFilter(int(response.headers.get('icy-metaint','0')),
+                         on_title=initial_titles.append if icy_metadata else None)
         content=response.headers.get_content_type()
         formats=(('AAC',adts_sync),) if content in ('audio/aac','audio/aacp') else (('MP3',mp3_sync),)
         if content=='application/octet-stream':formats+=(('AAC',adts_sync),)
-        prefix=bytearray();total=0
-        while total<65536:
+        prefix=bytearray();total=0;raw_total=0
+        while total<65536 and (not icy_metadata or raw_total<262144):
             raw=response.read1(min(2048,65536-total))
             if not raw:raise SourceError('stream ended before audio validation')
-            clean=parser.feed(raw);total+=len(clean);prefix.extend(clean)
+            clean=parser.feed(raw);total+=len(clean);raw_total+=len(raw);prefix.extend(clean)
             if len(prefix)>8192:del prefix[:-8192]
             for codec,sync in formats:
                 valid=sync(prefix)
                 if valid:
                     parser.codec=codec
+                    parser.initial_titles=initial_titles
+                    parser.on_title=None
                     return response,parser,bytes(prefix[valid[0]:]),valid[1]
         raise SourceError('no valid MP3 or ADTS frames in first 64 KiB')
     except Exception:

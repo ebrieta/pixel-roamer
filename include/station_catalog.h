@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 namespace favorites {struct Record;}
 namespace catalog {
 struct Station {
@@ -32,13 +33,26 @@ unsigned regionInView();
 #ifdef ARDUINO
 enum class DirectoryPage {First,Next,Previous};
 enum class AsyncExploreStatus : uint8_t {Idle,Pending,Applied,Failed};
-bool explore(float longitude,float latitude,DirectoryPage page);
-bool exploreRelay(const char* relayBase,float longitude,float latitude,int zoom,DirectoryPage page);
+uint32_t startExploreAsync(float longitude,float latitude,DirectoryPage page);
 uint32_t startExploreRelayAsync(const char* relayBase,float longitude,float latitude,int zoom,DirectoryPage page);
-AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration);
+AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* total=nullptr);
 void cancelExploreRelayAsync();
-bool searchRelay(const char* relayBase,const char* query,unsigned offset,unsigned& totalOut);
-bool randomRelay(const char* relayBase,float& lonOut,float& latOut);
+uint32_t startSearchRelayAsync(const char* base,const char* query,unsigned offset);
+uint32_t startRandomRelayAsync(const char* base);
+enum class RemoteAction : uint8_t {None,Tune,Stop,Volume,Mute,Eq,Sleep,Record,Random};
+struct RemoteCommand {
+    RemoteAction action;
+    int value;
+    char url[384],name[32],country[16];
+};
+struct RemoteState {
+    char station[32],url[384];
+    unsigned vol,eq,sleepMin,theme;
+    bool playing,muted,rec;
+};
+void configureRemote(const char* base,bool enabled);
+bool publishRemoteState(const RemoteState& snapshot);
+RemoteCommand takeRemoteCommand(char* title,size_t cap);
 void useSeeds();
 bool addFavorite(const favorites::Record& record);
 #endif

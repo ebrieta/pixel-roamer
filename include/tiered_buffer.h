@@ -6,7 +6,7 @@
 #include <string.h>
 
 namespace roamer_audio {
-// Abstract sequential-ring backing store (e.g. MicroSD /sd/roamer.buf on ESP32,
+// Abstract sequential-ring backing store (e.g. MicroSD /sd/ROAMER.BUF on ESP32,
 // or an in-memory/file mock in host tests). Accessed exclusively by one owner task.
 class RingBackingStore {
 public:
@@ -96,7 +96,9 @@ class TieredAudioBuffer {
         return true;
     }
 
-    bool spillIngressToBacking(bool producerDone) {
+    using IngressTap=void (*)(const uint8_t*,size_t);
+
+    bool spillIngressToBacking(bool producerDone,IngressTap tap) {
         if(!backingActive_||!backing_||spillHoldPos_<spillHoldLen_)return false;
         const size_t backFree=BackingCap-backUsed_;
         if(!backFree)return false;
@@ -113,6 +115,7 @@ class TieredAudioBuffer {
         if(!want)return false;
         size_t got=ingress_.read(stage_,want);
         if(!got)return false;
+        if(tap)tap(stage_,got);
         if(!backing_->writeAt(backHead_,stage_,got)){
             // SD write failed: disable further spills and preserve the ENTIRE block
             // in spillHold_ so zero bytes are lost even when SD has backlog or egress is full.
@@ -132,7 +135,7 @@ class TieredAudioBuffer {
         return true;
     }
 
-    bool bypassIngressToEgress() {
+    bool bypassIngressToEgress(IngressTap tap) {
         if(backUsed_!=0||spillHoldPos_<spillHoldLen_)return false;
         const size_t inAvail=ingress_.size();
         const size_t egFree=egress_.free();
@@ -143,6 +146,7 @@ class TieredAudioBuffer {
         if(!got)return false;
         // egFree >= want >= got, so egress_.write accepts all `got` bytes without loss.
         egress_.write(stage_,got);
+        if(tap)tap(stage_,got);
         return true;
     }
 public:
@@ -189,7 +193,7 @@ public:
     bool backingReadFailed()const{return backingReadError_.load(std::memory_order_acquire);}
 
     // Storage owner pump step (storageTask). Returns true if any bytes moved.
-    bool pump(bool producerDone) {
+    bool pump(bool producerDone,IngressTap tap=nullptr) {
         bool progressed=false;
         // 1. Prioritize draining older SD bytes into egress so decoder never starves.
         if(backUsed_>0&&egress_.size()<EgressCap/2){
@@ -202,14 +206,14 @@ public:
         // 3. Fast RAM bypass when SD and spillHold are both empty.
         if(backUsed_==0&&spillHoldPos_==spillHoldLen_){
             if(egress_.free()>=BLOCK||(!backingActive_&&egress_.free()>0)){
-                if(bypassIngressToEgress())progressed=true;
+                if(bypassIngressToEgress(tap))progressed=true;
             } else if(egress_.free()>0&&ingress_.size()>0&&(ingress_.size()<BLOCK||!backingActive_)){
-                if(bypassIngressToEgress())progressed=true;
+                if(bypassIngressToEgress(tap))progressed=true;
             }
         }
         // 4. Spill ingress to backing SD ring when egress is full or backing already holds earlier bytes.
         if(backingActive_&&spillHoldPos_==spillHoldLen_&&(backUsed_>0||egress_.free()<BLOCK)){
-            if(spillIngressToBacking(producerDone))progressed=true;
+            if(spillIngressToBacking(producerDone,tap))progressed=true;
         }
         // 5. Top up remaining egress space from backing ring (or flush newly preserved spillHold).
         if(backUsed_>0&&egress_.free()>=BLOCK){

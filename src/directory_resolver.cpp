@@ -6,7 +6,9 @@
 #include <new>
 #include "http_client_read.h"
 #include "station_catalog.h"
+#include "audio_service.h"
 #include "favorites_store.h"
+#include <inttypes.h>
 #include "directory_country.h"
 #include <math.h>
 extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
@@ -144,16 +146,30 @@ bool addFavorite(const favorites::Record& record){
     activeInView=activeCount;
     return true;
 }
-bool explore(float longitude,float latitude,DirectoryPage page){
-    if(page==DirectoryPage::Previous&&!priorCount)return false;
-    if(!network::ensureClockSynced(10000))return false;
-    const bool continuing=page!=DirectoryPage::First&&lastCountry[0];
-    const char* country=continuing?lastCountry:directoryCountry(longitude,latitude);
-    if(!country)return false;
-    const unsigned offset=page==DirectoryPage::Previous?priorOffsets[priorCount-1]:continuing?nextOffset:0;
-    unsigned consumed=0;
+namespace {
+struct StagedCatalog {
+    StationText text[favorites::capacity];
+    uint16_t clusters[favorites::capacity]={};
+    float lon[favorites::capacity]={};
+    float lat[favorites::capacity]={};
+    bool hasGeo[favorites::capacity]={};
+    unsigned bitrate[favorites::capacity]={};
+    unsigned routeCount[favorites::capacity]={};
+    unsigned count=0;
+    unsigned inView=0;
+    unsigned total=0;
+    float reqLon=0,reqLat=0;
+    int reqZoom=1;
+    unsigned reqOffset=0;
+    unsigned rawCount=0;
+    char country[3]={};
+};
+
+bool fetchPublicDirectory(const char* country,unsigned offset,StagedCatalog& out,network::CancelCheck cancelled) {
+    if(!network::ensureClockSynced(10000,cancelled))return false;
     const char* mirrors[]={"de1.api.radio-browser.info","nl1.api.radio-browser.info"};
     for(auto host:mirrors){
+        if(cancelled())return false;
         char url[300];snprintf(url,sizeof(url),"https://%s/json/stations/search?countrycode=%s&hidebroken=true&bitrateMax=128&limit=24&offset=%u&order=clickcount&reverse=true",host,country,offset);
         esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=5000;cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
         auto client=esp_http_client_init(&cfg);if(!client)continue;
@@ -163,9 +179,9 @@ bool explore(float longitude,float latitude,DirectoryPage page){
             DynamicJsonDocument doc(18000);
             StaticJsonDocument<768> filter;auto f=filter[0];
             for(auto key:{"stationuuid","name","countrycode","codec","lastcheckok","hls","bitrate","url_resolved","url","geo_lat","geo_long","tags"})f[key]=true;
-            radio::BoundedHttpStream stream(client);
+            radio::BoundedHttpStream stream(client,cancelled);
             auto error=deserializeJson(doc,stream,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(8));
-            if(!error&&doc.is<JsonArray>())for(auto item:doc.as<JsonArray>()){
+            if(!cancelled()&&!error&&doc.is<JsonArray>())for(auto item:doc.as<JsonArray>()){
                 if(n>=favorites::capacity)break;
                 ++raw;
                 unsigned br=item["bitrate"]|0u;
@@ -173,13 +189,13 @@ bool explore(float longitude,float latitude,DirectoryPage page){
                 const char* id=item["stationuuid"]|"";
                 if((strcmp(codec,"MP3")&&strcmp(codec,"AAC")&&strcmp(codec,"AAC+"))||(item["lastcheckok"]|0)!=1||(item["hls"]|0)||br<32||br>192||!favorites::validId(id))continue;
                 bool duplicate=false;
-                for(unsigned i=0;i<n;++i)if(favorites::sameId(activeStations[i].id,id))duplicate=true;
+                for(unsigned i=0;i<n;++i)if(favorites::sameId(out.text[i].id,id))duplicate=true;
                 if(duplicate)continue;
                 const char* urls[]={item["url_resolved"]|"",item["url"]|""};
                 const char* name=item["name"]|"RADIO";
                 const char* code=item["countrycode"]|"??";
                 Station candidate={};
-                auto& text=activeText[n];
+                auto& text=out.text[n];
                 for(const char* route:urls){
                     if(!radio::validStreamUrl(route)||(candidate.routeCount&&!strcmp(route,text.urls[0])))continue;
                     char* dest=text.urls[candidate.routeCount];
@@ -203,48 +219,24 @@ bool explore(float longitude,float latitude,DirectoryPage page){
                 candidate.hasGeo=!item["geo_long"].isNull()&&!item["geo_lat"].isNull();
                 candidate.lon=item["geo_long"]|0.f;candidate.lat=item["geo_lat"]|0.f;
                 candidate.hasGeo=candidate.hasGeo&&favorites::validGeo(candidate.lon,candidate.lat);
-                activeClusters[n]=1;
-                activeStations[n++]=candidate;
+                out.clusters[n]=1;
+                out.bitrate[n]=candidate.bitrate;out.routeCount[n]=candidate.routeCount;
+                out.lon[n]=candidate.lon;out.lat[n]=candidate.lat;out.hasGeo[n]=candidate.hasGeo;
+                ++n;
             }
         }
         esp_http_client_close(client);esp_http_client_cleanup(client);
-        if(raw>consumed)consumed=raw;
+        if(raw>out.rawCount)out.rawCount=raw;
         if(n){
-            if(!continuing){strcpy(lastCountry,country);priorCount=0;}
-            else if(page==DirectoryPage::Previous)--priorCount;
-            else {
-                if(priorCount==sizeof(priorOffsets)/sizeof(*priorOffsets)){
-                    memmove(priorOffsets,priorOffsets+1,sizeof(priorOffsets)-sizeof(*priorOffsets));
-                    --priorCount;
-                }
-                priorOffsets[priorCount++]=currentOffset;
-            }
-            activeCount=n;activeInView=n;currentOffset=offset;nextOffset=offset+raw;
+            strlcpy(out.country,country,sizeof(out.country));
+            out.count=n;out.total=n;out.inView=n;out.reqOffset=offset;out.rawCount=raw;
             return true;
         }
     }
-    if(continuing&&page==DirectoryPage::Next)nextOffset=offset+consumed;
-    return false; // Keep the prior page, including when the next page is empty.
+    return false;
 }
 
-namespace {
-struct StagedRelayCatalog {
-    StationText text[favorites::capacity];
-    uint16_t clusters[favorites::capacity]={};
-    float lon[favorites::capacity]={};
-    float lat[favorites::capacity]={};
-    bool hasGeo[favorites::capacity]={};
-    unsigned bitrate[favorites::capacity]={};
-    unsigned routeCount[favorites::capacity]={};
-    unsigned count=0;
-    unsigned inView=0;
-    unsigned total=0;
-    float reqLon=0,reqLat=0;
-    int reqZoom=1;
-    unsigned reqOffset=0;
-};
-
-bool fetchCompactRelayToStaged(const char* url,StagedRelayCatalog& out,network::CancelCheck cancelled=nullptr) {
+bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::CancelCheck cancelled,bool random=false) {
     out.count=0;out.inView=0;out.total=0;
     if(cancelled&&cancelled())return false;
     esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=1800;
@@ -255,16 +247,16 @@ bool fetchCompactRelayToStaged(const char* url,StagedRelayCatalog& out,network::
     if(!(cancelled&&cancelled())&&esp_http_client_open(client,0)==ESP_OK&&
        !(cancelled&&cancelled())&&esp_http_client_fetch_headers(client)>=0&&
        !(cancelled&&cancelled())&&esp_http_client_get_status_code(client)==200){
-        DynamicJsonDocument doc(18432);
+        DynamicJsonDocument doc(random?3072:18432);
         radio::BoundedHttpStream stream(client,cancelled);
         auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
-        if(!(cancelled&&cancelled())&&!err&&doc.is<JsonObject>()&&doc["stations"].is<JsonArray>()){
+        if(!(cancelled&&cancelled())&&!err&&doc.is<JsonObject>()){
             out.total=doc["total"]|0u;
             out.inView=doc["inView"]|out.total;
-            for(auto item:doc["stations"].as<JsonArray>()){
-                if(n>=favorites::capacity)break;
+            auto add=[&](JsonVariant item){
+                if(n>=favorites::capacity)return;
                 const char* id=item["id"]|"";
-                if(!favorites::validId(id))continue;
+                if(!favorites::validId(id))return;
                 unsigned br=item["br"]|128u;
                 if(br<32||br>320)br=128;
                 auto& text=out.text[n];
@@ -279,7 +271,7 @@ bool fetchCompactRelayToStaged(const char* url,StagedRelayCatalog& out,network::
                         rc++;
                     }
                 }
-                if(!rc)continue;
+                if(!rc)return;
                 strcpy(text.id,id);
                 const char* name=item["n"]|"RADIO";
                 size_t nlen=strnlen(name,sizeof(text.name)-1);
@@ -301,6 +293,12 @@ bool fetchCompactRelayToStaged(const char* url,StagedRelayCatalog& out,network::
                 if(cl>65535u)cl=65535u;
                 out.clusters[n]=static_cast<uint16_t>(cl?cl:1u);
                 n++;
+            };
+            if(random){
+                add(doc["station"]);
+                out.total=out.inView=n;
+            } else {
+                for(auto item:doc["stations"].as<JsonArray>())add(item);
             }
         }
     }
@@ -309,7 +307,7 @@ bool fetchCompactRelayToStaged(const char* url,StagedRelayCatalog& out,network::
     return n>0;
 }
 
-void commitStagedCatalog(const StagedRelayCatalog& staged) {
+void commitStagedCatalog(const StagedCatalog& staged) {
     for(unsigned i=0;i<staged.count;++i){
         activeText[i]=staged.text[i];
         auto& text=activeText[i];
@@ -332,19 +330,6 @@ void commitStagedCatalog(const StagedRelayCatalog& staged) {
     activeInView=staged.inView;
 }
 
-bool loadCompactRelayCatalog(const char* url,unsigned& totalOut) {
-    totalOut=0;
-    auto* staged=new (std::nothrow) StagedRelayCatalog();
-    if(!staged)return false;
-    bool ok=fetchCompactRelayToStaged(url,*staged,nullptr);
-    if(ok){
-        totalOut=staged->total;
-        commitStagedCatalog(*staged);
-    }
-    delete staged;
-    return ok;
-}
-
 unsigned relayRegionOffset=0;
 float relayRegionLon=0,relayRegionLat=0;
 int relayRegionZoom=1;
@@ -361,21 +346,195 @@ bool isAsyncExploreCancelled() {
     return asyncLatestGen.load(std::memory_order_relaxed)!=asyncActiveGen.load(std::memory_order_relaxed);
 }
 
+enum class DirectoryRequest {RelayRegion,PublicRegion,Search,Random};
 bool asyncReqPending=false;
+DirectoryRequest asyncReqKind=DirectoryRequest::RelayRegion;
+char asyncReqQuery[40]="",asyncReqCountry[3]="";
+unsigned asyncReqOffset=0;
+
 char asyncReqBase[192]="";
 float asyncReqLon=0,asyncReqLat=0;
 int asyncReqZoom=1;
 DirectoryPage asyncReqPage=DirectoryPage::First;
 uint32_t asyncReqGen=0;
 
-StagedRelayCatalog* asyncReadyCat=nullptr;
+StagedCatalog* asyncReadyCat=nullptr;
 uint32_t asyncReadyGen=0;
 bool asyncReadyOk=false;
+DirectoryRequest asyncReadyKind=DirectoryRequest::RelayRegion;
+DirectoryPage asyncReadyPage=DirectoryPage::First;
+
+catalog::RemoteState remoteState{};
+catalog::RemoteCommand remotePending{};
+char remoteTitle[96]={};
+char remoteBase[192]={};
+bool remoteEnabled=false;
+uint32_t remoteRevision=0;
+std::atomic<bool> remoteExploreQueued{false};
+
+bool remoteHttp(const char* url,char* response,size_t responseCap,const char* payload=nullptr) {
+    esp_http_client_config_t cfg={};
+    cfg.url=url;cfg.timeout_ms=1100;cfg.disable_auto_redirect=true;
+    cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=512;cfg.buffer_size_tx=512;
+    cfg.method=payload?HTTP_METHOD_POST:HTTP_METHOD_GET;
+    auto client=esp_http_client_init(&cfg);
+    if(!client)return false;
+    const int len=payload?int(strlen(payload)):0;
+    if(payload)esp_http_client_set_header(client,"Content-Type","application/json");
+    bool ok=false;
+    if(esp_http_client_open(client,len)==ESP_OK&&
+       (!payload||esp_http_client_write(client,payload,len)==len)){
+        const int status=esp_http_client_fetch_headers(client);
+        if(status>=0&&esp_http_client_get_status_code(client)==200){
+            ok=true;
+            if(response&&responseCap>1){
+                const int maxRead=int(responseCap-1);
+                const int n=esp_http_client_read_response(client,response,maxRead);
+                ok=n>0&&n<=maxRead&&esp_http_client_is_complete_data_received(client);
+                if(ok)response[n]=0;
+            }
+        }
+    }
+    esp_http_client_cleanup(client);
+    return ok;
+}
+
+catalog::RemoteCommand decodeRemote(JsonVariantConst cmd) {
+    using Action=catalog::RemoteAction;
+    catalog::RemoteCommand out{};
+    const char* name=cmd["cmd"]|"";
+    auto value=cmd["value"];
+    if(!strcmp(name,"tune")){
+        const char* url=cmd["url"]|"";
+        if(!radio::validStreamUrl(url))return out;
+        out.action=Action::Tune;
+        strlcpy(out.url,url,sizeof(out.url));
+        strlcpy(out.name,cmd["name"]|"RADIO",sizeof(out.name));
+        strlcpy(out.country,cmd["country"]|"",sizeof(out.country));
+        out.value=cmd["bitrate"]|128;
+    } else if(!strcmp(name,"stop"))out.action=Action::Stop;
+    else if(!strcmp(name,"random"))out.action=Action::Random;
+    else if(!strcmp(name,"volume")&&value.is<int>()){
+        out.action=Action::Volume;out.value=value.as<int>();
+    } else if(!strcmp(name,"sleep")&&value.is<int>()){
+        out.action=Action::Sleep;out.value=value.as<int>();
+    } else if(!strcmp(name,"eq")){
+        const char* preset=value|"";
+        if(!strcmp(preset,"FLAT"))out.value=0;
+        else if(!strcmp(preset,"VOICE"))out.value=1;
+        else if(!strcmp(preset,"WARM"))out.value=2;
+        else return out;
+        out.action=Action::Eq;
+    } else if(!strcmp(name,"mute")||!strcmp(name,"rec")){
+        out.action=!strcmp(name,"mute")?Action::Mute:Action::Record;
+        out.value=value.is<bool>()?int(value.as<bool>()):-1;
+    }
+    return out;
+}
+
+// Worker-exclusive scratch buffers kept off the FreeRTOS task stack to avoid
+// stack overflow during concurrent esp_http_client + lwIP + ArduinoJson calls.
+struct RemoteScratch {
+    catalog::RemoteState snapshot{};
+    char base[sizeof(remoteBase)]={};
+    char url[256]={};
+    char ioBuf[768]={};
+    StaticJsonDocument<768> doc;
+};
+RemoteScratch remoteScratch;
+
+void serviceRemote() {
+    static uint64_t lastSeq=0;
+    static uint32_t lastPoll=0,lastPost=0,sentRevision=0,pollInterval=3500;
+    static char lastBase[sizeof(remoteBase)]={};
+    static bool wasEnabled=false,catchUp=false;
+    uint32_t revision=0;
+    bool pending=false;
+    remoteScratch.base[0]=0;
+    xSemaphoreTake(asyncMutex,portMAX_DELAY);
+    if(remoteEnabled){
+        strlcpy(remoteScratch.base,remoteBase,sizeof(remoteScratch.base));
+        revision=remoteRevision;
+        remoteScratch.snapshot=remoteState;
+        pending=remotePending.action!=catalog::RemoteAction::None;
+    }
+    xSemaphoreGive(asyncMutex);
+    if(!remoteScratch.base[0]){wasEnabled=false;return;}
+    const uint32_t now=millis();
+    if(!wasEnabled||strcmp(lastBase,remoteScratch.base)){
+        if(strcmp(lastBase,remoteScratch.base)){
+            strlcpy(lastBase,remoteScratch.base,sizeof(lastBase));
+            lastSeq=0;catchUp=false;
+        }
+        lastPoll=now-3500;lastPost=now-3500;sentRevision=0;pollInterval=3500;wasEnabled=true;
+    }
+    size_t len=strlen(remoteScratch.base);
+    while(len&&remoteScratch.base[len-1]=='/')--len;
+    if(!pending&&!remoteExploreQueued.load()&&now-lastPoll>=pollInterval){
+        lastPoll=now;
+        snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=%" PRIu64,
+                 int(len),remoteScratch.base,catchUp?uint64_t{0}:lastSeq);
+        if(remoteHttp(remoteScratch.url,remoteScratch.ioBuf,512)){
+            pollInterval=3500;
+            remoteScratch.doc.clear();
+            if(!deserializeJson(remoteScratch.doc,remoteScratch.ioBuf,DeserializationOption::NestingLimit(5))&&
+               remoteScratch.doc["seq"].is<uint64_t>()){
+                const uint64_t seq=remoteScratch.doc["seq"].as<uint64_t>();
+                const bool restarted=seq<lastSeq&&!catchUp;
+                if(restarted)sentRevision=0;
+                const auto event=(seq!=lastSeq||catchUp)?decodeRemote(remoteScratch.doc["cmd"]):catalog::RemoteCommand{};
+                catchUp=restarted&&seq!=0&&event.action==catalog::RemoteAction::None;
+                lastSeq=seq;
+                xSemaphoreTake(asyncMutex,portMAX_DELAY);
+                if(remoteEnabled&&!strcmp(remoteScratch.base,remoteBase)){
+                    strlcpy(remoteTitle,remoteScratch.doc["title"]|"",sizeof(remoteTitle));
+                    remotePending=event;
+                }
+                xSemaphoreGive(asyncMutex);
+            }
+        } else {
+            pollInterval=8000;
+        }
+        // Give a newly queued directory request and any returned command priority.
+        return;
+    }
+    if(revision&&(revision!=sentRevision||now-lastPost>=30000)&&now-lastPost>=500&&!remoteExploreQueued.load()){
+        lastPost=now;
+        remoteScratch.doc.clear();
+        const auto& snap=remoteScratch.snapshot;
+        remoteScratch.doc["playing"]=snap.playing;
+        remoteScratch.doc["station"]=static_cast<const char*>(snap.station);
+        remoteScratch.doc["url"]=static_cast<const char*>(snap.url);
+        remoteScratch.doc["vol"]=snap.vol;
+        remoteScratch.doc["muted"]=snap.muted;
+        remoteScratch.doc["eq"]=snap.eq;
+        remoteScratch.doc["sleepMin"]=snap.sleepMin;
+        remoteScratch.doc["rec"]=snap.rec;
+        remoteScratch.doc["theme"]=snap.theme;
+        const size_t n=serializeJson(remoteScratch.doc,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf));
+        snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/state",int(len),remoteScratch.base);
+        if(n<sizeof(remoteScratch.ioBuf)&&remoteHttp(remoteScratch.url,nullptr,0,remoteScratch.ioBuf))sentRevision=revision;
+    }
+}
+
+void searchUrl(char* url,size_t cap,const char* base,int len,const char* query,unsigned offset) {
+    char encoded[3*39+1]={};
+    size_t pos=0;
+    static constexpr char hex[]="0123456789ABCDEF";
+    for(const unsigned char* p=reinterpret_cast<const unsigned char*>(query);*p;++p){
+        const unsigned char c=*p;
+        if(isalnum(c)||c=='-'||c=='_'||c=='.')encoded[pos++]=char(c);
+        else {encoded[pos++]='%';encoded[pos++]=hex[c>>4];encoded[pos++]=hex[c&15];}
+    }
+    snprintf(url,cap,"%.*s/api/device/search?q=%s&offset=%u",len,base,encoded,offset);
+}
 
 void exploreRelayWorker(void*) {
     for(;;){
         ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(100));
-        char base[192]="";
+        char base[192]="",query[40]="",country[3]="";
+        unsigned offset=0;
+        DirectoryRequest kind=DirectoryRequest::RelayRegion;
         float lon=0,lat=0;
         int zoom=1;
         DirectoryPage page=DirectoryPage::First;
@@ -386,42 +545,50 @@ void exploreRelayWorker(void*) {
         bool haveReq=false;
         if(xSemaphoreTake(asyncMutex,pdMS_TO_TICKS(50))==pdTRUE){
             if(asyncReqPending){
-                strncpy(base,asyncReqBase,sizeof(base)-1);
+                strlcpy(base,asyncReqBase,sizeof(base));
+                strlcpy(query,asyncReqQuery,sizeof(query));
+                kind=asyncReqKind;offset=asyncReqOffset;
                 lon=asyncReqLon;lat=asyncReqLat;zoom=asyncReqZoom;
                 page=asyncReqPage;gen=asyncReqGen;
                 baseOff=relayRegionOffset;prevLon=relayRegionLon;prevLat=relayRegionLat;prevZoom=relayRegionZoom;
+                strlcpy(country,asyncReqCountry,sizeof(country));
                 asyncReqPending=false;
+                remoteExploreQueued=false;
                 haveReq=true;
             }
             xSemaphoreGive(asyncMutex);
         }
-        if(!haveReq)continue;
+        if(!haveReq){serviceRemote();continue;}
         asyncBusyFlag.store(true,std::memory_order_release);
 
         unsigned off=0;
         float qLon=lon,qLat=lat;
         int qZoom=zoom<0?0:zoom>7?7:zoom;
         bool validPage=true;
-        if(page==DirectoryPage::Previous){
+        if(kind==DirectoryRequest::RelayRegion&&page==DirectoryPage::Previous){
             if(baseOff<24)validPage=false;
             else{off=baseOff-24;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;}
-        } else if(page==DirectoryPage::Next){
+        } else if(kind==DirectoryRequest::RelayRegion&&page==DirectoryPage::Next){
             off=baseOff+24;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;
         }
 
-        StagedRelayCatalog* staged=nullptr;
+        StagedCatalog* staged=nullptr;
         bool ok=false;
-        if(validPage&&base[0]){
-            staged=new (std::nothrow) StagedRelayCatalog();
+        asyncActiveGen.store(gen,std::memory_order_relaxed);
+        if(validPage&&(base[0]||country[0])){
+            staged=new (std::nothrow) StagedCatalog();
             if(staged){
-                size_t blen=strlen(base);
-                while(blen>0&&base[blen-1]=='/')blen--;
-                char url[256];
-                snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
-                         int(blen),base,qLon,qLat,qZoom,off);
-                asyncActiveGen.store(gen,std::memory_order_relaxed);
-                ok=fetchCompactRelayToStaged(url,*staged,isAsyncExploreCancelled);
-                if(ok){
+                if(kind==DirectoryRequest::PublicRegion){
+                    ok=fetchPublicDirectory(country,offset,*staged,isAsyncExploreCancelled);
+                } else {
+                    size_t blen=strlen(base);
+                    while(blen&&base[blen-1]=='/')--blen;
+                    char url[384];
+                    if(kind==DirectoryRequest::Search)searchUrl(url,sizeof(url),base,int(blen),query,offset);
+                    else if(kind==DirectoryRequest::Random)snprintf(url,sizeof(url),"%.*s/api/device/random",int(blen),base);
+                    else snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
+                                  int(blen),base,qLon,qLat,qZoom,off);
+                    ok=fetchCompactRelayToStaged(url,*staged,isAsyncExploreCancelled,kind==DirectoryRequest::Random);
                     staged->reqLon=qLon;staged->reqLat=qLat;staged->reqZoom=qZoom;staged->reqOffset=off;
                 }
             }
@@ -436,7 +603,7 @@ void exploreRelayWorker(void*) {
                 } else {
                     asyncReadyOk=false;
                 }
-                asyncReadyGen=gen;
+                asyncReadyGen=gen;asyncReadyKind=kind;asyncReadyPage=page;
                 asyncReadyFlag.store(true,std::memory_order_release);
             }
             if(!asyncReqPending)asyncBusyFlag.store(false,std::memory_order_release);
@@ -450,7 +617,7 @@ bool ensureAsyncExplorer() {
     if(!asyncMutex)asyncMutex=xSemaphoreCreateMutex();
     if(!asyncMutex)return false;
     if(!asyncTaskHandle){
-        if(xTaskCreatePinnedToCore(exploreRelayWorker,"roamer-dir",5120,nullptr,1,&asyncTaskHandle,0)!=pdPASS){
+        if(xTaskCreatePinnedToCore(exploreRelayWorker,"roamer-dir",8192,nullptr,1,&asyncTaskHandle,0)!=pdPASS){
             asyncTaskHandle=nullptr;
             return false;
         }
@@ -459,37 +626,25 @@ bool ensureAsyncExplorer() {
 }
 }
 
-bool exploreRelay(const char* relayBase,float longitude,float latitude,int zoom,DirectoryPage page) {
-    if(!relayBase||!*relayBase)return false;
-    if(page==DirectoryPage::Previous){
-        if(relayRegionOffset<24)return false;
-        relayRegionOffset-=24;
-    } else if(page==DirectoryPage::Next){
-        relayRegionOffset+=24;
-    } else {
-        relayRegionOffset=0;relayRegionLon=longitude;relayRegionLat=latitude;
-        relayRegionZoom=zoom<0?0:zoom>7?7:zoom;
+static uint32_t startDirectoryRequest(DirectoryRequest kind,const char* relayBase,float longitude,float latitude,
+                                      int zoom,DirectoryPage page,const char* query="",unsigned offset=0) {
+    if((kind!=DirectoryRequest::PublicRegion&&(!relayBase||!*relayBase))||!ensureAsyncExplorer())return 0;
+    const char* country="";
+    if(kind==DirectoryRequest::PublicRegion){
+        const bool continuing=page!=DirectoryPage::First&&lastCountry[0];
+        country=continuing?lastCountry:directoryCountry(longitude,latitude);
+        if(!country||!*country||(page==DirectoryPage::Previous&&!priorCount))return 0;
+        offset=page==DirectoryPage::Previous?priorOffsets[priorCount-1]:continuing?nextOffset:0;
     }
-    size_t blen=strlen(relayBase);
-    while(blen>0&&relayBase[blen-1]=='/')blen--;
-    char url[256];
-    snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
-             int(blen),relayBase,relayRegionLon,relayRegionLat,relayRegionZoom,relayRegionOffset);
-    unsigned total=0;
-    if(loadCompactRelayCatalog(url,total))return true;
-    if(page==DirectoryPage::Next&&relayRegionOffset>=24)relayRegionOffset-=24;
-    return false;
-}
-
-uint32_t startExploreRelayAsync(const char* relayBase,float longitude,float latitude,int zoom,DirectoryPage page) {
-    if(!relayBase||!*relayBase||!ensureAsyncExplorer())return 0;
     uint32_t gen=asyncLatestGen.fetch_add(1,std::memory_order_acq_rel)+1;
     if(gen==0)gen=asyncLatestGen.fetch_add(1,std::memory_order_acq_rel)+1;
     if(xSemaphoreTake(asyncMutex,pdMS_TO_TICKS(50))==pdTRUE){
         if(asyncReadyCat){delete asyncReadyCat;asyncReadyCat=nullptr;}
         asyncReadyFlag.store(false,std::memory_order_release);
-        strncpy(asyncReqBase,relayBase,sizeof(asyncReqBase)-1);
-        asyncReqBase[sizeof(asyncReqBase)-1]=0;
+        strlcpy(asyncReqBase,relayBase?relayBase:"",sizeof(asyncReqBase));
+        strlcpy(asyncReqQuery,query,sizeof(asyncReqQuery));
+        strlcpy(asyncReqCountry,country,sizeof(asyncReqCountry));
+        asyncReqKind=kind;asyncReqOffset=offset;remoteExploreQueued=true;
         asyncReqLon=longitude;asyncReqLat=latitude;asyncReqZoom=zoom;
         asyncReqPage=page;asyncReqGen=gen;
         asyncReqPending=true;
@@ -501,24 +656,39 @@ uint32_t startExploreRelayAsync(const char* relayBase,float longitude,float lati
     return 0;
 }
 
-AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration) {
+uint32_t startExploreRelayAsync(const char* base,float lon,float lat,int zoom,DirectoryPage page) {
+    return startDirectoryRequest(DirectoryRequest::RelayRegion,base,lon,lat,zoom,page);
+}
+uint32_t startExploreAsync(float lon,float lat,DirectoryPage page) {
+    return startDirectoryRequest(DirectoryRequest::PublicRegion,nullptr,lon,lat,0,page);
+}
+uint32_t startSearchRelayAsync(const char* base,const char* query,unsigned offset) {
+    return startDirectoryRequest(DirectoryRequest::Search,base,0,0,0,DirectoryPage::First,query,offset);
+}
+uint32_t startRandomRelayAsync(const char* base) {
+    return startDirectoryRequest(DirectoryRequest::Random,base,0,0,0,DirectoryPage::First);
+}
+
+AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* total) {
     if(!expectedGeneration||!asyncMutex)return AsyncExploreStatus::Idle;
     if(!asyncReadyFlag.load(std::memory_order_acquire)){
         return (asyncBusyFlag.load(std::memory_order_acquire)&&
                 asyncLatestGen.load(std::memory_order_relaxed)==expectedGeneration)
                ?AsyncExploreStatus::Pending:AsyncExploreStatus::Idle;
     }
-    StagedRelayCatalog* cat=nullptr;
+    StagedCatalog* cat=nullptr;
     uint32_t gen=0;
     bool ok=false;
-    if(xSemaphoreTake(asyncMutex,pdMS_TO_TICKS(20))==pdTRUE){
+    DirectoryRequest kind=DirectoryRequest::RelayRegion;
+    DirectoryPage page=DirectoryPage::First;
+    if(xSemaphoreTake(asyncMutex,0)==pdTRUE){
         if(asyncReadyFlag.load(std::memory_order_relaxed)){
             cat=asyncReadyCat;asyncReadyCat=nullptr;
-            gen=asyncReadyGen;ok=asyncReadyOk;
+            gen=asyncReadyGen;ok=asyncReadyOk;kind=asyncReadyKind;page=asyncReadyPage;
             asyncReadyFlag.store(false,std::memory_order_release);
         }
         xSemaphoreGive(asyncMutex);
-    }
+    } else return AsyncExploreStatus::Pending;
     if(gen!=expectedGeneration){
         if(cat)delete cat;
         return AsyncExploreStatus::Idle;
@@ -528,10 +698,22 @@ AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration) {
         return AsyncExploreStatus::Failed;
     }
     commitStagedCatalog(*cat);
-    relayRegionLon=cat->reqLon;
-    relayRegionLat=cat->reqLat;
-    relayRegionZoom=cat->reqZoom;
-    relayRegionOffset=cat->reqOffset;
+    if(kind==DirectoryRequest::RelayRegion){
+        relayRegionLon=cat->reqLon;relayRegionLat=cat->reqLat;
+        relayRegionZoom=cat->reqZoom;relayRegionOffset=cat->reqOffset;
+    } else if(kind==DirectoryRequest::PublicRegion){
+        if(page==DirectoryPage::First||!lastCountry[0]){strcpy(lastCountry,cat->country);priorCount=0;}
+        else if(page==DirectoryPage::Previous&&priorCount)--priorCount;
+        else {
+            if(priorCount==sizeof(priorOffsets)/sizeof(*priorOffsets)){
+                memmove(priorOffsets,priorOffsets+1,sizeof(priorOffsets)-sizeof(*priorOffsets));
+                --priorCount;
+            }
+            priorOffsets[priorCount++]=currentOffset;
+        }
+        currentOffset=cat->reqOffset;nextOffset=cat->reqOffset+cat->rawCount;
+    }
+    if(total)*total=cat->total;
     delete cat;
     return AsyncExploreStatus::Applied;
 }
@@ -539,95 +721,42 @@ AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration) {
 void cancelExploreRelayAsync() {
     asyncLatestGen.fetch_add(1,std::memory_order_acq_rel);
     if(asyncMutex&&xSemaphoreTake(asyncMutex,pdMS_TO_TICKS(20))==pdTRUE){
-        asyncReqPending=false;
+        asyncReqPending=false;remoteExploreQueued=false;
         if(asyncReadyCat){delete asyncReadyCat;asyncReadyCat=nullptr;}
         asyncReadyFlag.store(false,std::memory_order_release);
         xSemaphoreGive(asyncMutex);
     }
 }
 
-bool searchRelay(const char* relayBase,const char* query,unsigned offset,unsigned& totalOut) {
-    totalOut=0;
-    if(!relayBase||!*relayBase)return false;
-    size_t blen=strlen(relayBase);
-    while(blen>0&&relayBase[blen-1]=='/')blen--;
-    char encoded[180]={};size_t pos=0;
-    static const char hex[]="0123456789ABCDEF";
-    for(const unsigned char* p=(const unsigned char*)(query?query:"");*p&&pos+4<sizeof(encoded);p++){
-        unsigned char c=*p;
-        if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'){
-            encoded[pos++]=char(c);
-        } else {
-            encoded[pos++]='%';encoded[pos++]=hex[c>>4];encoded[pos++]=hex[c&15];
-        }
+void configureRemote(const char* base,bool enabled) {
+    if(!asyncTaskHandle&&(!enabled||!ensureAsyncExplorer()))return;
+    if(xSemaphoreTake(asyncMutex,0)!=pdTRUE)return;
+    const bool changed=remoteEnabled!=enabled||(enabled&&strcmp(base,remoteBase));
+    if(changed){
+        remoteEnabled=enabled;
+        if(enabled)strlcpy(remoteBase,base,sizeof(remoteBase));
+        remoteTitle[0]=0;remotePending={};
     }
-    encoded[pos]=0;
-    char url[320];
-    snprintf(url,sizeof(url),"%.*s/api/device/search?q=%s&offset=%u",int(blen),relayBase,encoded,offset);
-    return loadCompactRelayCatalog(url,totalOut);
+    xSemaphoreGive(asyncMutex);
+    if(changed)xTaskNotifyGive(asyncTaskHandle);
 }
 
-bool randomRelay(const char* relayBase,float& lonOut,float& latOut) {
-    if(!relayBase||!*relayBase)return false;
-    size_t blen=strlen(relayBase);
-    while(blen>0&&relayBase[blen-1]=='/')blen--;
-    char url[240];
-    snprintf(url,sizeof(url),"%.*s/api/device/random",int(blen),relayBase);
-    esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=2500;
-    cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
-    auto client=esp_http_client_init(&cfg);if(!client)return false;
-    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.22");
-    bool ok=false;
-    if(esp_http_client_open(client,0)==ESP_OK&&esp_http_client_fetch_headers(client)>=0&&esp_http_client_get_status_code(client)==200){
-        DynamicJsonDocument doc(2048);
-        radio::BoundedHttpStream stream(client);
-        auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
-        if(!err&&doc.is<JsonObject>()&&doc["station"].is<JsonObject>()){
-            auto item=doc["station"];
-            const char* id=item["id"]|"";
-            if(favorites::validId(id)){
-                auto& text=activeText[0];
-                Station candidate={};
-                if(item["u"].is<JsonArray>()){
-                    for(auto u:item["u"].as<JsonArray>()){
-                        if(candidate.routeCount>=2)break;
-                        const char* route=u|"";
-                        if(!radio::validStreamUrl(route))continue;
-                        if(candidate.routeCount&&!strcmp(route,text.urls[0]))continue;
-                        strcpy(text.urls[candidate.routeCount],route);
-                        candidate.urls[candidate.routeCount]=text.urls[candidate.routeCount];
-                        candidate.routeCount++;
-                    }
-                }
-                if(candidate.routeCount){
-                    strcpy(text.id,id);
-                    const char* name=item["n"]|"RADIO";
-                    size_t nlen=strnlen(name,sizeof(text.name)-1);
-                    memcpy(text.name,name,nlen);text.name[nlen]=0;
-                    unsigned used=0;
-                    for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
-                        if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
-                    text.label[used]=0;
-                    if(!used)strcpy(text.label,"RADIO");
-                    const char* cc=item["cc"]|"??";
-                    strcpy(text.country,strlen(cc)==2?cc:"??");
-                    copyTag(text.genre,item["g"]|"RADIO");
-                    unsigned br=item["br"]|128u;
-                    if(br<32||br>320)br=128;
-                    candidate.id=text.id;candidate.name=text.name;candidate.displayName=text.label;
-                    candidate.country=text.country;candidate.genre=text.genre;candidate.bitrate=br;
-                    candidate.lon=item["lo"]|0.f;candidate.lat=item["la"]|0.f;
-                    candidate.hasGeo=(item["geo"]|0)!=0&&favorites::validGeo(candidate.lon,candidate.lat);
-                    activeClusters[0]=1;
-                    activeStations[0]=candidate;
-                    activeCount=1;activeInView=1;
-                    lonOut=candidate.lon;latOut=candidate.lat;
-                    ok=true;
-                }
-            }
-        }
+bool publishRemoteState(const catalog::RemoteState& snapshot) {
+    if(!asyncMutex||xSemaphoreTake(asyncMutex,0)!=pdTRUE)return false;
+    remoteState=snapshot;
+    ++remoteRevision;
+    xSemaphoreGive(asyncMutex);
+    xTaskNotifyGive(asyncTaskHandle);
+    return true;
+}
+
+catalog::RemoteCommand takeRemoteCommand(char* title,size_t cap) {
+    catalog::RemoteCommand result{};
+    if(asyncMutex&&xSemaphoreTake(asyncMutex,0)==pdTRUE){
+        strlcpy(title,remoteTitle,cap);
+        result=remotePending;remotePending={};
+        xSemaphoreGive(asyncMutex);
     }
-    esp_http_client_close(client);esp_http_client_cleanup(client);
-    return ok;
+    return result;
 }
 }

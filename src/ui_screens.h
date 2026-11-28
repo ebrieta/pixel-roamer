@@ -12,6 +12,9 @@
 #include "wifi_settings.h"
 #include "lab_stream.h"
 
+#include "solar_time.h"
+#include <time.h>
+
 namespace ui {
 #include "night_lights.inc"
 
@@ -98,7 +101,7 @@ inline bool initCanvas(M5Canvas& c,uint8_t themeIdx=THEME_CLASSIC) {
     return true;
 }
 
-enum class View : uint8_t {Globe, Browser, Search, Diagnostics, Help};
+enum class View : uint8_t {Globe, Browser, Search, Diagnostics, Help, Clock};
 
 struct BeaconPos {
     int16_t x=0,y=0;
@@ -147,6 +150,13 @@ struct HudModel {
     unsigned pcmPerSecond;
     uint8_t eqPhase;
     radio::Stats audio;
+    int64_t utcEpoch;
+    solar::SunPos sun;
+    float stationLon,stationLat;
+    const char* trackTitle;
+    uint32_t titleAgeMs,uptimeMs;
+    unsigned sleepMin;
+    bool recording;
 };
 
 struct BrowserItem {
@@ -284,6 +294,28 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
     const int r=radii[zoom&7];
     const int rInner2=(r>3)?(r-2)*(r-2):0;
 
+    constexpr float RAD=3.1415926535f/180.f;
+    const bool hasSun=!skyMode&&m.utcEpoch>=1700000000;
+    const float sl=sinf(m.cursorLon*RAD),cl=cosf(m.cursorLon*RAD);
+    const float sp=sinf(m.cursorLat*RAD),cp=cosf(m.cursorLat*RAD);
+    const float sinSunLat=sinf(m.sun.latDeg*RAD),cosSunLat=cosf(m.sun.latDeg*RAD);
+    const float sunLonRad=m.sun.lonDeg*RAD;
+    // Work in the same Cartesian basis as the projected globe and light cloud.
+    const float sunX=cosSunLat*sinf(sunLonRad),sunY=sinSunLat,sunZ=cosSunLat*cosf(sunLonRad);
+    const float sunEast=sunX*cl-sunZ*sl,sunDepth=sunX*sl+sunZ*cl;
+    const float sunNorth=sunY*cp-sunDepth*sp,sunFront=sunY*sp+sunDepth*cp;
+    const float inverseRadius=1.0f/r;
+    auto shade=[&](int dx,int dy,uint8_t color){
+        if(!hasSun||(color!=C_BG_CARD&&color!=C_OCEAN_HI&&color!=C_LAND_DARK&&color!=C_LAND_HI))return color;
+        const float x=dx*inverseRadius,y=-dy*inverseRadius;
+        const float z=sqrtf(fmaxf(0.0f,1.0f-x*x-y*y));
+        const float dot=x*sunEast+y*sunNorth+z*sunFront;
+        if(color==C_BG_CARD&&dot>=0.08f)return uint8_t(C_OCEAN_HI);
+        if(color==C_OCEAN_HI&&dot< -0.10f)return uint8_t(C_BG_CARD);
+        if(color==C_LAND_HI&&dot< -0.10f)return uint8_t(C_LAND_DARK);
+        return color;
+    };
+
     // 1. Copy terrain framebuffer from roamer into left 135x135 of the 4-bit canvas.
     // Calm bright coastlines (6 -> C_LAND_HI) and strip legacy markers/density (0/7/8/11)
     // inside the Earth disc so our fine 3D night-lights & airy star beacons shine cleanly!
@@ -297,6 +329,7 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
                 if(dx*dx+dy*dy<rInner2){
                     if(p==0||p==7||p==8||p==11)p=C_BG_CARD;
                     else if(p==C_MINT)p=C_LAND_HI;
+                    p=shade(dx,dy,p);
                 }
             }
             c.drawPixel(x,y,p);
@@ -313,7 +346,7 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
                 for(int x=1;x<133;++x){
                     uint8_t p=roamer_pixel_at(rowOff+x);
                     if(p==C_LAND_DARK||p==C_LAND_HI){
-                        c.fillRect(x,y,tile,tile,p);
+                        c.fillRect(x,y,tile,tile,shade(x-67,y-67,p));
                     }
                 }
             }
@@ -322,7 +355,7 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
                 for(int x=1;x<133;++x){
                     uint8_t p=roamer_pixel_at(rowOff+x);
                     if(p==C_MINT){
-                        c.fillRect(x,y,2,2,C_LAND_HI);
+                        c.fillRect(x,y,2,2,shade(x-67,y-67,C_LAND_HI));
                     }
                 }
             }
@@ -334,9 +367,6 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
         }
 
         // 2b. 1,600-point 3D Night-Lights cloud (Flash DROM, <0.4ms) with atmospheric limb dimming!
-        constexpr float RAD=3.1415926535f/180.f;
-        const float sl=sinf(m.cursorLon*RAD),cl=cosf(m.cursorLon*RAD);
-        const float sp=sinf(m.cursorLat*RAD),cp=cosf(m.cursorLat*RAD);
         auto glowPix=[&](int gx,int gy,uint8_t col){
             if(gx<2||gx>132||gy<2||gy>132)return;
             uint32_t cur=c.readPixelValue(gx,gy);
@@ -347,6 +377,8 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
         for(unsigned i=0;i<sizeof(NIGHT_LIGHTS)/sizeof(*NIGHT_LIGHTS);++i){
             const auto& nl=NIGHT_LIGHTS[i];
             float vx=nl.x*(1.f/32767.f),vy=nl.y*(1.f/32767.f),vz=nl.z*(1.f/32767.f);
+            const float dot=vx*sunX+vy*sunY+vz*sunZ;
+            if(hasSun&&dot>=0.08f)continue;
             float rx=vx*cl-vz*sl;
             float tz=vx*sl+vz*cl;
             float ry=vy*cp-tz*sp;
@@ -355,7 +387,7 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
             int sx=int(67.f+rx*float(r)+0.5f);
             int sy=int(67.f-ry*float(r)+0.5f);
             if(sx<2||sx>132||sy<2||sy>132)continue;
-            int lvl=nl.level;
+            int lvl=hasSun&&dot>=-0.10f?1:nl.level;
             if(rz<0.32f&&lvl>1)lvl--;
             if(lvl>=3){
                 glowPix(sx-1,sy,C_LIGHT_LO);glowPix(sx+1,sy,C_LIGHT_LO);
@@ -526,6 +558,92 @@ inline void composeGlobe(M5Canvas& c,const GlobeFrameState& gs,const HudModel& m
 }
 
 // Render the right 105x135 HUD panel into the off-screen 4-bit M5Canvas (ZERO flicker!).
+inline const char* eqTag() {
+    switch(radio::eq()){
+        case roamer_audio::EqPreset::Voice:return "EQ:VOX";
+        case roamer_audio::EqPreset::Warm:return "EQ:WRM";
+        default:return "";
+    }
+}
+
+inline void drawTrackTitle(M5Canvas& c,int x,int y,int width,const HudModel& m) {
+    c.setTextSize(1);
+    c.setTextColor(C_CYAN,C_BG_DEEP);
+    const int textWidth=c.textWidth(m.trackTitle);
+    int offset=0;
+    if(textWidth>width){
+        const unsigned cycle=unsigned(textWidth+24);
+        offset=int((m.titleAgeMs>1000?(m.titleAgeMs-1000)/82:0)%cycle);
+    }
+    c.setClipRect(x,y,width,8);
+    c.setCursor(x-offset,y);c.print(m.trackTitle);
+    if(offset){c.setCursor(x-offset+textWidth+24,y);c.print(m.trackTitle);}
+    c.clearClipRect();
+}
+
+inline unsigned bufferPercent(const radio::Stats& s) {
+    const uint32_t capacity=s.localFile?16u*1024u:s.sdActive?160u*1024u:std::max(s.bufferCapacity,1u);
+    return s.buffered>=capacity?100u:unsigned(uint64_t(s.buffered)*100u/capacity);
+}
+
+inline void drawAudioBars(M5Canvas& c,const HudModel& m,int x,int y,int height) {
+    const bool playing=m.audio.state==radio::State::Playing&&!radio::muted();
+    static constexpr uint8_t levels[8][4]={
+        {3,7,5,9},{6,4,9,5},{9,6,4,7},{5,9,7,3},
+        {4,8,6,8},{8,5,8,4},{6,9,5,6},{7,3,9,6}
+    };
+    for(int b=0;b<4;++b){
+        const int h=playing?levels[m.eqPhase&7][b]*height/10:2;
+        const int bx=x+b*7;
+        c.fillRect(bx,y,4,height,C_BG_CARD);
+        c.fillRect(bx,y+height-h,4,h,playing?(b%2?C_MINT:C_AMBER):C_BORDER);
+    }
+}
+
+inline void composeClockScreen(M5Canvas& c,const HudModel& m) {
+    c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
+    const time_t utc=static_cast<time_t>(m.utcEpoch);
+    tm clock{};
+    const bool hasTime=m.utcEpoch>=1700000000&&localtime_r(&utc,&clock);
+    char zone[12]="UPTIME";
+    uint32_t seconds=m.uptimeMs/1000;
+    unsigned hour=(seconds/3600)%24,minute=(seconds/60)%60;
+    seconds%=60;
+    if(hasTime){
+        hour=clock.tm_hour;minute=clock.tm_min;seconds=clock.tm_sec;
+        if(!strftime(zone,sizeof(zone),"%Z",&clock)||!zone[0])strcpy(zone,"UTC");
+    }
+    c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(12,9);c.print(zone);
+    c.setCursor(168,9);c.print("TAB: GLOBE");
+    c.drawFastHLine(12,22,216,C_BORDER);
+
+    c.setTextColor(C_MINT,C_BG_DEEP);c.setTextSize(5);
+    c.setCursor(16,29);c.printf("%02u:%02u",hour,minute);
+    c.setTextSize(2);c.setTextColor(C_MUTED,C_BG_DEEP);
+    c.setCursor(178,49);c.printf(":%02u",unsigned(seconds));
+    c.setTextSize(1);
+
+    c.drawFastHLine(12,75,216,C_BORDER);
+    c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(12,83);
+    c.print(m.nowPlayingName[0]?m.nowPlayingName:"SPACE: PLAY");
+    drawAudioBars(c,m,200,82,25);
+    if(m.notice&&m.notice[0]){
+        c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(12,100);c.print(m.notice);
+    } else if(m.trackTitle[0])drawTrackTitle(c,12,100,181,m);
+    else {
+        c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(12,100);c.print(radio::stateName(m.audio.state));
+    }
+
+    c.fillRect(0,115,ROAMER_WIDTH,20,C_BG_CARD);
+    c.drawFastHLine(0,115,ROAMER_WIDTH,C_BORDER);
+    c.setTextColor(radio::muted()?C_CORAL:C_AMBER,C_BG_CARD);c.setCursor(12,122);
+    if(radio::muted())c.print("MUTE");
+    else c.printf("VOL %u",unsigned(radio::volume())*10);
+    c.setTextColor(C_MINT,C_BG_CARD);c.setCursor(64,122);c.printf("BUF %u%%",bufferPercent(m.audio));
+    if(m.sleepMin){c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(125,122);c.printf("SLP %um",m.sleepMin);}
+    if(m.recording)drawPill(c,200,119,28,13,C_CORAL,C_BG_DEEP,"REC");
+}
+
 inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
     constexpr int PX=135,PW=ROAMER_WIDTH-PX; // x=135..239, width=105
     c.fillRect(PX,0,PW,ROAMER_HEIGHT,C_BG_DEEP);
@@ -533,30 +651,16 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
     c.setTextSize(1);c.setTextWrap(false);
 
     // Row 1: Mode pills (RLY/DIR + SD/RAM + ECO) + Favorite star
-    const bool rly=m.audio.relayActive||radio::relayEnabled();
-    drawPill(c,139,3,24,11,rly?C_MINT:C_BG_CARD,rly?C_BG_DEEP:C_MUTED,rly?"RLY":"DIR");
+    const bool rly=!m.audio.localFile&&(m.audio.relayActive||radio::relayEnabled());
+    drawPill(c,139,3,24,11,rly?C_MINT:C_BG_CARD,rly?C_BG_DEEP:C_MUTED,m.audio.localFile?"FILE":rly?"RLY":"DIR");
     if(m.audio.sdActive)drawPill(c,166,3,22,11,C_BG_CARD,C_MINT,"SD");
     else drawPill(c,166,3,24,11,C_BG_CARD,C_MUTED,"RAM");
-    if(m.economyMode)drawPill(c,191,3,24,11,C_BG_CARD,C_MUTED,"ECO");
+    if(m.recording)drawPill(c,191,3,27,11,C_CORAL,C_BG_DEEP,"REC");
+    else if(m.economyMode)drawPill(c,191,3,24,11,C_BG_CARD,C_MUTED,"ECO");
     if(!m.openExploreCard){
         c.setTextColor(m.isFavorite?C_AMBER:C_BORDER,C_BG_DEEP);
         c.setCursor(228,5);c.print(m.isFavorite?"*":".");
     }
-
-    // 4-bar micro EQ helper (always sits cleanly at x=206..234, y=52..61)
-    auto drawEq=[&](){
-        const bool playingLive=m.audio.state==radio::State::Playing&&!radio::muted();
-        static const uint8_t eqTable[8][4]={
-            {3,7,5,9},{6,4,9,5},{9,6,4,7},{5,9,7,3},
-            {4,8,6,8},{8,5,8,4},{6,9,5,6},{7,3,9,6}
-        };
-        for(int b=0;b<4;b++){
-            int h=playingLive?eqTable[m.eqPhase&7][b]:2;
-            int bx=206+b*7;
-            c.fillRect(bx,52,4,10,C_BG_CARD);
-            c.fillRect(bx,62-h,4,h,playingLive?(b%2?C_MINT:C_AMBER):C_BORDER);
-        }
-    };
 
     if(m.openExploreCard){
         // Open-earth / ocean exploration card: live geography + station richness!
@@ -580,7 +684,7 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
 
         static const char* tierNames[]={"WORLD","HEMI","CONTINENT","COUNTRY","REGION","METRO","CITY","LOCAL"};
         drawPill(c,139,51,62,11,C_BG_CARD,C_ICE,tierNames[roamer_zoom_level()&7]);
-        drawEq();
+        drawAudioBars(c,m,206,52,10);
     } else {
         // Station card (live crosshair-locked preview OR selected station!)
         char line1[17]={},line2[17]={};
@@ -596,16 +700,25 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
         c.setCursor(139,18);c.print(line1);
         if(line2[0]){c.setCursor(139,28);c.print(line2);}
 
-        // Row 3: Readable country name + genre
-        const char* cn=countryName(m.stationCountry);
-        char cshort[10];copyTrunc(cshort,sizeof(cshort),cn,8);
-        c.setTextColor(C_MINT,C_BG_DEEP);
-        c.setCursor(139,39);c.print(cshort);
-        int gx=139+int(strlen(cshort))*6+4;
-        if(gx<228){
-            char gn[14];copyTrunc(gn,sizeof(gn),m.stationGenre?m.stationGenre:"RADIO",(237-gx)/6);
-            c.setTextColor(C_MUTED,C_BG_DEEP);
-            c.setCursor(gx,39);c.print(gn);
+        const auto city=solar::localClockAt(m.utcEpoch,m.stationLon,m.stationLat,m.sun);
+        if(city.valid){
+            c.setTextColor(C_MINT,C_BG_DEEP);c.setCursor(139,39);
+            c.printf("%02d:%02d %s",city.hour,city.minute,solar::phaseTag(city.phase));
+            c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(220,39);
+            c.printf("%.2s",m.stationCountry?m.stationCountry:"");
+        } else {
+            // Row 3: Readable country name + genre
+            const char* cn=countryName(m.stationCountry);
+            char cshort[10];copyTrunc(cshort,sizeof(cshort),cn,8);
+            c.setTextColor(C_MINT,C_BG_DEEP);
+            c.setCursor(139,39);c.print(cshort);
+            int gx=139+int(strlen(cshort))*6+4;
+            if(gx<228){
+                char gn[14];copyTrunc(gn,sizeof(gn),m.stationGenre?m.stationGenre:"RADIO",(237-gx)/6);
+                c.setTextColor(C_MUTED,C_BG_DEEP);
+                c.setCursor(gx,39);c.print(gn);
+            }
+
         }
 
         // Row 4: Codec/Bitrate pill + animated 4-bar live audio EQ
@@ -615,13 +728,13 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
         if(br)snprintf(codec,sizeof(codec),"%s %uK",(active&&m.audio.aac)?"AAC":"MP3",br);
         else snprintf(codec,sizeof(codec),"%s ---",(active&&m.audio.aac)?"AAC":"MP3");
         drawPill(c,139,51,58,11,C_BG_CARD,C_ICE,codec);
-        drawEq();
+        drawAudioBars(c,m,206,52,10);
     }
 
     c.drawFastHLine(139,66,97,C_BORDER);
 
     // Row 5: Action prompt (when aiming a new station/cluster) OR Radio Status LED
-    const bool online=m.networkState<0||m.networkState==2;
+    const bool online=m.audio.localFile||m.networkState<0||m.networkState==2;
     if(!online){
         const char* st=m.networkState==0?"W:WIFI SETUP":m.networkState==1?"WIFI JOINING":"WIFI OFFLINE";
         uint8_t col=m.networkState==3?C_CORAL:C_AMBER;
@@ -656,9 +769,7 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
     }
 
     // Row 6: Visual Buffer Gauge
-    const uint32_t scale=m.audio.sdActive?160u*1024u:(m.audio.bufferCapacity?m.audio.bufferCapacity:1u);
-    const unsigned bufPct=online&&m.audio.state!=radio::State::Demo&&m.audio.state!=radio::State::Stopped
-        ?static_cast<unsigned>(m.audio.buffered>=scale?100u:(uint64_t(m.audio.buffered)*100u/scale)):0u;
+    const unsigned bufPct=bufferPercent(m.audio);
     c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(139,83);c.print("BUF");
     drawGauge(c,159,83,50,7,bufPct,bufPct<25?C_AMBER:C_MINT);
     char bufTxt[16];
@@ -682,6 +793,8 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
         c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(139,108);
         char nt[17];copyTrunc(nt,sizeof(nt),m.notice,16);
         c.print(nt);
+    } else if(m.trackTitle[0]){
+        drawTrackTitle(c,139,108,97,m);
     } else if((m.playingDifferent||m.openExploreCard)&&m.nowPlayingName&&m.nowPlayingName[0]&&
               (m.audio.state==radio::State::Playing||m.audio.state==radio::State::Rebuffer||
                m.audio.state==radio::State::Prebuffer||m.audio.state==radio::State::Connecting)){
@@ -693,16 +806,18 @@ inline void composeRightPanel(M5Canvas& c,const HudModel& m) {
         c.print("+/-:ZOOM [ ]:VOL");
     }
 
-    // Footer bar: discoverable action shortcuts
     c.fillRect(PX+1,121,PW-1,14,C_BG_CARD);
     c.drawFastHLine(PX+1,120,PW-1,C_BORDER);
     c.setCursor(139,124);
-    c.setTextColor(C_AMBER,C_BG_CARD);c.print("C");
-    c.setTextColor(C_MUTED,C_BG_CARD);c.print(":CH  ");
-    c.setTextColor(C_AMBER,C_BG_CARD);c.print("S");
-    c.setTextColor(C_MUTED,C_BG_CARD);c.print(":FIND ");
-    c.setTextColor(C_AMBER,C_BG_CARD);c.print("H");
-    c.setTextColor(C_MUTED,C_BG_CARD);c.print(":?");
+    const char* tag=eqTag();
+    if(*tag){c.setTextColor(C_MINT,C_BG_CARD);c.print(tag);}
+    if(m.sleepMin){
+        c.setCursor(*tag?192:139,124);
+        c.setTextColor(C_AMBER,C_BG_CARD);c.printf("SLP %um",m.sleepMin);
+    }
+    if(!*tag&&!m.sleepMin){
+        c.setTextColor(C_MUTED,C_BG_CARD);c.print("C:CH S:FIND H:?");
+    }
 }
 
 inline void drawNowPlayingFooter(M5Canvas& c,const char* nowName,const radio::Stats& audio,const char* rightHint) {
@@ -730,7 +845,7 @@ inline void drawNowPlayingFooter(M5Canvas& c,const char* nowName,const radio::St
 inline void composeBrowserScreen(M5Canvas& c,
                                  const char* const* tabNames,unsigned tabCount,unsigned activeTab,
                                  const BrowserItem* items,unsigned itemCount,unsigned cursor,
-                                 const char* nowName,const radio::Stats& audio) {
+                                 const char* nowName,const radio::Stats& audio,bool sdTab,bool scanning,const char* notice) {
     c.fillScreen(C_BG_DEEP);
     c.setTextSize(1);c.setTextWrap(false);
 
@@ -766,7 +881,7 @@ inline void composeBrowserScreen(M5Canvas& c,
     constexpr unsigned VISIBLE=6;
     if(!itemCount){
         c.setTextColor(C_MUTED,C_BG_DEEP);
-        c.setCursor(24,58);c.print("NO STATIONS IN THIS BANK");
+        c.setCursor(24,58);c.print(sdTab?(scanning?"SCANNING MICROSD":"NO MP3 OR AAC FILES"):"NO STATIONS IN THIS BANK");
         c.setCursor(24,72);c.print("PRESS , / FOR OTHER TABS");
     } else {
         unsigned top=cursor>=VISIBLE?cursor-VISIBLE+1:0;
@@ -796,7 +911,7 @@ inline void composeBrowserScreen(M5Canvas& c,
 
             c.setTextColor(C_MUTED,bg);
             c.setCursor(174,y+3);
-            c.printf("%3uK",it.bitrate);
+            if(it.bitrate)c.printf("%3uK",it.bitrate);
 
             if(it.isFavorite){
                 c.setTextColor(C_AMBER,bg);
@@ -813,14 +928,14 @@ inline void composeBrowserScreen(M5Canvas& c,
         }
     }
 
-    drawNowPlayingFooter(c,nowName,audio,"ENT:PLAY F:FAV C:MAP");
+    drawNowPlayingFooter(c,nowName,audio,sdTab?(*notice?notice:"ENT:PLAY C:MAP"):"ENT:PLAY F:FAV C:MAP");
 }
 
 inline void composeSearchScreen(M5Canvas& c,
                                 const char* query,bool editing,bool onlineScope,
                                 unsigned totalMatches,unsigned pageOffset,bool searched,
                                 const BrowserItem* items,unsigned itemCount,unsigned cursor,
-                                const char* nowName,const radio::Stats& audio) {
+                                const char* nowName,const radio::Stats& audio,bool loading) {
     c.fillScreen(C_BG_DEEP);
     c.setTextSize(1);c.setTextWrap(false);
 
@@ -835,7 +950,9 @@ inline void composeSearchScreen(M5Canvas& c,
     if(editing){c.setTextColor(C_AMBER,C_BG_CARD);c.print("_");}
     drawPill(c,190,4,46,13,onlineScope?C_MINT:C_BG_DEEP,onlineScope?C_BG_DEEP:C_MUTED,onlineScope?"28K":"108");
 
-    if(!searched){
+    if(loading){
+        c.setTextColor(C_MINT,C_BG_DEEP);c.setCursor(10,48);c.print("SEARCHING...");
+    } else if(!searched){
         c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(10,36);
         c.print(onlineScope?"SEARCH ALL 28,495 STATIONS":"SEARCH 108 BUILT-IN PRESETS");
         c.setTextColor(C_MUTED,C_BG_DEEP);
@@ -881,7 +998,9 @@ inline void composeDiagnosticsScreen(M5Canvas& c,const HudModel& m) {
     const auto& s=m.audio;
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(5,5);
-    c.printf("v0.24 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
+    c.printf("v0.25 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.localFile?"FILE":s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
+    c.setTextColor(C_MINT,C_BG_DEEP);c.setCursor(168,5);c.print(eqTag());
+    if(m.recording)drawPill(c,209,3,27,12,C_CORAL,C_BG_DEEP,"REC");
     c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(5,20);
     c.printf("%s WIFI %d",s.toneStage==1?"TEST WAIT":s.testing?"TEST TONE":radio::stateName(s.state),WiFi.RSSI());
     c.setCursor(174,20);
@@ -905,26 +1024,27 @@ inline void composeHelpScreen(M5Canvas& c) {
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.fillRect(0,0,ROAMER_WIDTH,18,C_BG_CARD);
     c.drawFastHLine(0,18,ROAMER_WIDTH,C_BORDER);
-    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.24 CONTROLS");
+    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.25 CONTROLS");
     c.setTextColor(C_MUTED,C_BG_CARD);c.setCursor(192,5);c.print("H:CLOSE");
 
     struct Row {const char* k1,*d1,*k2,*d2;};
     static const Row rows[]={
-        {",./;","Pan & Aim",  "+/-","Zoom & Split"},
-        {"ENTER","Tune Lock", "SPACE","Play/Stop"},
-        {"C","Channel List",  "S","Search 28K"},
-        {"X","Random Fly",    "Z","Switch Theme"},
-        {"[ ]","Vol(EvenOff)","M / F","Mute / Fav"},
+        {",./;","Pan / Aim", "+/-","Zoom"},
+        {"ENTER","Tune", "SPACE","Play/Stop"},
+        {"C","Channels/SD", "S","Search"},
+        {"[ ]","Volume", "M / F","Mute/Fav"},
         {"N / P","Next/Prev", "B / V","Scan/Page"},
-        {"K / G","Favs/Sky",  "R","Relay/Dir"},
-        {"Q","Eco/Std",       "D / W","Diag/WiFi"},
+        {"O / U","Sleep/Clock", "E / J","EQ/Record"},
+        {"1-9","Recall Mem", "SH+1-9","Save Mem"},
+        {"X / Z","Fly/Theme", "D / W","Diag/WiFi"},
+        {"K / G","Favs/Sky", "Q / R","Eco/Relay"},
     };
     for(unsigned i=0;i<sizeof(rows)/sizeof(*rows);i++){
-        int y=24+int(i)*13;
+        int y=24+int(i)*12;
         c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(6,y);c.print(rows[i].k1);
         c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(42,y);c.print(rows[i].d1);
         c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(126,y);c.print(rows[i].k2);
-        c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(164,y);c.print(rows[i].d2);
+        c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(169,y);c.print(rows[i].d2);
     }
 }
 }

@@ -1,0 +1,11 @@
+*
+!tools/
+!tools/**
+!assets/
+!assets/**
+!simulator/
+!simulator/**
+tools/pve/.env
+**/__pycache__
+assets/.directory-progress.json
+assets/global-catalog.tmp

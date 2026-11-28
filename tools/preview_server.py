@@ -11,6 +11,7 @@ import pathlib
 import random
 import re
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -172,10 +173,11 @@ CURATED_STATIONS,CURATED_IDS=_load_curated_presets()
 class Store:
     def __init__(self,data):
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
-        self._geo_index=[]
-        self._rebuild_geo_index()
-    def _rebuild_geo_index(self):
-        stations=list(self.data.get('stations',[]))
+        self._refresh_lock=threading.Lock()
+        self._geo_index=self._build_geo_index(data)
+    @staticmethod
+    def _build_geo_index(data):
+        stations=list(data.get('stations',[]))
         # When running against the real global catalog, merge our 108 verified presets
         # into the geo index so major world hubs always showcase reliable, crisp stations.
         if len(stations)>=100 and CURATED_STATIONS:
@@ -214,7 +216,7 @@ class Store:
             name_tier=-1 if is_curated else (0 if (good_label and 6<=len(label)<=22) else 1 if good_label else 2)
             qrank=(name_tier,0 if has_https else 1,0 if exact else 1,0 if 48<=br<=128 else 1,abs(len(label)-14))
             idx.append((s,lo,la,math.sin(la_r),math.cos(la_r),lo_r,exact,qrank))
-        self._geo_index=idx
+        return idx
     def mark_bad_url(self,url,ttl=600):
         with self.lock:
             self.failed[url]=time.monotonic()+ttl
@@ -242,16 +244,31 @@ class Store:
     def station(self,uid):
         with self.lock:
             return next((copy.deepcopy(s) for s in self.data['stations'] if s['id']==uid),None)
-    def refresh(self):
-        fresh=large_catalog.fetch()
-        with self.lock:
-            old={s['id']:s for s in self.data['stations']}
+    def refresh(self,path=None):
+        with self._refresh_lock:
+            fresh=large_catalog.fetch()
+            if not fresh.get('stations'):raise catalog.SourceError('empty global directory')
+            with self.lock:
+                old={s['id']:s for s in self.data['stations']}
             for station in fresh['stations']:
                 if station['id'] in old:
                     station['urls']=list(dict.fromkeys(station['urls']+old[station['id']]['urls']))[:3]
-            self.data=fresh
-            self._rebuild_geo_index()
-        return self.snapshot()
+            index=self._build_geo_index(fresh)
+            if path is not None:
+                tmp=path.with_suffix('.tmp')
+                try:
+                    tmp.write_text(json.dumps(fresh,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+                    tmp.replace(path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            with self.lock:
+                self.data=fresh
+                self._geo_index=index
+            return fresh
+    def station_name(self,url):
+        with self.lock:
+            return next((s['name'] for s in self.data['stations'] if url in s.get('urls',[])),'')
+
     def check_station(self,station):
         ok=False
         for url in station['urls'][:2]:
@@ -265,7 +282,7 @@ class Store:
         with self.lock:
             self.checks[station['id']]={'ok':ok,'expires':time.monotonic()+(900 if ok else 120)}
             self.pending.discard(station['id'])
-    def device_search(self,query='',offset=0,limit=12):
+    def device_search(self,query='',offset=0,limit=12,*,full_names=False):
         q=query.strip().casefold()
         with self.lock:
             all_stations=self.data['stations']
@@ -284,7 +301,10 @@ class Store:
             ))
             total=len(matches)
             page=matches[offset:offset+limit]
-            return {'total':total,'offset':offset,'stations':[self._compact(s) for s in page]}
+            stations=[self._compact(s) for s in page]
+            if full_names:
+                for item,station in zip(stations,page):item['name']=station.get('name') or item['n']
+            return {'total':total,'offset':offset,'stations':stations}
     def device_region(self,longitude,latitude,offset=0,limit=24,zoom=None):
         a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a);lo0=math.radians(longitude)
         now=time.monotonic()
@@ -528,6 +548,136 @@ class _FrameAligner:
         return b''
 
 
+EQ_MODES=('FLAT','VOICE','WARM')
+SLEEP_MINUTES=(0,15,30,45,60)
+POLL_LIMIT=511
+
+
+def _json_bytes(data):
+    return json.dumps(data,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+
+
+def _text(value,limit):
+    return isinstance(value,str) and len(value)<=limit and all(c.isprintable() for c in value)
+
+
+def _integer(value,low,high):
+    return type(value) is int and low<=value<=high
+
+
+def _tune_url(value):
+    return catalog.valid_url(value) and _text(value,383) and not any(c.isspace() for c in value)
+
+
+class NowPlayingState:
+    def __init__(self):
+        self.lock=threading.Lock()
+        self.history=collections.deque(maxlen=100)
+        self.commands=collections.deque(maxlen=16)
+        self.seq=0
+        self.device={}
+        self.current=dict(title='',station='',url='',updatedAt=0)
+        self.active=None
+        self.tune_names={}
+
+    def begin(self,url,station):
+        token=object()
+        with self.lock:
+            # A fallback relay URL still gets its catalog label when the device
+            # reports a different source from a previous tune.
+            if self.device.get('url')==url and self.device.get('station'):
+                station=self.device['station']
+            station=self.tune_names.get(url) or station
+            self.active=token
+            if self.current['url']!=url or self.current['station']!=station:
+                self.current=dict(title='',station=station,url=url,updatedAt=int(time.time()))
+        return token
+
+    def title(self,token,title):
+        with self.lock:
+            if token is not self.active or title==self.current['title']:return
+            ts=int(time.time())
+            self.current.update(title=title,updatedAt=ts)
+            if title:
+                self.history.appendleft(dict(ts=ts,station=self.current['station'],
+                                             url=self.current['url'],title=title))
+
+    def now(self):
+        with self.lock:return dict(self.current,device=dict(self.device))
+
+    def tracks(self):
+        with self.lock:return {'items':list(self.history)}
+
+    def clear(self):
+        with self.lock:self.history.clear()
+
+    def report(self,data):
+        validators={
+            'playing':lambda v:type(v) is bool,
+            'station':lambda v:_text(v,120),
+            'url':lambda v:v=='' or _tune_url(v),
+            'vol':lambda v:_integer(v,0,100),
+            'muted':lambda v:type(v) is bool,
+            'eq':lambda v:v in EQ_MODES or _integer(v,0,2),
+            'sleepMin':lambda v:_integer(v,0,60),
+            'rec':lambda v:type(v) is bool,
+            'theme':lambda v:_text(v,32) or _integer(v,0,255),
+        }
+        if not data or any(k not in validators or not validators[k](v) for k,v in data.items()):
+            raise ValueError('Invalid device state')
+        with self.lock:
+            previous_url=self.device.get('url')
+            self.device.update(data)
+            if data.get('playing') is False:
+                self.active=None
+                if self.current['title']:self.current.update(title='',updatedAt=int(time.time()))
+            url=self.device.get('url')
+            station=self.device.get('station')
+            if self.device.get('playing') and url and url!=previous_url and url!=self.current['url']:
+                self.active=None
+                self.current=dict(title='',station=station or '',url=url,updatedAt=int(time.time()))
+            elif url==self.current['url'] and station:
+                self.current['station']=station
+
+    def submit(self,data):
+        cmd=data.get('cmd')
+        if not isinstance(cmd,str):raise ValueError('Invalid command')
+        fields=set(data)-{'cmd'}
+        if cmd=='tune':
+            valid=(fields<={'url','name','country','bitrate'} and _tune_url(data.get('url'))
+                   and _text(data.get('name',''),120) and _text(data.get('country',''),40)
+                   and _integer(data.get('bitrate',0),0,320))
+        elif cmd=='volume':
+            valid=fields=={'value'} and _integer(data['value'],-1,100)
+        elif cmd=='eq':
+            valid=fields=={'value'} and data['value'] in EQ_MODES
+        elif cmd=='sleep':
+            valid=fields=={'value'} and type(data['value']) is int and data['value'] in SLEEP_MINUTES
+        elif cmd in ('mute','rec'):
+            valid=not fields or (fields=={'value'} and type(data['value']) is bool)
+        else:
+            valid=cmd in ('stop','random') and not fields
+        if not valid:raise ValueError('Invalid command fields')
+        with self.lock:
+            seq=self.seq+1
+            if len(_json_bytes({'seq':seq,'cmd':data,'title':''}))>POLL_LIMIT:
+                raise ValueError('Command exceeds device packet limit')
+            self.seq=seq
+            self.commands.append((seq,data))
+            if cmd=='tune':
+                self.tune_names={data['url']:data.get('name','')}
+            return seq
+
+    def poll(self,since):
+        with self.lock:
+            packet=dict(seq=self.seq,cmd=self.commands[-1][1] if since<self.seq else None,
+                        title=self.current['title'])
+        budget=POLL_LIMIT-len(_json_bytes(dict(packet,title='')))
+        title=packet['title']
+        while title and len(_json_bytes(title))-2>budget:title=title[:-1]
+        return dict(packet,title=title)
+
+
 class BufferedRelay:
     """Server-side buffered audio relay for constrained clients (e.g. Cardputer ADV).
 
@@ -535,8 +685,13 @@ class BufferedRelay:
     and silently reconnects upstream on clean frame boundaries if the public broadcaster
     drops, shielding the ESP32-S3 from TLS RAM pressure and cross-border TCP jitter.
     """
-    def __init__(self,url,allow_private=False,buffer_bytes=512*1024,transcode_kbps=0):
+    def __init__(self,url,allow_private=False,buffer_bytes=512*1024,transcode_kbps=0,
+                 *,metadata=None,station='',hls=False):
         self.url=url
+        self.metadata=metadata
+        self.station=station
+        self.hls=hls
+        self._metadata_token=None
         self.allow_private=allow_private
         self.buffer_bytes=max(32*1024,int(buffer_bytes))
         self.transcode_kbps=max(0,int(transcode_kbps))
@@ -574,73 +729,64 @@ class BufferedRelay:
             self._queued+=len(data)
             self._cond.notify_all()
 
+    def _register_metadata(self,parser=None):
+        if self.metadata is None or self._stop.is_set():return
+        if self._metadata_token is None:
+            self._metadata_token=self.metadata.begin(self.url,self.station)
+        if parser is not None:
+            def report(title):
+                if not self._stop.is_set():self.metadata.title(self._metadata_token,title)
+            parser.on_title=report
+            for title in parser.initial_titles:report(title)
+            parser.initial_titles.clear()
+
     def _run_transcode(self):
         ffmpeg=shutil.which('ffmpeg')
-        if not ffmpeg:return False
-        # Open upstream exclusively through catalog.verified_stream() so EVERY
-        # redirect hop enforces full SSRF/private-IP validation — FFmpeg NEVER
-        # initiates network requests and only decodes raw bytes fed via pipe:0.
-        response,parser,prefix,_=catalog.verified_stream(self.url,10,self.allow_private)
-        codec=parser.codec
-        aligner=_FrameAligner(codec)
+        if not ffmpeg:
+            if self.hls:raise catalog.SourceError('ffmpeg is required for HLS')
+            return False
+        if self.hls:
+            source=catalog.hls_audio(self.url,self._stop)
+            input_args=['-format_whitelist','mpegts,aac,mp3,mov']
+            kbps=self.transcode_kbps or 64
+        else:
+            response,parser,prefix,_=catalog.verified_stream(self.url,10,self.allow_private,icy_metadata=True)
+            source=self._transcode_audio(response,parser,prefix)
+            input_args=['-f','aac' if parser.codec=='AAC' else 'mp3']
+            kbps=self.transcode_kbps
         cmd=[
             ffmpeg,'-nostdin','-hide_banner','-loglevel','error',
-            '-f','aac' if codec=='AAC' else 'mp3','-i','pipe:0',
+            '-protocol_whitelist','pipe',*input_args,'-i','pipe:0',
             '-vn','-ac','1','-ar','44100',
-            '-c:a','libmp3lame','-b:a',f'{self.transcode_kbps}k','-f','mp3','pipe:1',
+            '-c:a','libmp3lame','-b:a',f'{kbps}k','-f','mp3','pipe:1',
         ]
         self.content_type='audio/mpeg'
-        self.bitrate=self.transcode_kbps
-        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        self.bitrate=kbps
+        try:
+            proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        except OSError:
+            if not self.hls:response.close()
+            raise
         self._proc=proc
 
         def feed_upstream():
-            nonlocal response,parser,prefix
-            failures=0
             try:
-                while not self._stop.is_set() and failures<6:
-                    try:
-                        if response is None:
-                            response,parser,prefix,_=catalog.verified_stream(self.url,10,self.allow_private)
-                            if parser.codec!=codec:
-                                raise catalog.SourceError('upstream codec changed during transcode reconnect')
-                            aligner.reset()
-                        try:response.fp.raw._sock.settimeout(12)
-                        except AttributeError:pass
-                        failures=0
-                        first_chunk=aligner.feed(prefix)
-                        prefix=b''
-                        if first_chunk:
-                            proc.stdin.write(first_chunk);proc.stdin.flush()
-                        while not self._stop.is_set():
-                            raw=response.read1(4096)
-                            if not raw:raise catalog.SourceError('upstream closed')
-                            clean=parser.feed(raw)
-                            if clean:
-                                aligned=aligner.feed(clean)
-                                if aligned:
-                                    proc.stdin.write(aligned);proc.stdin.flush()
-                    except (BrokenPipeError,OSError):
-                        break
-                    except Exception:
-                        failures+=1
-                        self._stop.wait(min(0.5*failures,2.0))
-                    finally:
-                        if response:
-                            try:response.close()
-                            except Exception:pass
-                            response=None
-            finally:
-                try:
-                    if proc.stdin:proc.stdin.close()
-                except OSError:pass
+                with proc.stdin:
+                    for chunk in source:
+                        if self._stop.is_set():break
+                        proc.stdin.write(chunk)
+                        proc.stdin.flush()
+            except BrokenPipeError:pass
+            except Exception as exc:self.error=str(exc)
+            finally:source.close()
 
         feeder=threading.Thread(target=feed_upstream,daemon=True)
         feeder.start()
         try:
             first=proc.stdout.read(4096)
             if not first:
-                raise catalog.SourceError('ffmpeg relay produced no audio')
+                raise catalog.SourceError(self.error or 'ffmpeg relay produced no audio')
+            if self.hls:self._register_metadata()
             self._push(first)
             self._ready.set()
             while not self._stop.is_set():
@@ -648,23 +794,50 @@ class BufferedRelay:
                 if not chunk:break
                 self._push(chunk)
         finally:
-            self._stop.set()
-            try:
-                if proc.stdin:proc.stdin.close()
-            except OSError:pass
-            try:proc.terminate()
-            except OSError:pass
+            proc.stdout.close()
+            if proc.poll() is None:proc.terminate()
             try:proc.wait(timeout=2)
-            except Exception:
-                try:proc.kill()
-                except OSError:pass
-            feeder.join(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill();proc.wait()
+            feeder.join(timeout=2)
             self._proc=None
         return True
 
+    def _transcode_audio(self,response,parser,prefix):
+        codec=parser.codec
+        aligner=_FrameAligner(codec)
+        failures=0
+        try:
+            while not self._stop.is_set() and failures<6:
+                try:
+                    if response is None:
+                        response,parser,prefix,_=catalog.verified_stream(self.url,10,self.allow_private,icy_metadata=True)
+                        if parser.codec!=codec:
+                            raise catalog.SourceError('upstream codec changed during transcode reconnect')
+                        aligner.reset()
+                    self._register_metadata(parser)
+                    try:response.fp.raw._sock.settimeout(12)
+                    except AttributeError:pass
+                    aligned=aligner.feed(prefix)
+                    if aligned:yield aligned
+                    failures=0
+                    while not self._stop.is_set():
+                        raw=response.read1(4096)
+                        if not raw:raise catalog.SourceError('upstream closed')
+                        aligned=aligner.feed(parser.feed(raw))
+                        if aligned:yield aligned
+                except Exception:
+                    failures+=1
+                    self._stop.wait(min(0.5*failures,2.0))
+                finally:
+                    if response:response.close()
+                    response=None
+        finally:
+            if response:response.close()
+
     def _run(self):
         try:
-            if self.transcode_kbps and self._run_transcode():
+            if (self.hls or self.transcode_kbps) and self._run_transcode():
                 return
             codec=None;aligner=None
             failures=0;reconnects=0
@@ -672,9 +845,10 @@ class BufferedRelay:
                 response=None
                 t0=time.monotonic()
                 try:
-                    response,parser,prefix,br=catalog.verified_stream(self.url,10,self.allow_private)
+                    response,parser,prefix,br=catalog.verified_stream(self.url,10,self.allow_private,icy_metadata=True)
                     if codec and parser.codec!=codec:
                         raise catalog.SourceError('upstream codec changed during relay reconnect')
+                    self._register_metadata(parser)
                     if not codec:
                         codec=parser.codec
                         aligner=_FrameAligner(codec)
@@ -748,22 +922,289 @@ class BufferedRelay:
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=2.0)
 
-def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0):
+REMOTE_PAGE=r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cardputer Remote · Pixel Roamer</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101719;color:#ecf3f1;--panel:#182325;--line:#344a4c;--muted:#aac3bf;--accent:#8ff0cd}
+*{box-sizing:border-box}body{margin:0}main{max-width:42rem;margin:auto;padding:1.25rem 1rem 3rem}
+h1{font-size:1.8rem;margin:0 0 1rem}h2{font-size:1.15rem;margin:0 0 .85rem}p{margin:.25rem 0 .65rem}small,#details,#notice{color:var(--muted)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:1rem;padding:1rem;margin-bottom:1rem}
+#station{font-size:1.15rem;font-weight:700}#track{color:var(--accent)}#notice{min-height:1.4em;overflow-wrap:anywhere}
+.row{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:8rem}.spread{justify-content:space-between}
+button,input,select{font:inherit;border:1px solid var(--line);border-radius:.55rem;padding:.55rem .7rem;min-height:44px;background:#101a1d;color:inherit}
+button{cursor:pointer}button:hover,button:focus-visible{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}.primary{background:var(--accent);color:#122623;font-weight:650}
+.controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem;margin-top:1rem}.controls label{display:flex;gap:.4em;align-items:center}.controls select{min-width:0;flex:1}
+ul{list-style:none;padding:0;margin:.5rem 0 0}li{border-top:1px solid var(--line);padding:.55rem 0;display:flex;align-items:center;gap:.6rem}
+li div{flex:1;min-width:0;overflow-wrap:anywhere}li small{display:block}li button{flex:none}button[hidden]{display:none}
+@media(min-width:32rem){.controls{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<main>
+<h1>Cardputer Remote</h1>
+<section aria-label="Cardputer status and controls">
+<p id="station">Waiting for Cardputer</p>
+<p id="track"></p>
+<p id="details"></p>
+<div class="controls" id="controls">
+<button data-cmd="stop">Stop</button>
+<button data-cmd="volume" data-value="-1">Vol −</button>
+<button data-cmd="volume" data-value="1">Vol +</button>
+<button data-cmd="mute" id="mute" aria-pressed="false">Mute</button>
+<label>EQ <select id="eq"><option>FLAT</option><option>VOICE</option><option>WARM</option></select></label>
+<label>Sleep <select id="sleep"><option value="0">OFF</option><option value="15">15m</option><option value="30">30m</option><option value="45">45m</option><option value="60">60m</option></select></label>
+<button data-cmd="rec" id="rec" aria-pressed="false">Rec Toggle</button>
+<button data-cmd="random">Random (X)</button>
+</div>
+</section>
+<p id="notice" role="status"></p>
+<section>
+<h2>Find a station</h2>
+<form id="search" class="row">
+<input class="grow" id="query" type="search" aria-label="Station search" placeholder="Search by name, country or genre" maxlength="80">
+<button type="submit">Search</button>
+</form>
+<small id="matches" aria-live="polite"></small>
+<ul id="results"></ul>
+<button id="more" hidden>More stations</button>
+</section>
+<section>
+<h2>Custom Stream URL</h2>
+<form id="custom" class="row">
+<input class="grow" type="url" aria-label="Stream URL" id="url" placeholder="https://" maxlength="383" required>
+<button class="primary" type="submit">Play on Cardputer</button>
+</form>
+</section>
+<section>
+<div class="row spread"><h2>Recently Heard Tracks</h2><button id="clear" disabled>Clear</button></div>
+<ul id="history"></ul>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const notice = message => { $('notice').textContent = message; };
+async function api(path, data) {
+  const options = data === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data)
+  };
+  const response = await fetch(path, options);
+  const body = await response.json();
+  if (!response.ok) throw Error(body.error || 'Request failed');
+  return body;
+}
+async function command(cmd, fields = {}) {
+  try {
+    await api('/api/remote/cmd', {cmd, ...fields});
+    notice('Command queued');
+  } catch (err) { notice(err.message); }
+}
+$('controls').addEventListener('click', e => {
+  const {cmd, value} = e.target.dataset;
+  if (cmd) command(cmd, value === undefined ? {} : {value:Number(value)});
+});
+$('eq').onchange = e => command('eq', {value:e.target.value});
+$('sleep').onchange = e => command('sleep', {value:Number(e.target.value)});
+$('custom').onsubmit = e => {
+  e.preventDefault();
+  command('tune', {url:$('url').value.trim()});
+};
+let query = '', offset = 0, searchId = 0;
+async function search(reset) {
+  const id = ++searchId;
+  if (reset) { query = $('query').value.trim(); offset = 0; }
+  $('more').disabled = true;
+  try {
+    const page = await api('/api/device/search?full=1&q=' + encodeURIComponent(query) + '&offset=' + offset);
+    if (id !== searchId) return;
+    if (reset) $('results').replaceChildren();
+    for (const s of page.stations) {
+      const item = row(s.name, s.cc + ' · ' + s.g, 'Play on Cardputer', () =>
+        command('tune', {url:s.u[0], name:s.n, country:s.cc, bitrate:Math.min(s.br,320)}));
+      item.lastChild.className = 'primary';
+      item.lastChild.disabled = !s.u.length;
+      $('results').append(item);
+    }
+    offset += page.stations.length;
+    $('matches').textContent = page.total.toLocaleString() + ' stations';
+    $('more').hidden = offset >= page.total || !page.stations.length;
+  } catch (err) { if (id === searchId) notice(err.message); }
+  finally { if (id === searchId) $('more').disabled = false; }
+}
+function row(title, detail, action, click) {
+  const item = document.createElement('li');
+  const text = document.createElement('div');
+  const sub = document.createElement('small');
+  text.textContent = title;
+  sub.textContent = detail;
+  text.append(sub);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = action;
+  button.onclick = click;
+  item.append(text, button);
+  return item;
+}
+async function copy(title) {
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(title);
+    else {
+      const input = document.createElement('textarea');
+      input.value = title;
+      input.setAttribute('readonly', '');
+      input.style.position = 'fixed';
+      input.style.opacity = '0';
+      document.body.append(input);
+      try {
+        input.select();
+        input.setSelectionRange(0, title.length);
+        if (!document.execCommand('copy')) throw Error();
+      } finally { input.remove(); }
+    }
+    notice('Track title copied');
+  } catch { notice('Clipboard unavailable. Select the track title to copy it.'); }
+}
+let lastHistory = '';
+function renderTracks(items) {
+  const key = JSON.stringify(items);
+  if (key === lastHistory) return;
+  lastHistory = key;
+  $('clear').disabled = !items.length;
+  $('history').replaceChildren(...items.map(t =>
+    row(t.title, [t.station, new Date(t.ts * 1000).toLocaleString()].filter(Boolean).join(' · '),
+        'Copy', () => copy(t.title))));
+  if (!items.length) {
+    const item = document.createElement('li');
+    item.textContent = 'No tracks yet';
+    $('history').append(item);
+  }
+}
+function renderStatus(now) {
+  const d = now.device;
+  $('station').textContent = d.playing === false ? 'Cardputer stopped' :
+    (d.station || now.station || (d.playing ? 'Cardputer playing' : 'Waiting for Cardputer'));
+  $('track').textContent = d.playing === false ? '' : now.title;
+  const eq = typeof d.eq === 'number' ? ['FLAT','VOICE','WARM'][d.eq] : d.eq;
+  $('details').textContent = [
+    d.vol !== undefined && ('Vol ' + d.vol + (d.muted ? ' · Muted' : '')),
+    eq, d.sleepMin !== undefined && ('Sleep ' + (d.sleepMin ? d.sleepMin + 'm' : 'OFF')),
+    d.rec !== undefined && (d.rec ? 'Recording' : 'Rec off')
+  ].filter(Boolean).join(' · ');
+  if (eq && document.activeElement !== $('eq')) $('eq').value = eq;
+  const sleep = d.sleepMin ? Math.ceil(d.sleepMin / 15) * 15 : 0;
+  if (d.sleepMin !== undefined && document.activeElement !== $('sleep')) $('sleep').value = String(sleep);
+  for (const key of ['mute','rec']) $(key).setAttribute('aria-pressed', Boolean(key === 'mute' ? d.muted : d.rec));
+}
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [now, tracks] = await Promise.all([api('/api/nowplaying'), api('/api/history')]);
+    renderStatus(now);
+    renderTracks(tracks.items);
+  } catch {
+    $('station').textContent = 'Relay unavailable';
+  } finally { refreshing = false; }
+}
+$('search').onsubmit = e => { e.preventDefault(); search(true); };
+$('more').onclick = () => search(false);
+$('clear').onclick = async () => {
+  try { await api('/api/history/clear', {}); renderTracks([]); }
+  catch (err) { notice(err.message); }
+};
+refresh();
+search(true);
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+""".encode('utf-8')
+
+
+def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0,
+                  refresh_hours=0,catalog_path=None):
+    state=NowPlayingState()
+    def refresh_catalog():
+        try:store.refresh(catalog_path)
+        except Exception as exc:
+            print(f'[catalog] refresh failed: {exc}',file=sys.stderr,flush=True)
+
+    def refresh_periodically(stop):
+        while not stop.wait(refresh_hours*3600):refresh_catalog()
+
+    class Server(http.server.ThreadingHTTPServer):
+        def server_close(self):
+            self.refresh_stop.set()
+            super().server_close()
+
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(catalog.ROOT/'simulator'),**kwargs)
         def json(self,data,status=200):
-            body=json.dumps(data,ensure_ascii=False).encode()
-            self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8')
+            self.send_body(_json_bytes(data),'application/json; charset=utf-8',status)
+        def send_body(self,body,content_type,status=200):
+            self.send_response(status);self.send_header('Content-Type',content_type)
             self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)))
             self.end_headers();self.wfile.write(body)
+        def read_json(self):
+            if self.headers.get('Transfer-Encoding'):
+                raise ValueError('Transfer-Encoding is unsupported')
+            if self.headers.get_content_type()!='application/json':
+                raise ValueError('Expected application/json')
+            size=int(self.headers.get('Content-Length','0'))
+            if not 0<size<=4096:raise ValueError('Invalid JSON body size')
+            self.connection.settimeout(5)
+            body=self.rfile.read(size)
+            if len(body)!=size:raise ValueError('Incomplete JSON body')
+            data=json.loads(body.decode('utf-8'))
+            if not isinstance(data,dict):raise ValueError('Expected a JSON object')
+            return data
+        def do_POST(self):
+            path=urllib.parse.urlsplit(self.path).path
+            if path not in ('/api/remote/cmd','/api/device/state','/api/history/clear'):
+                self.json({'error':'Unknown endpoint'},404);return
+            origin=self.headers.get('Origin')
+            if origin and (origin not in ('http://'+self.headers.get('Host',''),
+                                         'https://'+self.headers.get('Host',''))):
+                self.json({'error':'Cross-origin request rejected'},403);return
+            try:
+                if path=='/api/history/clear':
+                    state.clear()
+                    self.json({'ok':True})
+                else:
+                    try:data=self.read_json()
+                    except (OSError,ValueError,RecursionError):raise ValueError('Invalid JSON body')
+                    if path=='/api/remote/cmd':
+                        self.json({'ok':True,'seq':state.submit(data)})
+                    else:
+                        state.report(data)
+                        self.json({'ok':True})
+            except ValueError as exc:self.json({'error':str(exc)},400)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path=='/remote':
+                self.send_body(REMOTE_PAGE,'text/html; charset=utf-8');return
+            if path.path=='/api/nowplaying':
+                self.json(state.now());return
+            if path.path=='/api/history':
+                self.json(state.tracks());return
+            if path.path=='/api/device/poll':
+                try:
+                    since=urllib.parse.parse_qs(path.query,keep_blank_values=True).get('since',['0'])
+                    if len(since)!=1 or not re.fullmatch('[0-9]{1,20}',since[0]):raise ValueError()
+                    self.json(state.poll(int(since[0])))
+                except ValueError:self.json({'error':'Invalid command sequence'},400)
+                return
             if path.path=='/api/device/search':
                 try:
                     q=urllib.parse.parse_qs(path.query)
                     query=(q.get('q') or [''])[0][:80]
                     offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
-                    self.json(store.device_search(query,offset,12))
+                    self.json(store.device_search(query,offset,12,full_names=q.get('full')==['1']))
                 except ValueError:self.json({'error':'Invalid query'},400)
                 return
             if path.path=='/api/device/region':
@@ -786,9 +1227,16 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 target=(q.get('url') or [''])[0]
                 if not catalog.valid_url(target):
                     self.json({'error':'Invalid stream URL'},400);return
+                hls=q.get('hls')==['1'] or urllib.parse.urlsplit(target).path.lower().endswith('.m3u8')
+                if hls:
+                    try:catalog.public_address(target,allow_fake_ip=False)
+                    except (catalog.SourceError,OSError) as exc:
+                        self.json({'error':str(exc)[:180]},502);return
                 relay=BufferedRelay(target,allow_private=allow_private,
                                     buffer_bytes=relay_buffer_kb*1024,
-                                    transcode_kbps=transcode_kbps)
+                                    transcode_kbps=transcode_kbps,metadata=state,
+                                    station=store.station_name(target) or urllib.parse.urlsplit(target).hostname,
+                                    hls=hls)
                 try:
                     content_type,bitrate=relay.start()
                 except Exception as exc:
@@ -822,7 +1270,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             if path.path=='/api/catalog':
                 if urllib.parse.parse_qs(path.query).get('refresh')==['1']:
                     try:
-                        data=store.refresh();self.json({'total':len(data['stations'])})
+                        data=store.refresh(catalog_path);self.json({'total':len(data['stations'])})
                     except Exception:self.json({'error':'目录刷新失败，保留已缓存的电台。'},503)
                 else:
                     data=store.snapshot();data['total']=len(data['stations']);data['stations']=data['stations'][:24];self.json(data)
@@ -849,7 +1297,11 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 finally:generator.close()
                 return
             super().do_GET()
-    return http.server.ThreadingHTTPServer(address,Handler)
+    server=Server(address,Handler)
+    server.refresh_stop=threading.Event()
+    if refresh_hours>0:
+        threading.Thread(target=refresh_periodically,args=(server.refresh_stop,),daemon=True).start()
+    return server
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
@@ -858,13 +1310,21 @@ if __name__=='__main__':
     p.add_argument('--relay-buffer-kb',type=int,default=512,help='In-memory server ring buffer per /relay client (KiB)')
     p.add_argument('--transcode-kbps',type=int,default=0,help='Optional ffmpeg MP3 transcode bitrate (e.g. 64; 0=passthrough)')
     p.add_argument('--proxy',default='',help='Optional upstream HTTP/HTTPS proxy URL (e.g. http://192.168.10.2:7890)')
+    p.add_argument('--refresh-hours',type=float,default=0,help='Refresh the global catalog periodically (0=disabled)')
+    p.add_argument('--catalog-path',type=pathlib.Path,default=catalog.ROOT/'assets/global-catalog.json',
+                   help='Global snapshot path (defaults to assets/global-catalog.json)')
     a=p.parse_args()
+    if not math.isfinite(a.refresh_hours) or not 0<=a.refresh_hours<=threading.TIMEOUT_MAX/3600:
+        p.error('--refresh-hours must be a finite, non-negative interval')
     if a.proxy:
         os.environ['HTTP_PROXY']=a.proxy;os.environ['HTTPS_PROXY']=a.proxy
         os.environ['http_proxy']=a.proxy;os.environ['https_proxy']=a.proxy
-    path=catalog.ROOT/'assets/global-catalog.json'
-    data=json.loads((path if path.exists() else catalog.ROOT/'assets/catalog.json').read_text())
-    server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,transcode_kbps=a.transcode_kbps)
+    path=a.catalog_path
+    bundled=catalog.ROOT/'assets/global-catalog.json'
+    source=next(p for p in (path,bundled,catalog.ROOT/'assets/catalog.json') if p.exists())
+    data=json.loads(source.read_text(encoding='utf-8'))
+    server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,
+                         transcode_kbps=a.transcode_kbps,refresh_hours=a.refresh_hours,catalog_path=path)
     print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (relay: /relay?url=... buffer={a.relay_buffer_kb}KiB catalog={len(data["stations"])} stations)',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass

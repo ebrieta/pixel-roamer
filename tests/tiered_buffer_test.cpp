@@ -130,6 +130,11 @@ static void testSdWriteFailureByteConservation() {
     disk.failWriteAfter=3;
     buf.attachBacking(&disk);
 
+    static uint32_t recorded=0;
+    recorded=0;
+    const auto record=[](const uint8_t* data,size_t count){
+        for(size_t i=0;i<count;++i)assert(data[i]==pattern(recorded++));
+    };
     uint32_t written=0;
     uint8_t blk[4096];
     // Push 8 x 4 KiB = 32 KiB (16 KiB fills egress, 12 KiB spills to SD, 4th SD spill FAILS!)
@@ -138,7 +143,7 @@ static void testSdWriteFailureByteConservation() {
         size_t w=buf.writeIngress(blk,sizeof(blk));
         assert(w==sizeof(blk));
         written+=static_cast<uint32_t>(w);
-        while(buf.pump(false)){}
+        while(buf.pump(false,record)){}
     }
     assert(!buf.backingEnabled());
     assert(buf.backingBuffered()==12288);
@@ -146,7 +151,7 @@ static void testSdWriteFailureByteConservation() {
     assert(buf.totalBuffered()==written); // Exact 32,768 bytes conserved!
 
     // Continue pushing another 20 KiB while draining in RAM-only degraded mode.
-    constexpr uint32_t targetTotal=53248;
+    constexpr uint32_t targetTotal=53249;
     uint32_t readPos=0;
     uint8_t out[509];
     while(true){
@@ -155,13 +160,14 @@ static void testSdWriteFailureByteConservation() {
             for(uint32_t i=0;i<take;i++)blk[i]=pattern(written+i);
             written+=static_cast<uint32_t>(buf.writeIngress(blk,take));
         }
-        buf.pump(written==targetTotal);
+        buf.pump(written==targetTotal,record);
         size_t got=buf.readEgress(out,sizeof(out));
         for(size_t i=0;i<got;i++)assert(out[i]==pattern(readPos+static_cast<uint32_t>(i)));
         readPos+=static_cast<uint32_t>(got);
         if(!got&&buf.consumerFinished(written==targetTotal))break;
     }
     assert(readPos==targetTotal&&buf.totalBuffered()==0);
+    assert(recorded==targetTotal);
 
     // Case 2: SD empty (backUsed == 0) AND egress completely full (0 bytes free),
     // first SD write fails -> failing 4 KiB block must stay intact in spillHold_!
@@ -205,7 +211,7 @@ static void testSdWriteFailureByteConservation() {
     buf.pump(false);
     assert(buf.backingReadFailed()&&!buf.backingEnabled());
 
-    puts("PASS SD write-fail byte conservation (backlog & full-egress) + read-fail error signal");
+    puts("PASS SD write-fail byte conservation (backlog & full-egress) + read-fail error signal; recording tap preserved exact FIFO");
 }
 
 static void testDrainedEofNoTailTruncation() {

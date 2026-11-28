@@ -31,6 +31,7 @@
 #include <esp_transport_ssl.h>
 #include <esp_tls.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <strings.h>
 #include <unistd.h>
@@ -86,9 +87,6 @@ public:
         }
         return true;
     }
-    void reset() override {
-        if(fd_>=0)::lseek(fd_,0,SEEK_SET);
-    }
 };
 
 PosixSdBacking sdBacking;
@@ -113,11 +111,181 @@ std::atomic<bool> mutedOutput{false};
 static_assert(decltype(volumeStep)::is_always_lock_free&&decltype(mutedOutput)::is_always_lock_free,"PCM controls must be lock-free");
 std::atomic<unsigned> routeIndex{0},routeCount{0};
 char relayBaseUrl[192]={};
-struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;bool stop=false,test=false,lab=false,economy=false,useRelay=false;};
+struct Command {SourceRoutes routes;char uuid[37]={};unsigned bitrateHint=128,attempt=0;char file[sizeof(SdTrack::path)]={};bool stop=false,test=false,lab=false,economy=false,useRelay=false;};
 Mp3Probe streamProbe(true);
 QueueHandle_t commands=nullptr,jobs=nullptr;
 TaskHandle_t networkHandle=nullptr,storageHandle=nullptr,decoderHandle=nullptr;
 bool initialized=false;
+std::atomic<bool> sdReady{false},sdMounted{false},localFile{false};
+std::atomic<bool> recRequested{false},recActive{false},recFailed{false},streamVerified{false};
+std::atomic<bool> scanRequested{false};
+std::atomic<unsigned> volumeScale{1024};
+std::atomic<EqPreset> eqMode{EqPreset::Flat};
+portMUX_TYPE metadataLock=portMUX_INITIALIZER_UNLOCKED;
+char currentTitle[96]={},recPath[15]={};
+SdTrack scannedTracks[sdTrackLimit];
+unsigned scannedCount=0;
+bool scanReady=false;
+SemaphoreHandle_t sdMutex=nullptr;
+
+void setTitle(const char* title) {
+    portENTER_CRITICAL(&metadataLock);
+    strlcpy(currentTitle,title,sizeof(currentTitle));
+    portEXIT_CRITICAL(&metadataLock);
+}
+
+bool sdAudioName(const char* name) {
+    const char* dot=strchr(name,'.');
+    if(!dot||dot==name||dot-name>8||(strcmp(dot,".MP3")&&strcmp(dot,".AAC")))return false;
+    for(;name<dot;++name){
+        if(!(*name>='A'&&*name<='Z')&&!(*name>='0'&&*name<='9')&&*name!='_'&&*name!='-')return false;
+    }
+    return true;
+}
+
+bool validSdPath(const char* path) {
+    if(!path||strncmp(path,"/sd/",4)!=0)return false;
+    const char* name=path+4;
+    if(!strncmp(name,"AUDIO/",6))name+=6;
+    return sdAudioName(name);
+}
+
+void collectSdTracks() {
+    static SdTrack tracks[sdTrackLimit]={};
+    memset(tracks,0,sizeof(tracks));
+    unsigned count=0;
+    xSemaphoreTake(sdMutex,portMAX_DELAY);
+    if(sdMounted.load()){
+        // Reserve room for both kinds if the AUDIO directory is full.
+        for(const char* dir:{"/sd/AUDIO","/sd"}){
+            DIR* entries=opendir(dir);
+            if(!entries)continue;
+            const bool root=!strcmp(dir,"/sd");
+            const unsigned limit=root?sdTrackLimit:sdTrackLimit/2;
+            while(count<limit){
+                auto* entry=readdir(entries);
+                if(!entry)break;
+                const char* name=entry->d_name;
+                if(entry->d_type==DT_DIR||!sdAudioName(name)||(root&&strncmp(name,"REC",3)))continue;
+                snprintf(tracks[count++].path,sizeof(SdTrack::path),"%s/%.12s",dir,name);
+            }
+            closedir(entries);
+        }
+        if(count<sdTrackLimit){
+            // Use any remaining room for ambient tracks.
+            DIR* entries=opendir("/sd/AUDIO");
+            unsigned skipped=0;
+            if(entries){
+                while(count<sdTrackLimit){
+                    auto* entry=readdir(entries);
+                    if(!entry)break;
+                    if(entry->d_type==DT_DIR||!sdAudioName(entry->d_name))continue;
+                    if(skipped++<sdTrackLimit/2)continue;
+                    snprintf(tracks[count++].path,sizeof(SdTrack::path),"/sd/AUDIO/%.12s",entry->d_name);
+                }
+                closedir(entries);
+            }
+        }
+    }
+    xSemaphoreGive(sdMutex);
+    std::sort(tracks,tracks+count,[](const SdTrack& a,const SdTrack& b){return strcmp(a.path,b.path)<0;});
+    portENTER_CRITICAL(&metadataLock);
+    memcpy(scannedTracks,tracks,count*sizeof(SdTrack));
+    scannedCount=count;scanReady=true;
+    portEXIT_CRITICAL(&metadataLock);
+}
+
+constexpr size_t REC_LIMIT=64*1024*1024,REC_BLOCK=4096;
+int recFd=-1;
+uint8_t* recBuffer=nullptr;
+size_t recUsed=0,recBytes=0;
+uint32_t lastRecFlush=0;
+
+
+bool flushRecording() {
+    size_t pos=0;
+    while(pos<recUsed){
+        const ssize_t written=::write(recFd,recBuffer+pos,recUsed-pos);
+        if(written<=0)return false;
+        pos+=static_cast<size_t>(written);
+    }
+    recUsed=0;
+    return true;
+}
+
+void closeRecording(bool flush=true) {
+    if(recFd<0)return;
+    if(flush&&!flushRecording())recFailed=true;
+    if(::close(recFd)!=0)recFailed=true;
+    recFd=-1;
+    delete[] recBuffer;recBuffer=nullptr;
+    recActive=false;
+}
+
+void serviceRecording(bool streamEnding) {
+    if(streamEnding)recRequested=false;
+    if(!recRequested.load()){
+        closeRecording();
+        return;
+    }
+    if(recFd>=0){
+        if(millis()-lastRecFlush>=2000){
+            lastRecFlush=millis();
+            if(!flushRecording()||::fsync(recFd)!=0){recFailed=true;recRequested=false;closeRecording(false);}
+        }
+        return;
+    }
+    if(!streamVerified.load()||localFile.load())return;
+    const char* ext=aacFormat.load()?"AAC":"MP3";
+    char path[]="/sd/REC000.MP3";
+    memcpy(path+11,ext,3);
+    recBuffer=new(std::nothrow) uint8_t[REC_BLOCK];
+    if(recBuffer){
+        uint64_t occupiedRecordings[16]={};
+        if(auto* entries=opendir("/sd")){
+            while(auto* ent=readdir(entries)){
+                const char* name=ent->d_name;
+                if(strncmp(name,"REC",3)||strlen(name)!=10||name[6]!='.'||
+                   (strcmp(name+7,"MP3")&&strcmp(name+7,"AAC")))continue;
+                if(name[3]<'0'||name[3]>'9'||name[4]<'0'||name[4]>'9'||name[5]<'0'||name[5]>'9')continue;
+                const unsigned number=(name[3]-'0')*100+(name[4]-'0')*10+name[5]-'0';
+                occupiedRecordings[number/64]|=1ULL<<(number%64);
+            }
+            closedir(entries);
+        }
+        for(unsigned i=1;i<=999;++i){
+            if(occupiedRecordings[i/64]&(1ULL<<(i%64)))continue;
+            path[7]='0'+i/100;
+            path[8]='0'+i/10%10;
+            path[9]='0'+i%10;
+            recFd=::open(path,O_WRONLY|O_CREAT|O_EXCL,0666);
+            if(recFd>=0||errno!=EEXIST)break;
+        }
+    }
+    if(recFd<0){
+        delete[] recBuffer;recBuffer=nullptr;
+        recFailed=true;recRequested=false;
+        return;
+    }
+    recUsed=recBytes=0;lastRecFlush=millis();
+    portENTER_CRITICAL(&metadataLock);
+    strlcpy(recPath,path,sizeof(recPath));
+    portEXIT_CRITICAL(&metadataLock);
+    recActive=true;
+}
+
+void recordIngress(const uint8_t* data,size_t length) {
+    if(recFd<0)return;
+    while(length&&recBytes<REC_LIMIT){
+        const size_t n=std::min(length,std::min(REC_BLOCK-recUsed,REC_LIMIT-recBytes));
+        memcpy(recBuffer+recUsed,data,n);
+        recUsed+=n;recBytes+=n;data+=n;length-=n;
+        if(recUsed==REC_BLOCK&&!flushRecording()){
+            recFailed=true;recRequested=false;closeRecording(false);return;
+        }
+    }
+    if(recBytes==REC_LIMIT){recRequested=false;closeRecording();}
+}
 
 bool interrupted(){return cancel.load(std::memory_order_relaxed)||(commands&&uxQueueMessagesWaiting(commands));}
 void updateMinimum(uint32_t n) {
@@ -126,21 +294,24 @@ void updateMinimum(uint32_t n) {
 }
 
 // Quiesce storageTask before resetting all three tiers so SD/RAM indices never race.
-void resetTieredBuffer() {
+void resetTieredBuffer(bool starting=false) {
     storagePause.store(true,std::memory_order_release);
     while(storageHandle&&!storagePaused.load(std::memory_order_acquire))vTaskDelay(pdMS_TO_TICKS(2));
     ring.reset();
+    if(starting)netDone=false;
     storagePause.store(false,std::memory_order_release);
+    while(storageHandle&&storagePaused.load(std::memory_order_acquire))vTaskDelay(pdMS_TO_TICKS(2));
 }
 
 void initSdAndOptionalRelayConfig() {
     sdSpi.begin(SD_SCK_PIN,SD_MISO_PIN,SD_MOSI_PIN,SD_CS_PIN);
-    if(!SD.begin(SD_CS_PIN,sdSpi,20000000,"/sd",3)){
+    if(!SD.begin(SD_CS_PIN,sdSpi,20000000,"/sd",5)){
         return;
     }
-    // Optional zero-recompile companion relay config: /relay.txt (strict 8.3 for FATFS_LFN_NONE).
+    sdMounted=true;
+    // Optional zero-recompile companion relay config: /RELAY.TXT (strict 8.3 for FATFS_LFN_NONE).
     if(!relayBaseUrl[0]){
-        int rfd=::open("/sd/relay.txt",O_RDONLY);
+        int rfd=::open("/sd/RELAY.TXT",O_RDONLY);
         if(rfd>=0){
             char line[192]={};
             ssize_t n=::read(rfd,line,sizeof(line)-1);
@@ -163,28 +334,39 @@ void initSdAndOptionalRelayConfig() {
     }
     const uint64_t total=SD.totalBytes(),used=SD.usedBytes();
     if(total>used&&(total-used)>=SD_RING_BYTES+512*1024ull){
-        if(sdBacking.openFile("/sd/roamer.buf")){
+        if(sdBacking.openFile("/sd/ROAMER.BUF")){
             ring.attachBacking(&sdBacking);
         }
     }
 }
 
 void storageTask(void*) {
+    initSdAndOptionalRelayConfig();
+    sdReady=true;
     for(;;) {
         if(storagePause.load(std::memory_order_acquire)){
+            xSemaphoreTake(sdMutex,portMAX_DELAY);
+            serviceRecording(true);
+            xSemaphoreGive(sdMutex);
             storagePaused.store(true,std::memory_order_release);
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
         storagePaused.store(false,std::memory_order_relaxed);
         const bool done=netDone.load(std::memory_order_acquire);
-        if(!ring.pump(done)){
+        if(scanRequested.exchange(false))collectSdTracks();
+        xSemaphoreTake(sdMutex,portMAX_DELAY);
+        if(recRequested.load()||recActive.load())serviceRecording(done&&recFd<0);
+        const bool moved=ring.pump(done,recFd>=0?recordIngress:nullptr);
+        if(done&&recFd>=0&&ring.ingressSize()==0)serviceRecording(true);
+        xSemaphoreGive(sdMutex);
+        if(!moved){
             vTaskDelay(pdMS_TO_TICKS(2));
         }
     }
 }
 
-int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize) {
+int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize,bool metadata) {
     const bool ipv6=strchr(url.host,':')!=nullptr;
     const uint16_t defaultPort=url.https?443:80;
     if(url.port==defaultPort){
@@ -193,18 +375,18 @@ int formatGetRequest(const ParsedUrl& url,char* out,size_t outSize) {
             "Host: %s%s%s\r\n"
             "User-Agent: PixelRoamer/0.19\r\n"
             "Accept: audio/mpeg, audio/aac, audio/aacp, application/octet-stream\r\n"
-            "Icy-MetaData: 0\r\n"
+            "%s"
             "Connection: close\r\n\r\n",
-            url.path,ipv6?"[":"",url.host,ipv6?"]":"");
+            url.path,ipv6?"[":"",url.host,ipv6?"]":"",metadata?"Icy-MetaData: 1\r\n":"");
     }
     return snprintf(out,outSize,
         "GET %s HTTP/1.1\r\n"
         "Host: %s%s%s:%u\r\n"
         "User-Agent: PixelRoamer/0.19\r\n"
         "Accept: audio/mpeg, audio/aac, audio/aacp, application/octet-stream\r\n"
-        "Icy-MetaData: 0\r\n"
+        "%s"
         "Connection: close\r\n\r\n",
-        url.path,ipv6?"[":"",url.host,ipv6?"]":"",unsigned(url.port));
+        url.path,ipv6?"[":"",url.host,ipv6?"]":"",unsigned(url.port),metadata?"Icy-MetaData: 1\r\n":"");
 }
 
 bool writeAll(esp_transport_handle_t transport,const char* data,int len) {
@@ -227,6 +409,32 @@ bool writeIngressAll(const uint8_t* data,size_t len) {
     return pos==len;
 }
 
+void feedLocalFile(const char* path) {
+    xSemaphoreTake(sdMutex,portMAX_DELAY);
+    const int fd=::open(path,O_RDONLY);
+    xSemaphoreGive(sdMutex);
+    if(fd<0){errorCode=-22;return;}
+    aacFormat=!strcmp(strrchr(path,'.'),".AAC");
+    headersReady=true;
+    while(!interrupted()){
+        // Local playback needs only RAM cushioning. Keep the SD ring free.
+        if(ring.totalBuffered()>=16384){vTaskDelay(pdMS_TO_TICKS(5));continue;}
+        uint8_t* dst=nullptr;
+        const size_t span=ring.writeIngressSpan(dst);
+        if(!span){vTaskDelay(pdMS_TO_TICKS(2));continue;}
+        xSemaphoreTake(sdMutex,portMAX_DELAY);
+        const ssize_t n=::read(fd,dst,std::min(span,size_t{2048}));
+        xSemaphoreGive(sdMutex);
+        if(n<0)errorCode=-22;
+        if(n<=0||interrupted())break;
+        ring.commitIngress(static_cast<size_t>(n));
+        received.fetch_add(static_cast<uint32_t>(n),std::memory_order_relaxed);
+    }
+    xSemaphoreTake(sdMutex,portMAX_DELAY);
+    ::close(fd);
+    xSemaphoreGive(sdMutex);
+}
+
 void networkTask(void*) {
     static Command job;
     static SourceRoutes routes;
@@ -238,6 +446,11 @@ void networkTask(void*) {
     esp_transport_keep_alive_t keepAlive={true,30,5,3};
     for(;;) {
         if(xQueueReceive(jobs,&job,portMAX_DELAY)!=pdTRUE)continue;
+        if(job.file[0]){
+            feedLocalFile(job.file);
+            netDone=true;netIdle=true;
+            continue;
+        }
         if(!job.attempt){routes=job.routes;alreadyResolved=false;routeBase=0;resolvedBitrate=0;}
         const auto eco=job.economy?economyRoutes(job.uuid):EconomyRoutes{};
         const unsigned initialCount=job.routes.count+eco.count;
@@ -293,7 +506,7 @@ void networkTask(void*) {
                 int e=esp_transport_get_errno(transport);
                 errorCode=e?e:-5;
             } else if(!interrupted()){
-                const int reqLen=formatGetRequest(parsed,requestBuf,sizeof(requestBuf));
+                const int reqLen=formatGetRequest(parsed,requestBuf,sizeof(requestBuf),!usingRelay);
                 if(reqLen<=0||static_cast<size_t>(reqLen)>=sizeof(requestBuf)||!writeAll(transport,requestBuf,reqLen)){
                     errorCode=-2;
                 } else {
@@ -326,7 +539,7 @@ void networkTask(void*) {
                                 headersReady=true;
                                 ChunkedDecoder chunked;chunked.reset();
                                 IcyStripper stripper;stripper.reset(headerParser.metaint);
-                                uint32_t lastByte=millis();
+                                uint32_t lastByte=millis(),titleRevision=0;
 
                                 auto ingest=[&](uint8_t* buf,size_t len,bool inRing)->bool {
                                     if(headerParser.chunked){
@@ -334,13 +547,17 @@ void networkTask(void*) {
                                         if(chunked.error()){errorCode=-5;return false;}
                                     }
                                     len=stripper.process(buf,len,buf);
+                                    if(stripper.titleRevision()!=titleRevision){
+                                        titleRevision=stripper.titleRevision();
+                                        if(!interrupted())setTitle(stripper.streamTitle());
+                                    }
                                     if(!len)return true;
                                     if(!verified){
                                         size_t consumed=0;
                                         int verdict=streamProbe.feed(buf,len,consumed);
                                         if(verdict<0){errorCode=-16;return false;}
                                         if(!verdict)return true;
-                                        verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();
+                                        verified=true;bitrate=streamProbe.bitrate();aacFormat=streamProbe.aac();streamVerified=true;
                                         if(aacFormat.load()&&(routeHint||resolvedBitrate))bitrate=routeHint?routeHint:resolvedBitrate;
                                         size_t buffered=streamProbe.size();
                                         if(!writeIngressAll(streamProbe.data(),buffered)){
@@ -487,6 +704,9 @@ class PcmOutput:public AudioOutput {
     static constexpr i2s_port_t PORT=I2S_NUM_1;
     PcmPending pending_;
     VolumeSlew volumeSlew_;
+    StereoBiquadEq equalizer_;
+    EqPreset configuredEq_=EqPreset::Count;
+    unsigned eqRate_=0;
     AdaptivePlayout playout_;
     int16_t carrySample_=0;
     bool hasCarry_=false;
@@ -512,7 +732,7 @@ class PcmOutput:public AudioOutput {
         pcmRate.store(hertz,std::memory_order_relaxed);
         blocks.fetch_add(1,std::memory_order_relaxed);
         pending_.reset();
-        const bool adaptiveOn=!testing.load(std::memory_order_relaxed)&&!netDone.load(std::memory_order_relaxed);
+        const bool adaptiveOn=!testing.load(std::memory_order_relaxed)&&!netDone.load(std::memory_order_relaxed)&&!localFile.load(std::memory_order_relaxed);
         const size_t cushionCap=ring.backingEnabled()?SD_ADAPTIVE_CUSHION:RAM_ADAPTIVE_CUSHION;
         playout_.updateFill(ring.totalBuffered(),cushionCap,adaptiveOn);
         playoutPermille.store(playout_.permille(),std::memory_order_relaxed);
@@ -523,7 +743,7 @@ public:
     bool begin() override {
         stop();pending_.reset();failed_=sent_=false;hasCarry_=false;
         volumeSlew_.reset();playout_.reset();playoutPermille.store(1000,std::memory_order_relaxed);
-        fadeIn=true;
+        fadeIn=true;configuredEq_=EqPreset::Count;
         // ES8311 setup from M5Unified's Cardputer ADV enable callback (MIT).
         static const uint8_t regs[][2]={{0x00,0x80},{0x01,0xB5},{0x02,0x18},{0x0D,0x01},
             {0x12,0x00},{0x13,0x10},{0x32,0xBF},{0x37,0x08}};
@@ -566,13 +786,20 @@ public:
         if(pending_.full()&&(interrupted()||!queueBlock()))return false;
         MakeSampleStereo16(sample);
         if(fadeIn){fadeIn=false;volumeSlew_.reset();}
+        const auto preset=eqMode.load(std::memory_order_relaxed);
+        if(preset!=configuredEq_||unsigned(hertz)!=eqRate_){
+            equalizer_.configure(preset,hertz);
+            configuredEq_=preset;eqRate_=hertz;
+        }
+        if(preset!=EqPreset::Flat)equalizer_.processSample(sample[0],sample[1]);
         const int16_t mono=static_cast<int16_t>((int32_t(sample[0])+sample[1])/2);
         const VolumeSetting vol{volume(),muted()};
+        const unsigned gain=vol.target()*volumeScale.load(std::memory_order_relaxed)/1024u;
         int16_t emitted[2];
         const unsigned count=playout_.process(mono,emitted);
-        pending_.push(volumeSlew_.apply(emitted[0],vol));
+        pending_.push(VolumeSlew::scale(emitted[0],volumeSlew_.slewTowardsGain(gain)));
         if(count==2){
-            const int16_t second=volumeSlew_.apply(emitted[1],vol);
+            const int16_t second=VolumeSlew::scale(emitted[1],volumeSlew_.slewTowardsGain(gain));
             if(!pending_.full())pending_.push(second);
             else {carrySample_=second;hasCarry_=true;}
         }
@@ -586,7 +813,15 @@ public:
         while(active_&&!failed_&&!pending_.empty()&&!interrupted()&&!queueBlock()){}
     }
     bool stop() override {
-        if(active_){i2s_zero_dma_buffer(PORT);i2s_driver_uninstall(PORT);}
+        if(active_){
+            if(localFile.load()&&ring.consumerFinished(netDone.load())&&!interrupted()){
+                flush();
+                const uint32_t drainMs=4096000u/unsigned(hertz)+5;
+                const uint32_t started=millis();
+                while(!interrupted()&&millis()-started<drainMs)vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            i2s_zero_dma_buffer(PORT);i2s_driver_uninstall(PORT);
+        }
         active_=false;hasCarry_=false;pending_.reset();return true;
     }
 };
@@ -628,6 +863,8 @@ void decoderTask(void*) {
         decoderBusy=true;
         if(xQueueReceive(commands,&job,0)!=pdTRUE)continue;
         testing=false;labStream=job.lab;
+        setTitle("");
+        streamVerified=false;localFile=job.file[0]!=0;relayActive=false;
         if(job.stop){
             if(!uxQueueMessagesWaiting(commands))state=State::Stopped;
             continue;
@@ -663,13 +900,14 @@ void decoderTask(void*) {
         while(!uxQueueMessagesWaiting(commands)) {
             state=State::Connecting;
             uint32_t started=millis();
-            while(WiFi.status()!=WL_CONNECTED&&!uxQueueMessagesWaiting(commands)&&millis()-started<15000)
+            while(!job.file[0]&&WiFi.status()!=WL_CONNECTED&&!uxQueueMessagesWaiting(commands)&&millis()-started<15000)
                 vTaskDelay(pdMS_TO_TICKS(50));
             if(uxQueueMessagesWaiting(commands))break;
-            if(WiFi.status()!=WL_CONNECTED){errorCode=-10;state=State::Retry;}
+            if(!job.file[0]&&WiFi.status()!=WL_CONNECTED){errorCode=-10;state=State::Retry;}
             else {
-                esp_wifi_set_ps(WIFI_PS_NONE);
-                resetTieredBuffer();source.reset();job.attempt=attempt++;
+                if(!job.file[0])esp_wifi_set_ps(WIFI_PS_NONE);
+                setTitle("");streamVerified=false;
+                resetTieredBuffer(true);source.reset();job.attempt=attempt++;
                 bitrate=job.bitrateHint;aacFormat=false;errorCode=0;headersReady=false;
                 netDone=false;netIdle=false;cancel=false;
                 if(xQueueSend(jobs,&job,0)!=pdTRUE){netDone=true;netIdle=true;errorCode=-12;}
@@ -678,15 +916,19 @@ void decoderTask(void*) {
                       millis()-phaseStarted<45000)
                     vTaskDelay(pdMS_TO_TICKS(10));
                 const size_t startupCap=ring.backingEnabled()?BUFFER_CAPACITY:(INGRESS_RAM_BYTES+EGRESS_RAM_BYTES);
+                const auto startupTarget=[&]{return job.file[0]?size_t{8192}:BufferPolicy::target(bitrate.load(),false,startupCap);};
                 if(headersReady.load()&&!uxQueueMessagesWaiting(commands)){
                     state=State::Prebuffer;phaseStarted=millis();
                     while(!uxQueueMessagesWaiting(commands)&&!netDone.load()&&
-                          (ring.totalBuffered()<BufferPolicy::target(bitrate.load(),false,startupCap)||ring.egressSize()<4096)&&
+                          (ring.totalBuffered()<startupTarget()||ring.egressSize()<4096)&&
                           millis()-phaseStarted<30000)
                         vTaskDelay(pdMS_TO_TICKS(10));
                 }
+                if(job.file[0]&&netDone.load()&&headersReady.load()){
+                    while(!uxQueueMessagesWaiting(commands)&&!ring.storageDrained())vTaskDelay(pdMS_TO_TICKS(2));
+                }
                 bool ready=!uxQueueMessagesWaiting(commands)&&
-                           ring.totalBuffered()>=BufferPolicy::target(bitrate.load(),false,startupCap)&&
+                           (ring.totalBuffered()>=startupTarget()||(job.file[0]&&netDone.load()))&&
                            ring.egressSize()>0;
                 if(!ready&&!netDone.load()&&!uxQueueMessagesWaiting(commands))
                     errorCode=headersReady.load()?-13:-2;
@@ -705,12 +947,17 @@ void decoderTask(void*) {
                         playingMs=millis()-playingSince;
                     } else {if(!errorCode.load())errorCode=-14;fatal=true;}
                 }
+                if(job.file[0]&&played&&!interrupted()&&ring.consumerFinished(netDone.load()))output.stop();
                 cancel=true;
                 if(decoderAttempted)decoder->stop();
                 destroyDecoder();
                 output.stop();
                 while(!netIdle.load())vTaskDelay(pdMS_TO_TICKS(5));
                 resetTieredBuffer();
+                if(job.file[0]){
+                    if(!uxQueueMessagesWaiting(commands))state=played&&pcmFrames.load()&&!errorCode.load()?State::Stopped:State::Error;
+                    break;
+                }
                 unsigned rate=pcmRate.load();
                 if(played&&rate&&pcmFrames.load()-before>=rate*10u){
                     consecutiveFailures=0;acquisitionStarted=millis();
@@ -733,21 +980,25 @@ void decoderTask(void*) {
 
 bool begin() {
     if(initialized)return true;
-    initSdAndOptionalRelayConfig();
+    sdMutex=xSemaphoreCreateMutex();
+    if(!sdMutex)return false;
     commands=xQueueCreate(1,sizeof(Command));jobs=xQueueCreate(1,sizeof(Command));
     if(!commands||!jobs){
         if(commands)vQueueDelete(commands);
         if(jobs)vQueueDelete(jobs);
+        vSemaphoreDelete(sdMutex);sdMutex=nullptr;
         commands=jobs=nullptr;state=State::Error;errorCode=-15;return false;
     }
     if(xTaskCreatePinnedToCore(networkTask,"radio-net",10240,nullptr,2,&networkHandle,0)!=pdPASS||
-       xTaskCreatePinnedToCore(storageTask,"radio-sd",4096,nullptr,2,&storageHandle,0)!=pdPASS||
+       xTaskCreatePinnedToCore(storageTask,"radio-sd",5120,nullptr,2,&storageHandle,0)!=pdPASS||
        xTaskCreatePinnedToCore(decoderTask,"radio-mp3",8192,nullptr,3,&decoderHandle,1)!=pdPASS) {
         if(networkHandle)vTaskDelete(networkHandle);
         if(storageHandle)vTaskDelete(storageHandle);
         vQueueDelete(commands);vQueueDelete(jobs);
+        vSemaphoreDelete(sdMutex);sdMutex=nullptr;
         commands=jobs=nullptr;networkHandle=nullptr;storageHandle=nullptr;state=State::Error;errorCode=-15;return false;
     }
+    while(!sdReady.load())vTaskDelay(pdMS_TO_TICKS(2));
     initialized=true;return true;
 }
 bool play(const char* url,unsigned hint) {
@@ -763,6 +1014,47 @@ bool playStation(unsigned index) {
     if(!job.routes.count)return false;
     return xQueueOverwrite(commands,&job)==pdTRUE;
 }
+bool playFile(const char* path) {
+    if(!initialized||!sdMounted.load()||!validSdPath(path))return false;
+    Command job={};strlcpy(job.file,path,sizeof(job.file));job.bitrateHint=320;
+    return xQueueOverwrite(commands,&job)==pdTRUE;
+}
+void scanSdTracks(){if(initialized)scanRequested=true;}
+bool pollSdTracks(SdTrack (&tracks)[sdTrackLimit],unsigned& count) {
+    portENTER_CRITICAL(&metadataLock);
+    const bool ready=scanReady;
+    if(ready){memcpy(tracks,scannedTracks,scannedCount*sizeof(SdTrack));count=scannedCount;scanReady=false;}
+    portEXIT_CRITICAL(&metadataLock);
+    return ready;
+}
+bool startRecording() {
+    if(!sdMounted.load()||localFile.load()||!streamVerified.load()||state.load()!=State::Playing||interrupted())return false;
+    recFailed=false;recRequested=true;return true;
+}
+void stopRecording(){recRequested=false;}
+bool recording(){return recActive.load();}
+bool recordingPending(){return recRequested.load();}
+bool recordingFailed(){return recFailed.load();}
+const char* recordingFile() {
+    // Call from the UI task. Return a snapshot rather than the storage task's buffer.
+    static char path[sizeof(recPath)]={};
+    portENTER_CRITICAL(&metadataLock);
+    memcpy(path,recPath,sizeof(path));
+    portEXIT_CRITICAL(&metadataLock);
+    return path;
+}
+void streamTitle(char* out,size_t cap) {
+    if(!out||!cap)return;
+    if(commands&&uxQueueMessagesWaiting(commands)){out[0]=0;return;}
+    portENTER_CRITICAL(&metadataLock);
+    strlcpy(out,currentTitle,cap);
+    portEXIT_CRITICAL(&metadataLock);
+}
+void setVolumeScale(float scale) {
+    volumeScale.store(static_cast<unsigned>((std::isfinite(scale)?std::clamp(scale,0.0f,1.0f):1.0f)*1024.0f+0.5f),std::memory_order_relaxed);
+}
+void setEq(EqPreset preset){eqMode.store(preset<EqPreset::Count?preset:EqPreset::Flat,std::memory_order_relaxed);}
+EqPreset eq(){return eqMode.load(std::memory_order_relaxed);}
 void setVolume(uint8_t step){volumeStep.store(VolumeSetting::clampStep(step),std::memory_order_relaxed);}
 void setMuted(bool value){mutedOutput.store(value,std::memory_order_relaxed);}
 uint8_t volume(){return volumeStep.load(std::memory_order_relaxed);}
@@ -803,10 +1095,10 @@ Stats stats() {
             received.load(),blocks.load(),minimum.load(),maxGap.load(),bitrate.load(),errorCode.load(),routeIndex.load(),routeCount.load(),
             pcmFrames.load(),pcmMaxGap.load(),pcmQueueDry.load(),pcmRate.load(),testing.load(),toneStage.load(),labStream.load(),aacFormat.load(),idle,
             relayActive.load(),playoutPermille.load(std::memory_order_relaxed),
-            static_cast<uint32_t>(ring.totalCapacity()),ring.backingBuffered(),ring.backingEnabled()};
+            static_cast<uint32_t>(ring.totalCapacity()),ring.backingBuffered(),ring.backingEnabled(),localFile.load()};
 }
 bool allowFrame() {
-    return toneStage.load()==1||testing.load()||state.load()!=State::Playing||ring.egressSize()>BufferPolicy::renderGuard(bitrate.load());
+    return toneStage.load()==1||testing.load()||state.load()!=State::Playing||localFile.load()||ring.egressSize()>BufferPolicy::renderGuard(bitrate.load());
 }
 const char* stateName(State s) {
     static const char* names[]={"DEMO","CONNECTING","PREBUFFER","PLAYING","REBUFFER","RETRY","STOPPED","ERROR"};

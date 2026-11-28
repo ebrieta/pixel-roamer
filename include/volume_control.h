@@ -19,7 +19,9 @@ class VolumeSlew {
 public:
     void reset(){gain_=0;}
     unsigned slewTowards(VolumeSetting setting){
-        const unsigned target=setting.target();
+        return slewTowardsGain(setting.target());
+    }
+    unsigned slewTowardsGain(unsigned target){
         if(gain_<target)++gain_;
         else if(gain_>target)--gain_;
         return gain_;

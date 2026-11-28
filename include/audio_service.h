@@ -1,5 +1,7 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
+#include "audio_eq.h"
 namespace radio {
 enum class State:int {Demo=0,Connecting,Prebuffer,Playing,Rebuffer,Retry,Stopped,Error};
 struct Stats {
@@ -21,10 +23,26 @@ struct Stats {
     uint32_t bufferCapacity;
     uint32_t sdBuffered;
     bool sdActive;
+    bool localFile;
 };
 bool begin();
 bool play(const char* url,unsigned bitrateHint=128);
 bool playStation(unsigned index);
+bool playFile(const char* sdPath);
+constexpr unsigned sdTrackLimit=24;
+struct SdTrack {char path[23];};
+void scanSdTracks();
+bool pollSdTracks(SdTrack (&tracks)[sdTrackLimit],unsigned& count);
+bool startRecording();
+void stopRecording();
+bool recording();
+bool recordingPending();
+bool recordingFailed();
+const char* recordingFile();
+void streamTitle(char* out,size_t cap);
+void setVolumeScale(float scale);
+void setEq(roamer_audio::EqPreset preset);
+roamer_audio::EqPreset eq();
 void stop();
 void setVolume(uint8_t step);
 void setMuted(bool muted);

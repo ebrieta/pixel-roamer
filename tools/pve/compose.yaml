@@ -1,0 +1,20 @@
+services:
+  roamer:
+    build:
+      context: ../..
+      dockerfile: tools/pve/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      BIND: "${BIND:-0.0.0.0}"
+      PORT: "${PORT:-8767}"
+      RELAY_BUFFER_KB: "${RELAY_BUFFER_KB:-512}"
+      TRANSCODE_KBPS: "${TRANSCODE_KBPS:-0}"
+      UPSTREAM_PROXY: "${UPSTREAM_PROXY:-}"
+      REFRESH_HOURS: "${REFRESH_HOURS:-0}"
+    volumes:
+      - catalog:/data
+
+volumes:
+  catalog:

@@ -2,8 +2,8 @@
 
 **M5Stack Cardputer ADV 掌上三维全球网络收音机** — 在一块 `240×135` 像素屏与无 PSRAM 的 ESP32-S3 上，实现流畅抗卡顿的全球直播流播放、三维夜景地球探索、108 精选内置电台与 28,495 台局域网秒搜。
 
-> **当前主版本：`v0.24`** · 涵盖 3 级 SD 无损写失败保护、异步地球探索与本地回退、`N`/`P` 纯预览选台，以及中继转码链路逐跳 SSRF 校验。
-> 最新固件下载：[GitHub Releases (`v0.24`)](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.24) · 本地归档：`firmware/PixelRoamer-v0.24-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
+> **当前主版本：`v0.25`** · 新增三维地球真实昼夜晨昏线与城市当地时间、ICY 实时滚动曲目名、睡眠定时淡出与桌面时钟屏保、`1`–`9` 一键记忆台、3 段软 EQ、MicroSD 原流录音与离线音频播放，以及 PVE Docker 手机端网页遥控器（`/remote`）。
+> 最新固件下载：[GitHub Releases (`v0.25`)](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25) · 本地归档：`firmware/PixelRoamer-v0.25-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
 
 ---
 
@@ -39,7 +39,7 @@
 ## 快速上手
 
 ### 1. 刷入固件（推荐 M5Launcher）
-1. 从 [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.24) 或本仓库 `firmware/` 获取 `PixelRoamer-v0.24-Cardputer-Adv.bin`。
+1. 从 [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25) 或本仓库 `firmware/` 获取 `PixelRoamer-v0.25-Cardputer-Adv.bin`。
 2. （可选）核对校验和：
    ```sh
    cd firmware && shasum -a 256 -c SHA256SUMS
@@ -91,8 +91,13 @@
 | :--- | :--- |
 | `[` / `]` | 降低 / 提高音量（**息屏状态下首按直接生效**并亮屏显示，延迟防抖写入 NVS） |
 | `M` | 静音切换（息屏下同样首按生效） |
-| `C` | 打开 / 关闭全屏分类频道浏览器（`,` `/` 切 11 个标签，`;` `.` 选台，`Enter` 播放） |
+| `C` | 打开 / 关闭全屏分类频道浏览器（`,` `/` 切 12 个标签含 `SD` 离线录音与音频，`;` `.` 选台，`Enter` 播放） |
 | `S` | 打开全屏实时搜索（直接打字 + `Enter` 搜索 28K 全库 / 108 本地库，`,` `/` 翻页） |
+| `1`–`9` / `Shift+1`–`9` | 一键直达 9 组记忆台 / 保存当前台到对应记忆槽（NVS 持久化） |
+| `E` | 循环切换 3 段软件音频 EQ（`FLAT` 原声直通 → `VOICE` 人声清晰 → `WARM` 柔和暖声） |
+| `O` | 循环设置睡眠定时器（`OFF` → `15m` → `30m` → `45m` → `60m`，最后 30 秒音量平滑淡出关播息屏） |
+| `U` | 切换低眩光**桌面时钟屏保**视图（大字体时间 + 当前电台 + 滚动歌名 + 动态 EQ） |
+| `J` | 开始 / 停止 MicroSD 零开销原流录音（自动保存为 8.3 规范 `/sd/REC001.MP3` 或 `.AAC`） |
 | `Z` | 循环切换 4 套视觉主题（`CLASSIC` → `NIGHT ORBIT` → `TE MONO` → `PHOSPHOR`） |
 | `R` / `Q` | 切换中继/直连（`RLY`/`DIR`） · 切换节能 AAC/标准流（`ECO`/`STD`） |
 | `H` / `D` / `W` | 打开帮助页 / 音频实时诊断页 / Wi-Fi 配网 |
@@ -118,9 +123,9 @@
 ```
 
 - **外设总线零冲突**：ST7789 LCD（`SPI2/FSPI`）、MicroSD（`SPI3/HSPI`：`SCK=40, MISO=39, MOSI=14, CS=12`）、ES8311 I2S（`BCK=41, DOUT=42, WS=43`）、内部 I2C（`SDA=8, SCL=9`）完全独立。
-- **v0.24 实测资源占用**（ESP32-S3，无 PSRAM）：
-  - 静态 RAM：`185,924 / 327,680` B（`56.7%`，含 4 KiB SD 写失败无损暂存块；`16.2 KiB` 4-bit 离屏画布动态分配后仍有 `~125 KiB` 可用堆内存）
-  - Flash：`1,411,125 / 3,342,336` B（`42.2%`，含 108 精选台 + 1,600 点三维夜景灯光 + 完整 CA 根证书包）
+- **v0.25 实测资源占用**（ESP32-S3，无 PSRAM）：
+  - 静态 RAM：`197,204 / 327,680` B（`60.2%`，`16.2 KiB` 4-bit 离屏画布动态分配后仍有 `~114 KiB` 可用堆内存）
+  - Flash：`1,443,737 / 3,342,336` B（`43.2%`，含 108 精选台 + 1,600 点三维夜景灯光 + 完整 CA 根证书包）
 
 ---
 
@@ -133,7 +138,7 @@
 python3 -m venv .venv
 .venv/bin/pip install platformio==6.1.16
 .venv/bin/pio run -e cardputer_adv_net
-python3 tools/check_network_build.py --report v0.24-network-config.json
+python3 tools/check_network_build.py --report v0.25-network-config.json
 ```
 
 ### 2. 运行全套主机回归测试（含 UBSan）
@@ -161,6 +166,7 @@ python3 tools/build_density.py
 
 ## 版本演进
 
+- **v0.25**：全面升级体验与 PVE 协同能力——三维地球真实昼夜晨昏线与选中城市当地时间、直连 ICY + 中继双源实时曲目名滚动与 100 条听歌历史、`O` 键睡眠定时（30 秒平滑淡出息屏）与 `U` 键桌面时钟屏保、`1`–`9` 车载式一键记忆台与 `E` 键 3 段软件 EQ、`J` 键 MicroSD 零开销原流录音与 `SD` 离线音频播放、PVE Docker 一键部署套件与手机端 `/remote` 网页遥控器（支持中文搜台、HLS `.m3u8` 公网转码与每日定时刷新台库）。
 - **v0.24**：修复代码审阅发现的 5 项稳定性与交互缺陷——SD 写失败 4 KiB 零丢失回退与读失败干净重连、三层缓冲排空释放-获取同步消除流尾截断窗口、地图自动探索迁移至后台 FreeRTOS 任务（不阻塞按键/音量，失败 15 s 退避并自动回退附近 24 台本地预设）、`N`/`P` 改为纯预览不打断播放（`Enter` 确认切台），以及伴随中继转码模式改由逐跳 SSRF 校验拉流再管道喂给 FFmpeg。
 - **v0.23**：保留原版深海青绿 + 琥珀基调作为默认 `CLASSIC` 主题，新增 1,600 点三维夜景灯光、轻盈 `2×2`/星芒 `✦` 信标，以及 `Z` 键一键切换 4 套主题（`CLASSIC` / `NIGHT ORBIT` / `TE MONO` / `PHOSPHOR`）。
 - **v0.22**：42 座全球城市暗字地标、中继端 108 精选加权与中文/日文台名轻量转写、失败流自动降权、`X` 键一键全球随机漫游、息屏盲操调音量/静音、200 ms 快速自动扫台。

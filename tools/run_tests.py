@@ -78,6 +78,7 @@ def main():
     build.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='host-tests-', dir=build) as temp:
         compiler_env = {**os.environ, 'TMPDIR': temp}
+        # Standalone tests, including v025_modules_test.cpp, are registered by filename.
         for test in sorted(TESTS.glob('*_test.cpp')):
             if test.stem in AAC_FIXTURE_TESTS:
                 continue

@@ -161,16 +161,79 @@ private:
 class IcyStripper {
     uint32_t interval_=0,audioLeft_=0,metadataLeft_=0;
     bool lengthByte_=false;
+    char metaBuf_[256];
+    char title_[96]={};
+    size_t metaLen_=0;
+    uint32_t titleRev_=0;
+    bool metaQuote_=false,metaTitleReady_=false;
+
+    void appendMetadata(char byte) {
+        if(metaLen_<sizeof(metaBuf_))metaBuf_[metaLen_++]=byte;
+    }
+    static char printable(char byte) {
+        return byte>=' '&&byte<='~'?byte:' ';
+    }
+    void captureMetadata(char byte) {
+        if(metaTitleReady_)return;
+        if(metaQuote_&&byte==';') {
+            // The pending quote is the field delimiter. Beyond the buffer
+            // limit, still look for it so we can publish a truncated title.
+            constexpr char prefix[]="StreamTitle='";
+            size_t start=0;
+            while(start<metaLen_&&printable(metaBuf_[start])==' ')++start;
+            if(metaLen_-start>=sizeof(prefix)-1&&
+               memcmp(metaBuf_+start,prefix,sizeof(prefix)-1)==0) {
+                start+=sizeof(prefix)-1;
+                while(start<metaLen_&&printable(metaBuf_[start])==' ')++start;
+                size_t len=0;
+                while(start<metaLen_&&len+1<sizeof(title_)) {
+                    metaBuf_[len++]=printable(metaBuf_[start++]);
+                }
+                while(len&&metaBuf_[len-1]==' ')--len;
+                metaTitleReady_=len!=0;
+                metaLen_=len;
+            }
+            if(!metaTitleReady_)metaLen_=0;
+            metaQuote_=false;
+            return;
+        }
+        if(metaQuote_)appendMetadata('\'');
+        metaQuote_=byte=='\'';
+        if(!metaQuote_)appendMetadata(byte);
+    }
+    void finishMetadata() {
+        if(metaTitleReady_) {
+            memcpy(title_,metaBuf_,metaLen_);
+            title_[metaLen_]='\0';
+            ++titleRev_;
+        }
+        metaLen_=0;
+        metaQuote_=metaTitleReady_=false;
+    }
 public:
     void reset(uint32_t interval) {
         interval_=audioLeft_=interval;metadataLeft_=0;lengthByte_=false;
+        metaLen_=0;
+        metaQuote_=metaTitleReady_=false;
+        clearTitle();
+    }
+    const char* streamTitle() const {return title_;}
+    uint32_t titleRevision() const {return titleRev_;}
+    void clearTitle() {
+        if(!title_[0])return;
+        title_[0]='\0';
+        ++titleRev_;
     }
     size_t process(const uint8_t* input,size_t length,uint8_t* output) {
         if(!interval_){if(output!=input&&length)memcpy(output,input,length);return length;}
         size_t used=0;
         for(size_t i=0;i<length;i++) {
             if(metadataLeft_) {
-                if(--metadataLeft_==0)audioLeft_=interval_;
+                captureMetadata(static_cast<char>(input[i]));
+                if(--metadataLeft_==0) {
+                    finishMetadata();
+                    audioLeft_=interval_;
+                }
             } else if(lengthByte_) {
                 metadataLeft_=(uint32_t)input[i]*16;
                 lengthByte_=false;
