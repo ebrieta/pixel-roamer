@@ -1,0 +1,96 @@
+:root {
+  color-scheme: dark;
+  --bg:#080f1b; --panel:#101e2b; --line:#294651; --fg:#eef4ec; --muted:#a8bec3; --accent:#ffb454;
+  font:15px/1.45 system-ui,sans-serif;
+}
+:root[data-theme="1"] {--bg:#05080f;--panel:#0a111c;--line:#293e56;--fg:#f0f5fa;--muted:#a6b7ca;--accent:#f0c274}
+:root[data-theme="2"] {--bg:#08090b;--panel:#15181c;--line:#343c45;--fg:#f3f5f8;--muted:#abb3bf;--accent:#ff7437}
+:root[data-theme="3"] {--bg:#040807;--panel:#0a1613;--line:#28483c;--fg:#eafaF2;--muted:#9cbaab;--accent:#45e898}
+* {box-sizing:border-box}
+body {margin:0;background:var(--bg);color:var(--fg)}
+[hidden] {display:none!important}
+a {color:var(--accent)}
+button,input,select {font:inherit;color:inherit;border:1px solid var(--line);border-radius:7px;background:var(--bg);min-width:0;max-width:100%;padding:.55rem .7rem}
+input,select {width:100%}
+button {cursor:pointer;white-space:normal}
+button:hover:not(:disabled),button[aria-pressed="true"] {border-color:var(--accent);color:var(--accent)}
+button:disabled {opacity:.42;cursor:default}
+button.primary {background:var(--accent);color:var(--bg);border-color:var(--accent);font-weight:700}
+button.primary:hover:not(:disabled) {color:var(--bg);filter:brightness(1.1)}
+:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.top {display:flex;gap:1rem;align-items:center;padding:.9rem max(1rem,calc((100% - 1280px)/2));border-bottom:1px solid var(--line)}
+.wordmark {color:var(--fg);font-size:1.2rem;font-weight:760;text-decoration:none;white-space:nowrap}
+.wordmark i {display:inline-block;width:.7rem;height:.7rem;border:2px solid var(--accent);border-radius:50%;margin-right:.54rem;box-shadow:0 0 12px var(--accent)}
+.link-state,.muted,small {color:var(--muted)}
+.link-state::before {content:"";display:inline-block;background:currentColor;width:6px;height:6px;border-radius:50%;margin-right:.45rem}
+.link-state.online {color:#8cd6aa}
+.theme {margin-left:auto;display:flex;gap:.6rem;align-items:center}
+.theme select {font-family:ui-monospace,monospace;font-size:.83rem;width:auto}
+main {max-width:1312px;margin:auto;padding:1.25rem 1rem 2.5rem}
+.layout {display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:1rem;align-items:stretch;margin-bottom:1rem}
+.panel,.atlas {background:var(--panel);border:1px solid var(--line);border-radius:13px;min-width:0;padding:1rem}
+.atlas {display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at center,var(--panel),var(--bg) 84%)}
+h1,h2,h3,p {margin:0;overflow-wrap:anywhere}
+h1 {font-size:clamp(1.6rem,4vw,2.4rem);letter-spacing:-.045em;line-height:1.05}
+h2 {font-size:1.18rem;letter-spacing:-.02em}
+h3 {font-size:1rem}
+.panel-heading {display:flex;justify-content:space-between;align-items:center;gap:.55rem;margin-bottom:1rem;flex-wrap:wrap}
+.panel-heading span,.coordinates {font: .75rem/1.5 ui-monospace,monospace;color:var(--muted)}
+.panel-heading.sub {margin-top:1rem;margin-bottom:.4rem}
+.orbit {position:relative;display:grid;place-items:center;flex:1;min-height:250px}
+#globe {display:block;width:min(100%,520px);aspect-ratio:1;touch-action:none;cursor:grab}
+#globe:active {cursor:grabbing}
+.zoom-controls {position:absolute;bottom:.5rem;right:0;display:flex;gap:.3rem}
+.zoom-controls button {padding:.36rem .6rem}
+.coordinates {display:flex;justify-content:space-between;flex-wrap:wrap;gap:.4rem;border-top:1px solid var(--line);padding-top:.65rem;margin-top:.5rem}
+.directory {display:flex;flex-direction:column}
+.search,.signal-meters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.55rem}
+.search .wide {grid-column:1/-1}
+label {display:grid;gap:.25rem;font-size:.84rem;color:var(--muted)}
+label :is(input,select) {color:var(--fg)}
+.list-meta {min-height:2.1rem;display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.84rem;color:var(--muted);margin-top:.55rem}
+.list-meta button {padding:.23rem .45rem}
+ul,ol {margin:0;padding:0;list-style:none}
+.stations {height:249px;overflow:auto;border-block:1px solid var(--line);scrollbar-color:var(--line) var(--panel)}
+.stations button {display:flex;align-items:center;gap:.6rem;justify-content:space-between;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent}
+.stations button:hover,.stations button[aria-current="true"] {background:var(--bg);color:var(--accent)}
+.stations strong,.tune strong,#now-station,li {overflow-wrap:anywhere;min-width:0}
+.stations small {text-align:right;max-width:46%}
+.pages {display:flex;justify-content:space-between;margin-top:.5rem}
+.pages button {padding:.3rem .55rem}
+.tune {margin-top:auto;padding-top:.7rem;display:grid;gap:.55rem}
+.actions,.inline {display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}
+.inline input {flex:1 1 160px}
+audio {width:100%;height:2.5rem}
+.signal-meters {margin:.75rem 0}
+meter {width:100%;height:.8rem}
+meter::-webkit-meter-optimum-value {background:var(--accent)}
+.controls {padding:.65rem 0;border-top:1px solid var(--line)}
+.controls select {padding:.35rem}
+.history {max-height:9rem;overflow:auto}
+.history li,.presets li,.jobs li {border-top:1px solid var(--line);padding:.55rem 0}
+.presets li {display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.presets li span {flex:1 1 130px}
+.presets li button {padding:.27rem .5rem}
+.presets {margin-top:.7rem}
+#schedule {display:grid;grid-template-columns:1.4fr 2fr 1.6fr .65fr .85fr auto;align-items:end;gap:.55rem}
+.jobs {margin-top:.75rem}
+.job-info {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem}
+.waveform {width:100%;height:65px;display:block;border:1px solid var(--line);border-radius:7px;margin:.55rem 0;cursor:pointer}
+.clip-form input {width:7rem}
+#notice {position:fixed;right:1rem;bottom:1rem;z-index:1;max-width:calc(100% - 2rem);background:var(--bg);border:1px solid var(--accent);border-radius:7px;padding:.7rem 1rem;overflow-wrap:anywhere}
+@media (max-width:860px) {
+  #schedule {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:670px) {
+  .layout {grid-template-columns:minmax(0,1fr)}
+  .top {flex-wrap:wrap;gap:.45rem .8rem}
+  .theme {margin-left:0}
+  .link-state {margin-left:auto;font-size:.76rem}
+  main {padding-top:.75rem}
+  .orbit {min-height:0}
+  .zoom-controls {bottom:.18rem}
+  .panel,.atlas {padding:.78rem}
+  #schedule {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .record-source {grid-column:1/-1;grid-row:2}
+}

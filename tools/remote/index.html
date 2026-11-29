@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en" data-theme="0">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Pixel Roamer Remote</title>
+  <link rel="stylesheet" href="/remote/remote.css">
+  <script type="module" src="/remote/remote.mjs"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="wordmark" href="/remote"><i aria-hidden="true"></i>Pixel Roamer</a>
+    <span class="link-state" id="device">Waiting for Cardputer</span>
+    <label class="theme">Theme
+      <select id="theme">
+        <option value="0">CLASSIC</option><option value="1">NIGHT ORBIT</option>
+        <option value="2">TE MONO</option><option value="3">PHOSPHOR</option>
+      </select>
+    </label>
+  </header>
+  <main>
+    <div class="layout">
+      <section class="atlas" aria-labelledby="atlas-title">
+        <div class="panel-heading">
+          <h1 id="atlas-title">World radio</h1>
+          <span id="world-count" class="muted"></span>
+        </div>
+        <div class="orbit">
+          <canvas id="globe" tabindex="0" aria-label="Radio globe. Drag or use arrow keys to rotate. Use plus or minus to zoom."></canvas>
+          <div class="zoom-controls">
+            <button id="zoom-in" aria-label="Zoom in">+</button>
+            <button id="zoom-out" aria-label="Zoom out">−</button>
+            <button id="reset">Reset</button>
+          </div>
+        </div>
+        <footer class="coordinates"><span id="coordinates"></span><span id="solar-clock"></span></footer>
+      </section>
+
+      <section class="panel directory" aria-labelledby="directory-title">
+        <div class="panel-heading"><h2 id="directory-title">Station directory</h2><button id="favorites" aria-pressed="false">Favorites</button></div>
+        <form id="search" class="search" role="search">
+          <label class="wide">Keyword<input name="q" type="search" placeholder="Station, country or call sign"></label>
+          <label>City<input name="city" type="search" placeholder="e.g. Tokyo"></label>
+          <label>Genre<input name="genre" type="search" placeholder="e.g. Jazz"></label>
+        </form>
+        <div class="list-meta"><span id="results"></span><button id="return-search" hidden>Back to directory</button></div>
+        <ul id="stations" class="stations"></ul>
+        <div class="pages"><button id="prev" disabled>Previous</button><button id="next" disabled>Next</button></div>
+        <div class="tune">
+          <strong id="selected">Select a station</strong>
+          <div class="actions">
+            <button id="send" class="primary" disabled>Play on Cardputer</button>
+            <button id="listen" disabled>Listen here</button>
+            <button id="favorite" aria-pressed="false" disabled>Save favorite</button>
+          </div>
+          <audio id="live-audio" preload="none" controls hidden></audio>
+          <form id="manual" class="inline">
+            <input name="url" type="url" aria-label="Stream URL" placeholder="Or enter an HTTP(S) stream URL" required>
+            <button>Select URL</button>
+          </form>
+        </div>
+      </section>
+    </div>
+
+    <div class="layout lower">
+      <section class="panel" aria-labelledby="live-title">
+        <div class="panel-heading"><h2 id="live-title">Live signal</h2><button id="stop">Stop device</button></div>
+        <strong id="now-station">Idle</strong><p class="muted" id="now-title">Waiting for ICY metadata</p>
+        <div class="signal-meters">
+          <label>Device buffer<meter id="device-buffer" min="0" max="100" value="0"></meter><small id="device-health"></small></label>
+          <label>Relay buffer<meter id="relay-buffer" min="0" max="100" value="0"></meter><small id="relay-health"></small></label>
+        </div>
+        <div class="actions controls">
+          <button data-cmd="volume" data-value="-1" aria-label="Volume down">Vol −</button>
+          <button data-cmd="volume" data-value="1" aria-label="Volume up">Vol +</button>
+          <button data-cmd="mute">Mute</button>
+          <button data-cmd="rec">SD record</button>
+          <button data-cmd="random">Random</button>
+          <label>EQ<select id="eq"><option>FLAT</option><option>VOICE</option><option>WARM</option></select></label>
+          <label>Sleep<select id="sleep"><option value="0">Off</option><option value="15">15 min</option><option value="30">30 min</option><option value="45">45 min</option><option value="60">60 min</option></select></label>
+        </div>
+        <div class="panel-heading sub"><h3>ICY history</h3><button id="clear-history">Clear history</button></div>
+        <ol id="history" class="history"></ol>
+      </section>
+      <section class="panel" aria-labelledby="mem-title">
+        <div class="panel-heading"><h2 id="mem-title">Device presets</h2><span class="muted">NVS 1–9</span></div>
+        <p class="muted" id="preset-hint">Waiting for preset data from the Cardputer.</p>
+        <ol id="presets" class="presets"></ol>
+      </section>
+    </div>
+    <section class="panel recordings" aria-labelledby="record-title">
+      <div class="panel-heading"><h2 id="record-title">Scheduled recordings</h2><a href="/audit">Catalog health</a></div>
+      <p id="record-disabled" class="muted" hidden>Recording storage is disabled on this relay.</p>
+      <form id="schedule">
+        <label>Program name<input name="name" required maxlength="100" placeholder="Late Night Jazz"></label>
+        <label class="record-source">Stream URL<input name="url" type="url" required placeholder="Select a station or paste a URL"></label>
+        <label>Start time (local)<input name="start" type="datetime-local" required></label>
+        <label>Minutes<input name="minutes" type="number" min="1" max="240" value="30" required></label>
+        <label>Repeat<select name="repeat"><option value="once">Once</option><option value="weekly">Weekly</option></select></label>
+        <button class="primary">Schedule</button>
+      </form>
+      <ul id="jobs" class="jobs"></ul>
+      <ul id="recordings" class="jobs"></ul>
+    </section>
+  </main>
+  <div role="status" id="notice" hidden></div>
+</body>
+</html>

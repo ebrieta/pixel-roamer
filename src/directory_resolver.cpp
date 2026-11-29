@@ -425,6 +425,14 @@ catalog::RemoteCommand decodeRemote(JsonVariantConst cmd) {
         else if(!strcmp(preset,"WARM"))out.value=2;
         else return out;
         out.action=Action::Eq;
+    } else if(!strcmp(name,"theme")&&value.is<int>()&&value.as<int>()>=0&&value.as<int>()<4){
+        out.action=Action::Theme;out.value=value.as<int>();
+    } else if(value.is<int>()&&value.as<int>()>=1&&value.as<int>()<=9&&
+              (!strcmp(name,"presetSave")||!strcmp(name,"presetRecall")||!strcmp(name,"presetClear"))){
+        if(!strcmp(name,"presetSave"))out.action=Action::PresetSave;
+        else if(!strcmp(name,"presetRecall"))out.action=Action::PresetRecall;
+        else out.action=Action::PresetClear;
+        out.value=value.as<int>()-1;
     } else if(!strcmp(name,"mute")||!strcmp(name,"rec")){
         out.action=!strcmp(name,"mute")?Action::Mute:Action::Record;
         out.value=value.is<bool>()?int(value.as<bool>()):-1;
@@ -438,7 +446,7 @@ struct RemoteScratch {
     catalog::RemoteState snapshot{};
     char base[sizeof(remoteBase)]={};
     char url[256]={};
-    char ioBuf[768]={};
+    char ioBuf[1280]={};
     StaticJsonDocument<768> doc;
 };
 RemoteScratch remoteScratch;
@@ -511,9 +519,18 @@ void serviceRemote() {
         remoteScratch.doc["sleepMin"]=snap.sleepMin;
         remoteScratch.doc["rec"]=snap.rec;
         remoteScratch.doc["theme"]=snap.theme;
+        remoteScratch.doc["buffered"]=snap.buffered;
+        remoteScratch.doc["capacity"]=snap.capacity;
+        remoteScratch.doc["underruns"]=snap.underruns;
+        remoteScratch.doc["reconnects"]=snap.reconnects;
+        auto presets=remoteScratch.doc.createNestedArray("presets");
+        for(const auto& slot:snap.presets){
+            if(*slot)presets.add(static_cast<const char*>(slot));
+            else presets.add(nullptr);
+        }
         const size_t n=serializeJson(remoteScratch.doc,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf));
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/state",int(len),remoteScratch.base);
-        if(n<sizeof(remoteScratch.ioBuf)&&remoteHttp(remoteScratch.url,nullptr,0,remoteScratch.ioBuf))sentRevision=revision;
+        if(!remoteScratch.doc.overflowed()&&n<sizeof(remoteScratch.ioBuf)&&remoteHttp(remoteScratch.url,nullptr,0,remoteScratch.ioBuf))sentRevision=revision;
     }
 }
 

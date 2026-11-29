@@ -161,10 +161,8 @@ def _load_curated_presets():
     banks_path=root/'assets/preset-banks.json'
     if banks_path.exists():
         try:
-            for b in json.loads(banks_path.read_text()).get('banks',[]):
-                for s in b.get('stations',[]):
-                    if s.get('id') and s['id'] not in seen and s.get('urls'):
-                        seen.add(s['id']);out.append(s)
+            for bank in json.loads(banks_path.read_text()):
+                seen.update(entry['id'] for entry in bank['stations'])
         except Exception:pass
     return out,seen
 
@@ -175,6 +173,49 @@ class Store:
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._refresh_lock=threading.Lock()
         self._geo_index=self._build_geo_index(data)
+    def _web_index(self):
+        # Reuse the relay's coordinate estimates, but preserve full web display names.
+        with self.lock:
+            if getattr(self, '_web_source', None) is self._geo_index:
+                return self._web_entries, self._web_points
+            positions = {s['id']: (lo, la, exact) for s, lo, la, *_, exact, rank in self._geo_index}
+            stations = {s['id']: s for s, *_ in self._geo_index}
+            stations.update((s['id'], s) for s in self.data['stations'])
+            entries = {}
+            points = []
+            for uid, station in stations.items():
+                position = positions.get(uid)
+                city = station.get('city', '')
+                if position and not city:
+                    lo, la, _ = position
+                    cc = station.get('countryCode')
+                    city = next((key.title() for key, x, y, country in CITY_HINTS
+                                 if (country is None or country == cc)
+                                 and abs(x-lo) < .18 and abs(y-la) < .18), '')
+                item = dict(id=uid, name=station['name'], city=city,
+                            country=station.get('country', ''), cc=station.get('countryCode', ''),
+                            genre=station.get('genre', ''), bitrate=station.get('bitrate', 128),
+                            urls=station.get('urls', [])[:3])
+                if position:
+                    lo, la, exact = position
+                    item.update(lon=round(lo, 3), lat=round(la, 3), approximate=not exact)
+                    points.append([uid, item['lon'], item['lat']])
+                text = {key: str(item[key]).casefold() for key in ('name', 'city', 'genre', 'country', 'cc')}
+                text['all'] = ' '.join(text.values())
+                entries[uid] = (item, text)
+            self._web_entries, self._web_points = entries, {'points': points, 'total': len(entries)}
+            self._web_source = self._geo_index
+            return entries, self._web_points
+
+    def web_search(self, query, city, genre, offset):
+        entries, _ = self._web_index()
+        terms = query.casefold().split()
+        city, genre = city.casefold().strip(), genre.casefold().strip()
+        matches = [item for item, text in entries.values()
+                   if city in text['city'] and genre in text['genre']
+                   and all(term in text['all'] for term in terms)]
+        return {'total': len(matches), 'stations': matches[offset:offset+24]}
+
     @staticmethod
     def _build_geo_index(data):
         stations=list(data.get('stations',[]))
@@ -456,6 +497,7 @@ class Store:
             self.checks[uid]={'ok':True,'expires':time.monotonic()+900}
             for station in self.data['stations']:
                 if station['id']==uid:station['urls']=list(dict.fromkeys([url]+station['urls']))[:3]
+            self._web_source=None
     def status(self,uid):
         with self.lock:return dict(self.health.get(uid,{'state':'idle'}))
     def routes(self,station):
@@ -576,11 +618,13 @@ class NowPlayingState:
         self.commands=collections.deque(maxlen=16)
         self.seq=0
         self.device={}
+        self.device_seen_at=0
         self.current=dict(title='',station='',url='',updatedAt=0)
         self.active=None
         self.tune_names={}
+        self.relay_health=None
 
-    def begin(self,url,station):
+    def begin(self,url,station,health=None):
         token=object()
         with self.lock:
             # A fallback relay URL still gets its catalog label when the device
@@ -589,6 +633,7 @@ class NowPlayingState:
                 station=self.device['station']
             station=self.tune_names.get(url) or station
             self.active=token
+            self.relay_health=health
             if self.current['url']!=url or self.current['station']!=station:
                 self.current=dict(title='',station=station,url=url,updatedAt=int(time.time()))
         return token
@@ -603,7 +648,10 @@ class NowPlayingState:
                                              url=self.current['url'],title=title))
 
     def now(self):
-        with self.lock:return dict(self.current,device=dict(self.device))
+        with self.lock:
+            packet = dict(self.current,device=dict(self.device),deviceSeenAt=self.device_seen_at)
+            health = self.relay_health
+        return dict(packet, relay=health() if health else None)
 
     def tracks(self):
         with self.lock:return {'items':list(self.history)}
@@ -622,13 +670,21 @@ class NowPlayingState:
             'sleepMin':lambda v:_integer(v,0,60),
             'rec':lambda v:type(v) is bool,
             'theme':lambda v:_text(v,32) or _integer(v,0,255),
+            'presets':lambda v:isinstance(v,list) and len(v)==9 and all(
+                slot is None or _text(slot,23) for slot in v),
+            'buffered':lambda v:_integer(v,0,2**32-1),
+            'capacity':lambda v:_integer(v,0,2**32-1),
+            'underruns':lambda v:_integer(v,0,2**32-1),
+            'reconnects':lambda v:_integer(v,0,2**32-1),
         }
         if not data or any(k not in validators or not validators[k](v) for k,v in data.items()):
             raise ValueError('Invalid device state')
         with self.lock:
             previous_url=self.device.get('url')
+            was_playing=self.device.get('playing')
             self.device.update(data)
-            if data.get('playing') is False:
+            self.device_seen_at=int(time.time())
+            if data.get('playing') is False and was_playing and self.current['url']==previous_url:
                 self.active=None
                 if self.current['title']:self.current.update(title='',updatedAt=int(time.time()))
             url=self.device.get('url')
@@ -657,6 +713,9 @@ class NowPlayingState:
             valid=not fields or (fields=={'value'} and type(data['value']) is bool)
         else:
             valid=cmd in ('stop','random') and not fields
+            if cmd in ('presetSave','presetRecall','presetClear','theme'):
+                low, high = (0, 3) if cmd=='theme' else (1, 9)
+                valid=fields=={'value'} and _integer(data['value'],low,high)
         if not valid:raise ValueError('Invalid command fields')
         with self.lock:
             seq=self.seq+1
@@ -699,6 +758,7 @@ class BufferedRelay:
         self._cond=threading.Condition(self._lock)
         self._chunks=collections.deque()
         self._queued=0
+        self.reconnects=0
         self._stop=threading.Event()
         self._ready=threading.Event()
         self._done=False
@@ -729,10 +789,18 @@ class BufferedRelay:
             self._queued+=len(data)
             self._cond.notify_all()
 
+    def health(self):
+        with self._cond:
+            return dict(buffered=self._queued, capacity=self.buffer_bytes,
+                        bitrate=self.bitrate, reconnects=self.reconnects,
+                        state='closed' if self._done or self._stop.is_set() else 'streaming')
+
     def _register_metadata(self,parser=None):
         if self.metadata is None or self._stop.is_set():return
         if self._metadata_token is None:
-            self._metadata_token=self.metadata.begin(self.url,self.station)
+            self._metadata_token=self.metadata.begin(self.url,self.station,self.health)
+        else:
+            self.reconnects+=1
         if parser is not None:
             def report(title):
                 if not self._stop.is_set():self.metadata.title(self._metadata_token,title)
@@ -921,214 +989,25 @@ class BufferedRelay:
             self._cond.notify_all()
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=2.0)
+        with self._cond:
+            self._chunks.clear()
+            self._queued=0
 
-REMOTE_PAGE=r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Cardputer Remote · Pixel Roamer</title>
-<style>
-:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101719;color:#ecf3f1;--panel:#182325;--line:#344a4c;--muted:#aac3bf;--accent:#8ff0cd}
-*{box-sizing:border-box}body{margin:0}main{max-width:42rem;margin:auto;padding:1.25rem 1rem 3rem}
-h1{font-size:1.8rem;margin:0 0 1rem}h2{font-size:1.15rem;margin:0 0 .85rem}p{margin:.25rem 0 .65rem}small,#details,#notice{color:var(--muted)}
-section{background:var(--panel);border:1px solid var(--line);border-radius:1rem;padding:1rem;margin-bottom:1rem}
-#station{font-size:1.15rem;font-weight:700}#track{color:var(--accent)}#notice{min-height:1.4em;overflow-wrap:anywhere}
-.row{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:8rem}.spread{justify-content:space-between}
-button,input,select{font:inherit;border:1px solid var(--line);border-radius:.55rem;padding:.55rem .7rem;min-height:44px;background:#101a1d;color:inherit}
-button{cursor:pointer}button:hover,button:focus-visible{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}.primary{background:var(--accent);color:#122623;font-weight:650}
-.controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem;margin-top:1rem}.controls label{display:flex;gap:.4em;align-items:center}.controls select{min-width:0;flex:1}
-ul{list-style:none;padding:0;margin:.5rem 0 0}li{border-top:1px solid var(--line);padding:.55rem 0;display:flex;align-items:center;gap:.6rem}
-li div{flex:1;min-width:0;overflow-wrap:anywhere}li small{display:block}li button{flex:none}button[hidden]{display:none}
-@media(min-width:32rem){.controls{grid-template-columns:repeat(4,minmax(0,1fr))}}
-</style>
-</head>
-<body>
-<main>
-<h1>Cardputer Remote</h1>
-<section aria-label="Cardputer status and controls">
-<p id="station">Waiting for Cardputer</p>
-<p id="track"></p>
-<p id="details"></p>
-<div class="controls" id="controls">
-<button data-cmd="stop">Stop</button>
-<button data-cmd="volume" data-value="-1">Vol −</button>
-<button data-cmd="volume" data-value="1">Vol +</button>
-<button data-cmd="mute" id="mute" aria-pressed="false">Mute</button>
-<label>EQ <select id="eq"><option>FLAT</option><option>VOICE</option><option>WARM</option></select></label>
-<label>Sleep <select id="sleep"><option value="0">OFF</option><option value="15">15m</option><option value="30">30m</option><option value="45">45m</option><option value="60">60m</option></select></label>
-<button data-cmd="rec" id="rec" aria-pressed="false">Rec Toggle</button>
-<button data-cmd="random">Random (X)</button>
-</div>
-</section>
-<p id="notice" role="status"></p>
-<section>
-<h2>Find a station</h2>
-<form id="search" class="row">
-<input class="grow" id="query" type="search" aria-label="Station search" placeholder="Search by name, country or genre" maxlength="80">
-<button type="submit">Search</button>
-</form>
-<small id="matches" aria-live="polite"></small>
-<ul id="results"></ul>
-<button id="more" hidden>More stations</button>
-</section>
-<section>
-<h2>Custom Stream URL</h2>
-<form id="custom" class="row">
-<input class="grow" type="url" aria-label="Stream URL" id="url" placeholder="https://" maxlength="383" required>
-<button class="primary" type="submit">Play on Cardputer</button>
-</form>
-</section>
-<section>
-<div class="row spread"><h2>Recently Heard Tracks</h2><button id="clear" disabled>Clear</button></div>
-<ul id="history"></ul>
-</section>
-</main>
-<script>
-'use strict';
-const $ = id => document.getElementById(id);
-const notice = message => { $('notice').textContent = message; };
-async function api(path, data) {
-  const options = data === undefined ? {} : {
-    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data)
-  };
-  const response = await fetch(path, options);
-  const body = await response.json();
-  if (!response.ok) throw Error(body.error || 'Request failed');
-  return body;
-}
-async function command(cmd, fields = {}) {
-  try {
-    await api('/api/remote/cmd', {cmd, ...fields});
-    notice('Command queued');
-  } catch (err) { notice(err.message); }
-}
-$('controls').addEventListener('click', e => {
-  const {cmd, value} = e.target.dataset;
-  if (cmd) command(cmd, value === undefined ? {} : {value:Number(value)});
-});
-$('eq').onchange = e => command('eq', {value:e.target.value});
-$('sleep').onchange = e => command('sleep', {value:Number(e.target.value)});
-$('custom').onsubmit = e => {
-  e.preventDefault();
-  command('tune', {url:$('url').value.trim()});
-};
-let query = '', offset = 0, searchId = 0;
-async function search(reset) {
-  const id = ++searchId;
-  if (reset) { query = $('query').value.trim(); offset = 0; }
-  $('more').disabled = true;
-  try {
-    const page = await api('/api/device/search?full=1&q=' + encodeURIComponent(query) + '&offset=' + offset);
-    if (id !== searchId) return;
-    if (reset) $('results').replaceChildren();
-    for (const s of page.stations) {
-      const item = row(s.name, s.cc + ' · ' + s.g, 'Play on Cardputer', () =>
-        command('tune', {url:s.u[0], name:s.n, country:s.cc, bitrate:Math.min(s.br,320)}));
-      item.lastChild.className = 'primary';
-      item.lastChild.disabled = !s.u.length;
-      $('results').append(item);
-    }
-    offset += page.stations.length;
-    $('matches').textContent = page.total.toLocaleString() + ' stations';
-    $('more').hidden = offset >= page.total || !page.stations.length;
-  } catch (err) { if (id === searchId) notice(err.message); }
-  finally { if (id === searchId) $('more').disabled = false; }
-}
-function row(title, detail, action, click) {
-  const item = document.createElement('li');
-  const text = document.createElement('div');
-  const sub = document.createElement('small');
-  text.textContent = title;
-  sub.textContent = detail;
-  text.append(sub);
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.textContent = action;
-  button.onclick = click;
-  item.append(text, button);
-  return item;
-}
-async function copy(title) {
-  try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(title);
-    else {
-      const input = document.createElement('textarea');
-      input.value = title;
-      input.setAttribute('readonly', '');
-      input.style.position = 'fixed';
-      input.style.opacity = '0';
-      document.body.append(input);
-      try {
-        input.select();
-        input.setSelectionRange(0, title.length);
-        if (!document.execCommand('copy')) throw Error();
-      } finally { input.remove(); }
-    }
-    notice('Track title copied');
-  } catch { notice('Clipboard unavailable. Select the track title to copy it.'); }
-}
-let lastHistory = '';
-function renderTracks(items) {
-  const key = JSON.stringify(items);
-  if (key === lastHistory) return;
-  lastHistory = key;
-  $('clear').disabled = !items.length;
-  $('history').replaceChildren(...items.map(t =>
-    row(t.title, [t.station, new Date(t.ts * 1000).toLocaleString()].filter(Boolean).join(' · '),
-        'Copy', () => copy(t.title))));
-  if (!items.length) {
-    const item = document.createElement('li');
-    item.textContent = 'No tracks yet';
-    $('history').append(item);
-  }
-}
-function renderStatus(now) {
-  const d = now.device;
-  $('station').textContent = d.playing === false ? 'Cardputer stopped' :
-    (d.station || now.station || (d.playing ? 'Cardputer playing' : 'Waiting for Cardputer'));
-  $('track').textContent = d.playing === false ? '' : now.title;
-  const eq = typeof d.eq === 'number' ? ['FLAT','VOICE','WARM'][d.eq] : d.eq;
-  $('details').textContent = [
-    d.vol !== undefined && ('Vol ' + d.vol + (d.muted ? ' · Muted' : '')),
-    eq, d.sleepMin !== undefined && ('Sleep ' + (d.sleepMin ? d.sleepMin + 'm' : 'OFF')),
-    d.rec !== undefined && (d.rec ? 'Recording' : 'Rec off')
-  ].filter(Boolean).join(' · ');
-  if (eq && document.activeElement !== $('eq')) $('eq').value = eq;
-  const sleep = d.sleepMin ? Math.ceil(d.sleepMin / 15) * 15 : 0;
-  if (d.sleepMin !== undefined && document.activeElement !== $('sleep')) $('sleep').value = String(sleep);
-  for (const key of ['mute','rec']) $(key).setAttribute('aria-pressed', Boolean(key === 'mute' ? d.muted : d.rec));
-}
-let refreshing = false;
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
-  try {
-    const [now, tracks] = await Promise.all([api('/api/nowplaying'), api('/api/history')]);
-    renderStatus(now);
-    renderTracks(tracks.items);
-  } catch {
-    $('station').textContent = 'Relay unavailable';
-  } finally { refreshing = false; }
-}
-$('search').onsubmit = e => { e.preventDefault(); search(true); };
-$('more').onclick = () => search(false);
-$('clear').onclick = async () => {
-  try { await api('/api/history/clear', {}); renderTracks([]); }
-  catch (err) { notice(err.message); }
-};
-refresh();
-search(true);
-setInterval(refresh, 2000);
-</script>
-</body>
-</html>
-""".encode('utf-8')
+REMOTE_FILES = {f'/remote/{name}': (catalog.ROOT/'tools'/'remote'/name, mime)
+                for name, mime in {
+                    'remote.css': 'text/css', 'remote.mjs': 'text/javascript',
+                    'globe.mjs': 'text/javascript', 'solar.mjs': 'text/javascript',
+                }.items()}
+REMOTE_FILES.update({
+    '/remote': (catalog.ROOT/'tools/remote/index.html', 'text/html'),
+    '/remote/land.json': (catalog.ROOT/'assets/ne_110m_land.geojson', 'application/json'),
+})
 
 
 def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0,
                   refresh_hours=0,catalog_path=None):
     state=NowPlayingState()
+    browser_state=NowPlayingState()
     def refresh_catalog():
         try:store.refresh(catalog_path)
         except Exception as exc:
@@ -1173,7 +1052,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 self.json({'error':'Cross-origin request rejected'},403);return
             try:
                 if path=='/api/history/clear':
-                    state.clear()
+                    state.clear();browser_state.clear()
                     self.json({'ok':True})
                 else:
                     try:data=self.read_json()
@@ -1186,12 +1065,32 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             except ValueError as exc:self.json({'error':str(exc)},400)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
-            if path.path=='/remote':
-                self.send_body(REMOTE_PAGE,'text/html; charset=utf-8');return
+            if path.path in REMOTE_FILES:
+                file, mime = REMOTE_FILES[path.path]
+                self.send_body(file.read_bytes(),mime+'; charset=utf-8');return
+            if path.path=='/api/remote/globe':
+                self.json(store._web_index()[1]);return
+            if path.path=='/api/remote/search':
+                q = urllib.parse.parse_qs(path.query)
+                try:
+                    offset = max(0,min(60000,int(q.get('offset',['0'])[0])))
+                    self.json(store.web_search(*(q.get(key,[''])[0][:120] for key in ('q','city','genre')),offset))
+                except ValueError:self.json({'error':'Invalid search page'},400)
+                return
+            if path.path=='/api/remote/stations':
+                q = urllib.parse.parse_qs(path.query)
+                entries, _ = store._web_index()
+                ids = q.get('id', [])[:24]
+                self.json({'stations': [entries[uid][0] for uid in ids if uid in entries]});return
             if path.path=='/api/nowplaying':
-                self.json(state.now());return
+                now = state.now()
+                browser = browser_state.now()
+                if browser['relay'] and browser['relay']['state']=='streaming':
+                    now.update((key,browser[key]) for key in ('station','url','title','updatedAt','relay'))
+                self.json(now);return
             if path.path=='/api/history':
-                self.json(state.tracks());return
+                items = state.tracks()['items'] + browser_state.tracks()['items']
+                self.json({'items':sorted(items,key=lambda item:item['ts'],reverse=True)[:100]});return
             if path.path=='/api/device/poll':
                 try:
                     since=urllib.parse.parse_qs(path.query,keep_blank_values=True).get('since',['0'])
@@ -1222,6 +1121,8 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             if path.path=='/api/device/random':
                 self.json(store.device_random())
                 return
+            if path.path=='/favicon.ico':
+                self.send_body(b'','image/x-icon',204);return
             if path.path=='/relay':
                 q=urllib.parse.parse_qs(path.query)
                 target=(q.get('url') or [''])[0]
@@ -1234,7 +1135,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                         self.json({'error':str(exc)[:180]},502);return
                 relay=BufferedRelay(target,allow_private=allow_private,
                                     buffer_bytes=relay_buffer_kb*1024,
-                                    transcode_kbps=transcode_kbps,metadata=state,
+                                    transcode_kbps=transcode_kbps,metadata=browser_state if q.get("browser")==["1"] else state,
                                     station=store.station_name(target) or urllib.parse.urlsplit(target).hostname,
                                     hls=hls)
                 try:

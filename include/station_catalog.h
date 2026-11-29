@@ -39,7 +39,7 @@ AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* t
 void cancelExploreRelayAsync();
 uint32_t startSearchRelayAsync(const char* base,const char* query,unsigned offset);
 uint32_t startRandomRelayAsync(const char* base);
-enum class RemoteAction : uint8_t {None,Tune,Stop,Volume,Mute,Eq,Sleep,Record,Random};
+enum class RemoteAction : uint8_t {None,Tune,Stop,Volume,Mute,Eq,Sleep,Record,Random,PresetSave,PresetRecall,PresetClear,Theme};
 struct RemoteCommand {
     RemoteAction action;
     int value;
@@ -48,6 +48,8 @@ struct RemoteCommand {
 struct RemoteState {
     char station[32],url[384];
     unsigned vol,eq,sleepMin,theme;
+    uint32_t buffered,capacity,underruns,reconnects;
+    char presets[9][24];
     bool playing,muted,rec;
 };
 void configureRemote(const char* base,bool enabled);

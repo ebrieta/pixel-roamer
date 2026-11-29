@@ -275,6 +275,9 @@ def test_metadata_and_remote():
                     assert b'StreamTitle=' not in body and catalog.mp3_sync(body)
                     if not transcode:assert body==clean[:len(body)]
                     now=json_request(base,'/api/nowplaying')
+                    assert now.pop('deviceSeenAt')>0
+                    health=now.pop('relay')
+                    assert 0<=health['buffered']<=health['capacity']+8192 and health['bitrate']>0
                     assert now==dict(title=second,station='Japan FM',url=up_url,
                                      updatedAt=now['updatedAt'],device=state)
                     assert now['updatedAt']>0 and seen_headers[-1]=='1'

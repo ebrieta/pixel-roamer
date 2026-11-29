@@ -272,6 +272,18 @@ void toggleRecording(int value=-1) {
     }
 }
 
+bool persistPreset(unsigned index,const preset_slots::Slot& old) {
+    const size_t size=presets.serialize(nullptr,0)+1;
+    std::unique_ptr<char[]> data(new(std::nothrow) char[size]);
+    if(data&&(size==1||presets.serialize(data.get(),size))){
+        if(size==1)data[0]=0;
+        if(prefs.putBytes("slots",data.get(),size)==size)return true;
+    }
+    if(old.occupied)presets.set(index,old.id,old.name,old.country,old.url,old.bitrate);
+    else presets.clear(index);
+    return false;
+}
+
 void usePreset(unsigned index,bool save) {
     const auto* slot=presets.get(index);
     char msg[48];
@@ -288,13 +300,7 @@ void usePreset(unsigned index,bool save) {
                         playing?nowPlayingBitrate:station.bitrate)){
             setNotice("MEM SAVE FAILED");return;
         }
-        const size_t size=presets.serialize(nullptr,0)+1;
-        std::unique_ptr<char[]> data(new(std::nothrow) char[size]);
-        if(!data||!presets.serialize(data.get(),size)||prefs.putBytes("slots",data.get(),size)!=size){
-            if(old.occupied)presets.set(index,old.id,old.name,old.country,old.url,old.bitrate);
-            else presets.clear(index);
-            setNotice("MEM SAVE FAILED");return;
-        }
+        if(!persistPreset(index,old)){setNotice("MEM SAVE FAILED");return;}
         snprintf(msg,sizeof(msg),"SAVED MEM %u",index+1);
     } else if(!slot->occupied){
         snprintf(msg,sizeof(msg),"MEM %u EMPTY",index+1);
@@ -555,10 +561,20 @@ void randomTeleport() {
     else finishRandom(false);
 }
 
+void setTheme(uint8_t theme,uint32_t now) {
+    currentTheme=theme%ui::THEME_COUNT;
+    if(canvasReady)ui::applyTheme(screenBuf,currentTheme);
+    themeSavePending=true;themeChangedAt=now;
+    char msg[24];snprintf(msg,sizeof(msg),"THEME: %s",ui::themeName(currentTheme));
+    setNotice(msg,1800);
+    globeNeedsPush=true;dirty=true;
+}
+
 void serviceRemote(uint32_t now) {
     const bool enabled=radio::relayConfigured()&&radio::relayEnabled()&&network::status()==network::Connected;
     catalog::configureRemote(radio::relayUrl(),enabled);
     static bool posted=false;
+    static uint32_t lastMetricsAt=0;
     static catalog::RemoteState last{};
     if(!enabled){posted=false;polledTitle[0]=0;return;}
     const auto cmd=catalog::takeRemoteCommand(polledTitle,sizeof(polledTitle));
@@ -590,6 +606,15 @@ void serviceRemote(uint32_t now) {
         }
         case Action::Record: toggleRecording(cmd.value);break;
         case Action::Random: randomTeleport();break;
+        case Action::PresetSave: usePreset(cmd.value,true);break;
+        case Action::PresetRecall: usePreset(cmd.value,false);break;
+        case Action::PresetClear: {
+            const auto old=*presets.get(cmd.value);
+            presets.clear(cmd.value);
+            setNotice(persistPreset(cmd.value,old)?"MEM CLEARED":"MEM SAVE FAILED");
+            break;
+        }
+        case Action::Theme: setTheme(cmd.value,now);break;
         case Action::None: break;
     }
     if(cmd.action!=Action::None)roamer_volume(radio::volume()*10,radio::muted());
@@ -602,10 +627,25 @@ void serviceRemote(uint32_t now) {
     snapshot.vol=radio::volume()*10;snapshot.muted=radio::muted();
     snapshot.eq=static_cast<unsigned>(radio::eq());snapshot.sleepMin=sleepTimer.remainingMinCeil(now);
     snapshot.rec=radio::recording();snapshot.theme=currentTheme;
-    if(!posted||strcmp(snapshot.station,last.station)||strcmp(snapshot.url,last.url)||
+    for(unsigned i=0;i<preset_slots::Table::capacity;++i){
+        const auto* slot=presets.get(i);
+        if(!slot->occupied)continue;
+        unsigned j=0;
+        for(;slot->name[j]&&j+1<sizeof(snapshot.presets[i]);++j){
+            const unsigned char c=slot->name[j];
+            snapshot.presets[i][j]=c>=32&&c<=126?c:'?';
+        }
+        if(!j)strlcpy(snapshot.presets[i],"RADIO",sizeof(snapshot.presets[i]));
+    }
+    const auto stats=radio::stats();
+    snapshot.buffered=stats.buffered;snapshot.capacity=stats.bufferCapacity;
+    snapshot.underruns=stats.underruns;snapshot.reconnects=stats.reconnects;
+    const bool refreshMetrics=audioRequested&&now-lastMetricsAt>=2000;
+    if(!posted||refreshMetrics||memcmp(snapshot.presets,last.presets,sizeof(snapshot.presets))||
+       strcmp(snapshot.station,last.station)||strcmp(snapshot.url,last.url)||
        snapshot.playing!=last.playing||snapshot.vol!=last.vol||snapshot.muted!=last.muted||
        snapshot.eq!=last.eq||snapshot.sleepMin!=last.sleepMin||snapshot.rec!=last.rec||snapshot.theme!=last.theme){
-        if(catalog::publishRemoteState(snapshot)){posted=true;last=snapshot;}
+        if(catalog::publishRemoteState(snapshot)){posted=true;last=snapshot;lastMetricsAt=now;}
     }
 }
 
@@ -1016,14 +1056,7 @@ void loop() {
             }
         }
         if(newlyPressed&(1ull<<23)){radio::setMuted(!radio::muted());dirty=true;}
-        if(newlyPressed&(1ull<<32)){
-            currentTheme=(currentTheme+1)%ui::THEME_COUNT;
-            if(canvasReady)ui::applyTheme(screenBuf,currentTheme);
-            themeSavePending=true;themeChangedAt=now;
-            char tmsg[24];snprintf(tmsg,sizeof(tmsg),"THEME: %s",ui::themeName(currentTheme));
-            setNotice(tmsg,1800);
-            globeNeedsPush=true;dirty=true;
-        }
+        if(newlyPressed&(1ull<<32))setTheme((currentTheme+1)%ui::THEME_COUNT,now);
         roamer_volume(radio::volume()*10,radio::muted());
 
         if(newlyPressed&(1ull<<33))sleepNotice(sleepTimer.cycle(now));
