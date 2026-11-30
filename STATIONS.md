@@ -1,3 +1,21 @@
+# v0.26 电台健康巡检
+
+```sh
+# 全量巡检内置与扩展目录。--limit 50 可先验证少量条目。
+python3 tools/audit_catalog.py --workers 32 --rate 16 --host-rate 1
+
+# 合并另一份同格式的目录快照。可多次指定 --catalog。
+python3 tools/audit_catalog.py --catalog /path/to/extra-catalog.json --output relay-data/audit
+```
+
+巡检按 URL 去重。每个 HTTP(S) 跳转同样计入全局和每主机速率，最终核验响应状态、Content-Type、ICY 头和值、连续 MP3 或 ADTS AAC 帧。报告记录实际采样码率、首包延迟、各次跳转和失败原因。探测通过当前主机直连公网，并校验目标地址和 TLS。全库运行耗时取决于速率上限、主机分布和连接超时。
+
+`health.json` 适合批处理，`health.html` 可直接打开，也可通过 Relay 的 `/audit` 筛选。符合固件速率与格式限制的线路按 HTTPS、备用线路数、头部核验和首包速度排序。生成器按台名、国家、UUID 和最终线路去重，并排除已经存在于其他预设分组的 UUID。输出为 `firmware/catalog.json` 和 `firmware/stations_data.h`，可在打包工作树中分别用作 `assets/catalog.json` 与 `include/stations_data.h`。默认导出 12 台，可用 `--firmware-limit` 指定 1–24 台。没有合格电台时保留上一轮精选文件，当前健康报告仍会更新。
+
+```sh
+python3 tests/audit_catalog_test.py
+```
+
 ## v0.16 更新
 
 新增 ADTS AAC，目录请求限制最高 128kbps，过滤不支持的编码和 HLS。ECO 只为已验证 UUID 提供官方低码率同台线路；原 MP3 仍作备用。Q 关闭 ECO。下文旧版本的 MP3-only 描述仅适用于历史实现。

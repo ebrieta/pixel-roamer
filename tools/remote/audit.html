@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Catalog health · Pixel Roamer</title>
+<style>
+:root{color-scheme:dark;font:15px/1.5 system-ui,sans-serif;background:#080f1b;color:#eef4ec}
+body{margin:0 auto;padding:1rem;max-width:1250px}
+a{color:#ffb454} h1{margin:.6rem 0 0}p{margin:.4rem 0 1rem;color:#afc2ca}
+.filters,footer{display:flex;gap:.7rem;align-items:end;flex-wrap:wrap;margin:1rem 0}
+label{display:grid;gap:.2rem}input,button,select{border:1px solid #385360;border-radius:5px;color:inherit;background:#132532;padding:.5rem;font:inherit}
+button:not(:disabled){cursor:pointer}button:disabled{opacity:.45}
+.table{overflow:auto}table{width:100%;border-collapse:collapse;font-size:.88rem}
+th,td{padding:.45rem .65rem;border-bottom:1px solid #294651;text-align:left;min-width:5rem}
+td:first-child{min-width:15rem;max-width:40rem;overflow-wrap:anywhere}
+td span{color:#afc2ca;display:block}.ok{color:#8cd6aa}.bad{color:#ff9e8d}
+</style>
+</head>
+<body>
+<a href="/remote">Pixel Roamer Remote</a>
+<h1>Catalog health</h1>
+<p id="summary"></p>
+<div class="filters">
+  <label>Filter routes<input id="q" type="search" placeholder="Name, URL or error"></label>
+  <label>Availability<select id="status"><option value="">All</option><option value="ok">Healthy</option><option value="bad">Failed</option></select></label>
+</div>
+<div class="table"><table>
+<thead><tr><th>Station and route</th><th>HTTP</th><th>Format</th><th>First audio</th><th>Verification</th></tr></thead>
+<tbody id="routes"></tbody>
+</table></div>
+<footer><button id="previous">Previous</button><button id="next">Next</button><span id="range" aria-live="polite"></span></footer>
+<script id="audit-data" type="application/json"><!-- AUDIT_DATA --></script>
+<script>
+'use strict';
+const id = key => document.getElementById(key);
+const report = JSON.parse(id('audit-data').textContent);
+const {summary} = report;
+const format = new Intl.NumberFormat();
+const fmt = value => format.format(value);
+id('summary').textContent = `${fmt(summary.healthyStations)} / ${fmt(summary.stations)} stations healthy · ${fmt(summary.healthyRoutes)} / ${fmt(summary.routes)} routes · ${report.finishedAt}`;
+const names = new Map();
+for (const station of report.stations) for (const url of station.routes) {
+  if (!names.has(url)) names.set(url,new Set());
+  names.get(url).add(station.name);
+}
+const rows = report.routes.map(route => {
+  const name = [...(names.get(route.url) || [])].join(', ');
+  return {route,name,search:[name,route.url,route.finalUrl,route.error].join(' ').toLowerCase()};
+});
+const page = 60;
+let offset = 0;
+function draw() {
+  const filter = id('q').value.trim().toLowerCase(), status = id('status').value;
+  const matches = rows.filter(({route,search}) => (!status || route.ok === (status === 'ok')) && search.includes(filter));
+  const table = matches.slice(offset,offset+page).map(({route,name}) => {
+    const row = document.createElement('tr');
+    const texts = [name || route.url,route.status ?? '—',
+      route.codec ? `${route.codec} · ${route.bitrate} kbps` : '—',
+      route.firstPacketMs === null ? '—' : `${route.firstPacketMs} ms`,
+      route.ok ? 'Healthy' : (route.error || 'Failed')];
+    for (const text of texts) row.insertCell().textContent = text;
+    const detail = (cell,text) => {
+      if (!text) return;
+      const span = document.createElement('span');
+      span.textContent = text;
+      row.cells[cell].append(span);
+    };
+    detail(0,route.url);
+    if (route.finalUrl && route.finalUrl !== route.url) detail(0,'→ '+route.finalUrl);
+    detail(1,route.redirects.map(redirect=>redirect.status).join(' → '));
+    detail(2,route.contentType);
+    detail(4,[...Object.entries(route.icy).map(entry=>entry.join(' ')),...route.warnings].join(' · '));
+    row.cells[4].className = route.ok ? 'ok' : 'bad';
+    return row;
+  });
+  id('routes').replaceChildren(...table);
+  id('range').textContent = matches.length ? `${fmt(offset+1)}–${fmt(Math.min(offset+page,matches.length))} of ${fmt(matches.length)}` : 'No matching routes';
+  id('previous').disabled = offset === 0;
+  id('next').disabled = offset+page>=matches.length;
+}
+id('previous').onclick = () => {offset-=page;draw();};
+id('next').onclick = () => {offset+=page;draw();};
+id('q').oninput = id('status').onchange = () => {offset=0;draw();};
+draw();
+</script>
+</body>
+</html>

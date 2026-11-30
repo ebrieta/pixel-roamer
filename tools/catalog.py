@@ -143,14 +143,19 @@ def public_address(url,allow_private=False,*,allow_fake_ip=True):
 def open_stream(url,timeout=10,allow_private=False,icy_metadata=False,*,direct=False,observer=None):
     pinned = direct and not allow_private
     def check(target):
+        if observer:observer.before_request(target)
         # The direct handlers resolve and validate once at connect time.
         if not pinned:public_address(target,allow_private)
     if not valid_url(url):raise SourceError('unsupported URL')
     check(url)
     class Redirect(SafeRedirect):
-        def redirect_request(self,req,fp,code,msg,headers,newurl):
-            if observer:observer.redirect(req.full_url,code,newurl)
-            return super().redirect_request(req,fp,code,msg,headers,newurl)
+        def http_error_302(self,req,fp,code,msg,headers):
+            location = headers.get('Location') or headers.get('URI')
+            if observer and location:
+                observer.redirect(req.full_url,code,urllib.parse.urljoin(req.full_url,location))
+            return super().http_error_302(req,fp,code,msg,headers)
+
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
     redirect=Redirect(check);redirect.max_redirections=3;redirect.max_repeats=1
     handlers=[_HlsHTTP(),_HlsHTTPS()] if pinned else [urllib.request.HTTPSHandler(context=TLS)]
     if direct:handlers.append(urllib.request.ProxyHandler({}))
@@ -368,8 +373,8 @@ def adts_sync(data):
     return None
 
 def verified_stream(url,timeout=10,allow_private=False,icy_metadata=False,*,direct=False,observer=None):
-    deadline=time.monotonic()+timeout
     response=open_stream(url,timeout,allow_private,icy_metadata,direct=direct,observer=observer)
+    deadline=time.monotonic()+timeout
     try:
         initial_titles=[]
         parser=IcyFilter(int(response.headers.get('icy-metaint','0')),
@@ -409,17 +414,26 @@ def probe(url,allow_private=False):
         return {'ok':True,'url':url,'finalUrl':final,'bitrate':bitrate,'codec':parser.codec,'seconds':round(time.monotonic()-started,3),'audioBytes':len(prefix)}
     except Exception as exc:return {'ok':False,'url':url,'reason':str(exc)[:180],'seconds':round(time.monotonic()-started,3)}
 
-def write_catalog(data):
-    if not data.get('stations'):raise SourceError('refusing to overwrite catalogue with an empty result')
-    (ROOT/'assets/catalog.json').write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
-    def lit(s):return json.dumps(s,ensure_ascii=True)
+def render_catalog_header(data):
+    if not data.get('stations'):raise SourceError('refusing to generate an empty firmware catalogue')
+    def lit(text):
+        # Octal bytes also handle non-BMP station names in portable C++.
+        def literal_byte(byte):
+            if byte in (34,92):return chr(92)+chr(byte)
+            return chr(byte) if 32<=byte<=126 else chr(92)+format(byte,'03o')
+        return '"'+''.join(map(literal_byte,text.encode('utf-8')))+'"'
     lines=['// Generated from assets/catalog.json by tools/catalog.py.','// Names/coordinates are directory metadata, not invented city positions.','#pragma once','#include "station_catalog.h"','namespace catalog {','const Station STATIONS[] = {']
     for s in data['stations']:
         routes=s['urls'][:3]+['']*(3-len(s['urls'][:3]))
         fields=[s['id'],s['name'],s['displayName'],s['displayCountry'],s['genre']]
         lines.append('  {'+','.join(lit(x) for x in fields)+',%.6ff,%.6ff,%s,%d,%d,{%s}},'%(s['longitude'],s['latitude'],'true' if s['hasGeo'] else 'false',s['bitrate'],len(s['urls'][:3]),','.join(lit(u) for u in routes)))
     lines+=['};','const unsigned COUNT=sizeof(STATIONS)/sizeof(STATIONS[0]);','}']
-    (ROOT/'include/stations_data.h').write_text('\n'.join(lines)+'\n')
+    return '\n'.join(lines)+'\n'
+
+def write_catalog(data):
+    header=render_catalog_header(data)
+    (ROOT/'assets/catalog.json').write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
+    (ROOT/'include/stations_data.h').write_text(header)
 
 if __name__=='__main__':
     import argparse

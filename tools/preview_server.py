@@ -1011,6 +1011,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
     state=NowPlayingState()
     browser_state=NowPlayingState()
     media_path=re.compile(r'/api/recordings/([0-9a-f]{32})/(audio|download|clip)')
+    audit_dir = pathlib.Path(data_dir)/'audit' if data_dir is not None else None
     def refresh_catalog():
         try:store.refresh(catalog_path)
         except Exception as exc:
@@ -1144,6 +1145,26 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             except OSError:self.json({'error':'Could not update recording storage'},503)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path in ('/audit','/audit/health.json'):
+                page = path.path=='/audit'
+                content_type = 'text/html' if page else 'application/json'
+                if audit_dir:
+                    try:
+                        report = (audit_dir/('health.html' if page else 'health.json')).read_bytes()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        self.send_body(report,content_type+'; charset=utf-8');return
+                if page:
+                    self.send_body(b'<!doctype html><html lang="en"><meta charset="utf-8">'
+                                   b'<title>Catalog health</title><a href="/remote">Pixel Roamer Remote</a>'
+                                   b'<h1>Catalog health</h1><p>Generate a report with '
+                                   b'<code>python3 tools/audit_catalog.py</code> and write it to '
+                                   b'<code>audit/</code> inside the relay data directory.</p></html>',
+                                   'text/html; charset=utf-8')
+                else:
+                    self.json({'error':'No catalog audit report available'},404)
+                return
             if path.path=='/api/recordings':
                 recorder = self.server.recorder
                 self.json(recorder.snapshot() if recorder else {'enabled':False,'jobs':[],'recordings':[]});return
