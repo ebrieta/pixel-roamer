@@ -45,6 +45,7 @@ export class Globe {
     this.onCluster = onCluster;
     this.onView = onView;
     this.attach();
+    new ResizeObserver(() => this.invalidate()).observe(canvas);
     this.invalidate();
     this.solarTimer = setInterval(() => this.invalidate(),15000);
   }

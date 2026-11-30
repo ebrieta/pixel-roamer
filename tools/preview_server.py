@@ -193,7 +193,7 @@ class Store:
                     city = next((key.title() for key, x, y, country in CITY_HINTS
                                  if (country is None or country == cc)
                                  and abs(x-lo) < .18 and abs(y-la) < .18), '')
-                item = dict(id=uid, name=station['name'], city=city,
+                item = dict(id=uid, name=station['name'], deviceName=_readable_label(station)[0], city=city,
                             country=station.get('country', ''), cc=station.get('countryCode', ''),
                             genre=station.get('genre', ''), bitrate=station.get('bitrate', 128),
                             urls=station.get('urls', [])[:3])

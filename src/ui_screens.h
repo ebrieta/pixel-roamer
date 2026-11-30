@@ -998,7 +998,7 @@ inline void composeDiagnosticsScreen(M5Canvas& c,const HudModel& m) {
     const auto& s=m.audio;
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(5,5);
-    c.printf("v0.25 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.localFile?"FILE":s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
+    c.printf("v0.26 %s %s %s %s",m.economyMode?"ECO":"STD",s.aac?"AAC":"MP3",s.localFile?"FILE":s.relayActive?"RLY":"DIR",s.sdActive?"SD1M":"RAM");
     c.setTextColor(C_MINT,C_BG_DEEP);c.setCursor(168,5);c.print(eqTag());
     if(m.recording)drawPill(c,209,3,27,12,C_CORAL,C_BG_DEEP,"REC");
     c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(5,20);
@@ -1024,7 +1024,7 @@ inline void composeHelpScreen(M5Canvas& c) {
     c.fillScreen(C_BG_DEEP);c.setTextSize(1);c.setTextWrap(false);
     c.fillRect(0,0,ROAMER_WIDTH,18,C_BG_CARD);
     c.drawFastHLine(0,18,ROAMER_WIDTH,C_BORDER);
-    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.25 CONTROLS");
+    c.setTextColor(C_AMBER,C_BG_CARD);c.setCursor(6,5);c.print("PIXEL ROAMER v0.26 CONTROLS");
     c.setTextColor(C_MUTED,C_BG_CARD);c.setCursor(192,5);c.print("H:CLOSE");
 
     struct Row {const char* k1,*d1,*k2,*d2;};

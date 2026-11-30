@@ -22,12 +22,16 @@ docker compose --env-file tools/pve/.env -f tools/pve/compose.yaml logs -f
 - `BIND`、`PORT` 设置监听地址和端口。
 - `RELAY_BUFFER_KB` 设置每条中继的内存缓冲，默认 `512` KiB。
 - `TRANSCODE_KBPS` 默认 `0`，保留源 MP3/AAC。设为 `64` 可统一转码为 64 kbps MP3。
-- `UPSTREAM_PROXY` 可设为 `http://192.168.10.2:7890`，用于 Radio Browser 和常规音频源。代理地址应指向可信代理。
+- `UPSTREAM_PROXY` 可设为 `http://192.168.10.2:7890`，用于 Radio Browser 和实时音频中继。录播和巡检通过公网直连。代理地址应指向可信代理。
 - `REFRESH_HOURS` 默认 `0`。设为 `24` 可每 24 小时更新目录，成功快照保存在 Compose 的 `catalog` 卷中。
 
-## 手机遥控
+## v0.26 Web Remote 与节目单
 
-手机与 Cardputer 接入同一局域网，打开 `http://<PVE地址>:8767/remote`。在页面里搜索中英文台名、用 **Play on Cardputer** 播放，或粘贴公网 MP3、AAC、`.m3u8` 地址。手机遥控需要支持设备轮询和状态上报的 v0.25 固件，并按下文配置 `/relay.txt`。播放历史来自中继收到的 ICY 曲名，保存在内存中，最多 100 条。点 **Copy** 可复制曲名。
+手机和 Cardputer 接入同一局域网后，打开 `http://<PVE地址>:8767/remote`。拖动或双指缩放地球，点热点查看聚合电台。可按城市、流派或关键词搜索，选择 **Listen here** 试听，或用 **Play on Cardputer** 发送选台指令。收藏保存在当前浏览器。中继分别接收浏览器和设备的 ICY 曲名，页面合并展示最近 100 条。
+
+v0.25 固件仍可收取基本遥控指令。使用 v0.26 源码编译的固件可以同步四套主题、上报设备缓冲健康，并管理 NVS 1–9。**Save** 保存当前播放台，设备闲置时保存当前所选台。**Recall** 调出预设，**Clear** 清除预设。
+
+录播支持公网直连 MP3 或 ADTS AAC。填写节目名称、开始时间和时长，可选择一次性或按浏览器时区每周重复。中继停机时错过的节目会标为 **Missed**。录制文件按 UTC 开始时间和节目名自动命名。FFmpeg 生成波形，播放器支持拖动进度，剪辑按音频帧切分并下载。Compose 将节目单、音频文件和巡检报告存入 `companion` 卷，目录刷新仍使用原有的 `catalog` 卷。裸机默认写入仓库下的 `relay-data/`，可用 `--data-dir` 指定其他目录。
 
 HLS 使用容器内置的 ffmpeg，默认转成 64 kbps MP3。HLS 的清单、初始化数据和分片直接从经过地址校验的公网目标获取。支持未加密的独立分片，使用字节范围或加密的播放列表不受支持。路径无 `.m3u8` 后缀时可在直接调用中继时使用 `/relay?url=<编码后的URL>&hls=1`。
 
@@ -39,7 +43,7 @@ mkdir -p /opt/pixel-roamer
 cp -r tools assets simulator /opt/pixel-roamer/
 ```
 
-仅依赖系统自带的 `python3`（纯标准库，零第三方依赖）。如需统一低码率转码，可选安装 `apt install -y ffmpeg`。
+录播、切片和巡检使用 Python 标准库。FFmpeg 提供波形、统一低码率转码和 HLS 播放。系统需要有 IANA 时区数据，可用 `apt install -y ffmpeg tzdata` 安装。
 
 ## 2. 配置开机自启（systemd）
 
@@ -63,7 +67,16 @@ curl -s "http://127.0.0.1:8767/api/device/region?lon=121.5&lat=31.2&zoom=4&limit
 curl -s "http://127.0.0.1:8767/api/device/random"
 ```
 
-## 4. Cardputer 端指向 PVE
+## 4. 巡检目录并查看报告
+
+```bash
+docker compose --env-file tools/pve/.env -f tools/pve/compose.yaml exec roamer \
+  python3 tools/audit_catalog.py --output /var/lib/pixel-roamer/audit
+```
+
+打开 `/audit` 浏览报告，或下载 `/audit/health.json`。裸机默认由 `python3 tools/audit_catalog.py` 写入 `relay-data/audit/`。详见 [STATIONS.md](../../STATIONS.md)。
+
+## 5. Cardputer 端指向 PVE
 
 通过 M5Launcher WebUI 或读卡器，把 MicroSD 卡根目录的 **`/relay.txt`**（须严格 8.3 文件名）改成一行：
 
@@ -78,3 +91,6 @@ http://<你的PVE容器IP>:8767
 固件通过 `GET /api/device/poll?since=<seq>` 获取最新指令。响应为 `{"seq":N,"cmd":{"cmd":"tune",...},"title":"..."}`，已读时 `cmd` 为 `null`，曲名仍会随响应返回。每次服务重启后序号从 0 开始，固件须接受序号回退并重新同步。快速连续提交时只发送最新指令。
 
 `volume` 的 `value: -1` 和 `value: 1` 表示减或加一档。`mute` 和 `rec` 未带值时切换状态。`eq` 的值为 `FLAT`、`VOICE` 或 `WARM`，`sleep` 的值为 `0`、`15`、`30`、`45` 或 `60`（分钟）。设备通过 `POST /api/device/state` 发布实际状态。
+
+
+v0.26 设备接受 `theme`（`0–3`）、`presetSave`、`presetRecall`、`presetClear`（`value: 1–9`）。状态上报包含按序排列的 9 个 `presets`，空槽为 `null`，以及 `buffered`、`capacity`（字节）、`underruns` 和 `reconnects`。

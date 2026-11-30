@@ -885,7 +885,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.25\n");
+    Serial.printf("Pixel Roamer 0.26\n");
 }
 
 void loop() {

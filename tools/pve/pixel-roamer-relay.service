@@ -6,9 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/pixel-roamer
+StateDirectory=pixel-roamer
 # Remove --proxy if this PVE container/VM has direct overseas internet access.
 # Add --transcode-kbps 64 if ffmpeg is installed to normalize high-bitrate streams.
-ExecStart=/usr/bin/python3 -u tools/preview_server.py --bind 0.0.0.0 --port 8767 --relay-buffer-kb 1024
+ExecStart=/usr/bin/python3 -u tools/preview_server.py --bind 0.0.0.0 --port 8767 --relay-buffer-kb 1024 --data-dir /var/lib/pixel-roamer
 Restart=always
 RestartSec=3
 StandardOutput=journal

@@ -5,7 +5,8 @@ set -- --bind "${BIND:-0.0.0.0}" --port "${PORT:-8767}" \
     --relay-buffer-kb "${RELAY_BUFFER_KB:-512}" \
     --transcode-kbps "${TRANSCODE_KBPS:-0}" \
     --refresh-hours "${REFRESH_HOURS:-0}" \
-    --catalog-path /data/catalog/global-catalog.json
+    --catalog-path /data/catalog/global-catalog.json \
+    --data-dir /var/lib/pixel-roamer
 
 if [ -n "${UPSTREAM_PROXY:-}" ]; then
     export HTTP_PROXY="$UPSTREAM_PROXY" HTTPS_PROXY="$UPSTREAM_PROXY"

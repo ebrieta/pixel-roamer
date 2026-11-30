@@ -1,11 +1,11 @@
 FROM public.ecr.aws/docker/library/python:3.13-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system roamer \
     && useradd --system --gid roamer --no-create-home roamer \
-    && install -d -o roamer -g roamer /data/catalog
+    && install -d -o roamer -g roamer /data/catalog /var/lib/pixel-roamer
 
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1

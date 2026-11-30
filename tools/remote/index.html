@@ -56,7 +56,7 @@
           </div>
           <audio id="live-audio" preload="none" controls hidden></audio>
           <form id="manual" class="inline">
-            <input name="url" type="url" aria-label="Stream URL" placeholder="Or enter an HTTP(S) stream URL" required>
+            <input name="url" type="url" maxlength="383" aria-label="Stream URL" placeholder="Or enter an HTTP(S) stream URL" required>
             <button>Select URL</button>
           </form>
         </div>
@@ -67,6 +67,7 @@
       <section class="panel" aria-labelledby="live-title">
         <div class="panel-heading"><h2 id="live-title">Live signal</h2><button id="stop">Stop device</button></div>
         <strong id="now-station">Idle</strong><p class="muted" id="now-title">Waiting for ICY metadata</p>
+        <small id="device-details"></small>
         <div class="signal-meters">
           <label>Device buffer<meter id="device-buffer" min="0" max="100" value="0"></meter><small id="device-health"></small></label>
           <label>Relay buffer<meter id="relay-buffer" min="0" max="100" value="0"></meter><small id="relay-health"></small></label>

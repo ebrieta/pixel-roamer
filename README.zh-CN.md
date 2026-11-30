@@ -4,7 +4,7 @@
 
 专为 **M5Stack Cardputer ADV**（ESP32-S3，无 PSRAM，`240×135`）打造的掌上三维全球网络收音机。
 
-> **最新版本：[`v0.25`](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25)** · App-only 固件：`firmware/PixelRoamer-v0.25-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
+> **最新已打包固件：[`v0.25`](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25)** · App-only 固件：`firmware/PixelRoamer-v0.25-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
 
 ## 核心特性
 
@@ -24,10 +24,16 @@
    cp tools/pve/.env.example tools/pve/.env
    docker compose --env-file tools/pve/.env -f tools/pve/compose.yaml up -d --build
 
-   # 或纯 Python 3 直接运行（零第三方依赖）
+   # 或运行 Python 3 服务（安装 FFmpeg 以生成波形、播放 HLS 和转码）
    python3 tools/preview_server.py --bind 0.0.0.0 --port 8767 --relay-buffer-kb 1024
    ```
    在 Cardputer MicroSD 根目录新建 `/relay.txt`（严格 8.3 文件名），写入一行 `http://<中继IP>:8767` 并重启即可。
+
+## v0.26 伴侣套件
+
+打开局域网中继的 `/remote`，用鼠标或触屏旋转、缩放实时昼夜地球。点击电台热点或按城市、流派、关键词搜索，可推送到 Cardputer 或在浏览器试听。页面支持收藏、ICY 曲目历史、缓冲指标和一次性或每周录播。编译 v0.26 源码后，设备可同步主题并接受网页管理 NVS 1–9。
+
+运行 `python3 tools/audit_catalog.py` 巡检内置和全球目录，在 `/audit` 查看报告。录播存储和部署配置见 [PVE 指南](tools/pve/README.md)。
 
 ## 按键速查
 
@@ -44,15 +50,18 @@
 
 ## 构建与测试
 
-ESP32-S3（`v0.25`）：**RAM** `197,204 / 327,680 B`（`60.2%`）· **Flash** `1,443,737 / 3,342,336 B`（`43.2%`）。
+已打包 ESP32-S3 固件（`v0.25`）：**RAM** `197,204 / 327,680 B`（`60.2%`）· **Flash** `1,443,737 / 3,342,336 B`（`43.2%`）。
 
 ```sh
-# 主机全量回归测试（20 C++ UBSan + 4 Python + 3 Node）
+# 主机全量回归测试
 python3 tools/run_tests.py --ubsan
 
 # 构建 ESP32-S3 固件（建议使用 Python 3.9–3.12 虚拟环境）
 pio run -e cardputer_adv_net
-python3 tools/check_network_build.py --report v0.25-network-config.json
+python3 tools/check_network_build.py --report v0.26/network-config.json
+
+# 离线浏览器验收，需要 Chrome、Node 22+ 和 FFmpeg
+node tools/check_remote_chrome.mjs
 ```
 
 ## 更多文档

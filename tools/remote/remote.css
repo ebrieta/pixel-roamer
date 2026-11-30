@@ -69,6 +69,9 @@ meter::-webkit-meter-optimum-value {background:var(--accent)}
 .controls select {padding:.35rem}
 .history {max-height:9rem;overflow:auto}
 .history li,.presets li,.jobs li {border-top:1px solid var(--line);padding:.55rem 0}
+.history li {display:flex;gap:.5rem;justify-content:space-between;align-items:center}
+.history li div {min-width:0}
+.history li button {padding:.24rem .5rem}
 .presets li {display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
 .presets li span {flex:1 1 130px}
 .presets li button {padding:.27rem .5rem}

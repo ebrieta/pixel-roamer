@@ -6,7 +6,7 @@ const fmt = new Intl.NumberFormat();
 const themes = ['CLASSIC','NIGHT ORBIT','TE MONO','PHOSPHOR'];
 let selected, searchVersion = 0, offset = 0, scope = 'directory', clusterIds = [], total = 0;
 let noticeTimer, searchTimer, presetSignature, historySignature, device = {};
-let pendingTheme = null, pendingUntil = 0;
+let pendingTheme = null, pendingUntil = 0, refreshing = false;
 let favoriteStations = new Map();
 
 try {
@@ -109,7 +109,8 @@ async function search() {
   if (version !== searchVersion) return;
   total = packet.total;
   stationRows(packet.stations);
-  const word = scope === 'cluster' ? 'at this hotspot' : scope === 'favorites' ? 'favorites' : 'matches';
+  const word = scope === 'cluster' ? 'at this hotspot' :
+    scope === 'favorites' ? (total === 1 ? 'favorite' : 'favorites') : (total === 1 ? 'match' : 'matches');
   $('results').textContent = fmt.format(total)+' '+word;
   $('return-search').hidden = scope !== 'cluster';
   $('favorites').setAttribute('aria-pressed',scope === 'favorites');
@@ -157,9 +158,11 @@ $('favorite').onclick = act(async () => {
 });
 $('manual').onsubmit = act(event => {
   event.preventDefault();
-  const url = event.target.elements.url.value.trim();
-  if (!/^https?:\/\//i.test(url)) throw new Error('Enter an HTTP or HTTPS stream URL');
-  choose({id:url,name:new URL(url).hostname,urls:[url],bitrate:128});
+  const url = new URL(event.target.elements.url.value.trim());
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('Enter an HTTP or HTTPS stream URL');
+  }
+  choose({id:url.href,name:url.hostname,deviceName:url.hostname.slice(0,24),urls:[url.href],bitrate:128});
 });
 
 async function command(cmd,fields={}, show=true) {
@@ -168,7 +171,7 @@ async function command(cmd,fields={}, show=true) {
 }
 
 $('send').onclick = act(async () => {
-  await command('tune',{url:selected.urls[0],name:selected.name.slice(0,80),
+  await command('tune',{url:selected.urls[0],name:selected.deviceName || selected.name.slice(0,24),
     country:selected.cc || '',bitrate:Math.min(320, Math.max(0, selected.bitrate || 128))});
 });
 $('listen').onclick = act(async () => {
@@ -196,6 +199,7 @@ $('sleep').onchange = act(event => command('sleep',{value:Number(event.target.va
 
 function theme(value) {
   $('theme').value = value;
+  if (document.documentElement.dataset.theme === String(value)) return;
   document.documentElement.dataset.theme = value;
   globe.setTheme(value);
 }
@@ -203,7 +207,7 @@ $('theme').onchange = act(async event => {
   const value = Number(event.target.value);
   localStorage.setItem('roamer-theme-v026',value);
   theme(value);
-  if ($('device').classList.contains('online')) {
+  if ($('device').classList.contains('online') && Array.isArray(device.presets)) {
     pendingTheme = value;
     pendingUntil = Date.now()+5000;
     await command('theme',{value},false);
@@ -238,17 +242,57 @@ function showPresets(slots) {
   }));
 }
 
+async function copyTrack(title) {
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(title);
+  } else {
+    const field = el('textarea');
+    field.value = title;
+    field.setAttribute('readonly','');
+    field.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(field);
+    try {
+      field.select();
+      if (!document.execCommand('copy')) throw new Error('Select the track title to copy it');
+    } finally {
+      field.remove();
+    }
+  }
+  notice('Track title copied');
+}
+
 async function refresh() {
-  const [now, history] = await Promise.all([api('/api/nowplaying'),api('/api/history')]);
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [now,history] = await Promise.all([api('/api/nowplaying'),api('/api/history')]);
+    renderStatus(now,history);
+  } finally {
+    refreshing = false;
+  }
+}
+
+function renderStatus(now,history) {
   device = now.device || {};
   const online = Boolean(now.deviceSeenAt && Date.now()/1000-now.deviceSeenAt<40);
   $('device').classList.toggle('online',online);
   $('device').textContent = online ? 'Cardputer linked' : 'Waiting for Cardputer';
   $('now-station').textContent = now.station || device.station || 'Idle';
   $('now-title').textContent = now.title || 'Waiting for ICY metadata';
+  const eq = typeof device.eq === 'number' ? ['FLAT','VOICE','WARM'][device.eq] : device.eq;
+  const sleep = Math.min(60,Math.ceil(device.sleepMin/15)*15);
+  $('device-details').textContent = online ? [
+    device.vol !== undefined && `Vol ${device.vol}`,
+    device.muted && 'Muted',eq,device.sleepMin > 0 && `Sleep ${device.sleepMin} min`,
+    device.rec && 'SD recording',
+  ].filter(Boolean).join(' · ') : '';
+  if (online && eq && document.activeElement !== $('eq')) $('eq').value = eq;
+  if (online && Number.isFinite(sleep) && document.activeElement !== $('sleep')) $('sleep').value = sleep;
+  document.querySelector('[data-cmd="mute"]').setAttribute('aria-pressed',online && Boolean(device.muted));
+  document.querySelector('[data-cmd="rec"]').setAttribute('aria-pressed',online && Boolean(device.rec));
   fillMeter('device',online ? device : null,`${device.underruns || 0} refills · ${device.reconnects || 0} reconnects`);
   fillMeter('relay',now.relay,`${now.relay?.bitrate || 0} kbps · ${now.relay?.reconnects || 0} reconnects · ${now.relay?.state || ''}`);
-  if (online && themes[device.theme] && (pendingTheme === null || device.theme === pendingTheme || Date.now()>pendingUntil)) {
+  if (online && Array.isArray(device.presets) && themes[device.theme] && (pendingTheme === null || device.theme === pendingTheme || Date.now()>pendingUntil)) {
     pendingTheme = null;
     theme(device.theme);
   }
@@ -256,10 +300,12 @@ async function refresh() {
   const signature = JSON.stringify(history.items);
   if (signature !== historySignature) {
     historySignature = signature;
+    $('clear-history').disabled = !history.items.length;
     $('history').replaceChildren(...history.items.map(track => {
-      const item = el('li');
-      item.append(el('strong',track.title),el('br'),
+      const item = el('li'), text = el('div');
+      text.append(el('strong',track.title),el('br'),
         el('small',`${new Date(track.ts*1000).toLocaleTimeString()} · ${track.station}`));
+      item.append(text,button('Copy',() => copyTrack(track.title)));
       return item;
     }));
   }
