@@ -95,7 +95,7 @@
       <form id="schedule">
         <label>Program name<input name="name" required maxlength="100" placeholder="Late Night Jazz"></label>
         <label class="record-source">Stream URL<input name="url" type="url" required placeholder="Select a station or paste a URL"></label>
-        <label>Start time (local)<input name="start" type="datetime-local" required></label>
+        <label>Start time (local)<input name="start" type="datetime-local" step="1" required></label>
         <label>Minutes<input name="minutes" type="number" min="1" max="240" value="30" required></label>
         <label>Repeat<select name="repeat"><option value="once">Once</option><option value="weekly">Weekly</option></select></label>
         <button class="primary">Schedule</button>

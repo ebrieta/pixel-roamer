@@ -8,3 +8,4 @@ sdkconfig.*
 !sdkconfig.defaults
 
 assets/.directory-progress.json
+/relay-data/

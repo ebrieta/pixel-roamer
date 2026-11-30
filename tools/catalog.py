@@ -140,14 +140,31 @@ def public_address(url,allow_private=False,*,allow_fake_ip=True):
         if (not address.is_global or address.is_multicast) and not fake_ip:raise SourceError('non-public stream address')
     return addresses
 
-def open_stream(url,timeout=10,allow_private=False,icy_metadata=False):
-    public_address(url,allow_private)
-    redirect=SafeRedirect(lambda u:public_address(u,allow_private));redirect.max_redirections=3;redirect.max_repeats=1
-    opener=urllib.request.build_opener(redirect,urllib.request.HTTPSHandler(context=TLS))
+def open_stream(url,timeout=10,allow_private=False,icy_metadata=False,*,direct=False,observer=None):
+    pinned = direct and not allow_private
+    def check(target):
+        # The direct handlers resolve and validate once at connect time.
+        if not pinned:public_address(target,allow_private)
+    if not valid_url(url):raise SourceError('unsupported URL')
+    check(url)
+    class Redirect(SafeRedirect):
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            if observer:observer.redirect(req.full_url,code,newurl)
+            return super().redirect_request(req,fp,code,msg,headers,newurl)
+    redirect=Redirect(check);redirect.max_redirections=3;redirect.max_repeats=1
+    handlers=[_HlsHTTP(),_HlsHTTPS()] if pinned else [urllib.request.HTTPSHandler(context=TLS)]
+    if direct:handlers.append(urllib.request.ProxyHandler({}))
+    opener=urllib.request.build_opener(redirect,*handlers)
     req=urllib.request.Request(url,headers={'User-Agent':'PixelRoamer/0.3','Icy-MetaData':'1' if icy_metadata else '0','Accept':'audio/mpeg, audio/aac, audio/aacp, application/octet-stream'})
-    response=opener.open(req,timeout=timeout)
+    try:
+        response=opener.open(req,timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if observer:observer.response(exc)
+        exc.close()
+        raise
+    if observer:observer.response(response)
     content=response.headers.get_content_type()
-    if response.status!=200 or content not in ('audio/mpeg','audio/mp3','audio/aac','audio/aacp','application/octet-stream'):
+    if response.status!=200 or not response.headers.get('Content-Type') or content not in ('audio/mpeg','audio/mp3','audio/aac','audio/aacp','application/octet-stream'):
         response.close();raise SourceError('unsupported audio content type')
     return response
 
@@ -350,8 +367,9 @@ def adts_sync(data):
                 return p,max(32,(a[0]+b[0]+c[0])*8*a[1]//3072000)
     return None
 
-def verified_stream(url,timeout=10,allow_private=False,icy_metadata=False):
-    response=open_stream(url,timeout,allow_private,icy_metadata)
+def verified_stream(url,timeout=10,allow_private=False,icy_metadata=False,*,direct=False,observer=None):
+    deadline=time.monotonic()+timeout
+    response=open_stream(url,timeout,allow_private,icy_metadata,direct=direct,observer=observer)
     try:
         initial_titles=[]
         parser=IcyFilter(int(response.headers.get('icy-metaint','0')),
@@ -360,8 +378,15 @@ def verified_stream(url,timeout=10,allow_private=False,icy_metadata=False):
         formats=(('AAC',adts_sync),) if content in ('audio/aac','audio/aacp') else (('MP3',mp3_sync),)
         if content=='application/octet-stream':formats+=(('AAC',adts_sync),)
         prefix=bytearray();total=0;raw_total=0
+        first=True
         while total<65536 and (not icy_metadata or raw_total<262144):
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise TimeoutError('audio validation timed out')
+            try:response.fp.raw._sock.settimeout(remaining)
+            except AttributeError:pass
             raw=response.read1(min(2048,65536-total))
+            if first and raw and observer:observer.first_packet()
+            first=False
             if not raw:raise SourceError('stream ended before audio validation')
             clean=parser.feed(raw);total+=len(clean);raw_total+=len(raw);prefix.extend(clean)
             if len(prefix)>8192:del prefix[:-8192]

@@ -1,4 +1,5 @@
 import {Globe} from './globe.mjs';
+import {initRecordings} from './recordings.mjs';
 
 const $ = id => document.getElementById(id);
 const fmt = new Intl.NumberFormat();
@@ -14,7 +15,7 @@ try {
   localStorage.removeItem('roamer-favorites-v026');
 }
 
-export async function api(path, data) {
+async function api(path, data) {
   const options = data === undefined ? {} : {
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data),
   };
@@ -24,7 +25,7 @@ export async function api(path, data) {
   return result;
 }
 
-export function notice(message) {
+function notice(message) {
   const el = $('notice');
   el.textContent = message;
   el.hidden = false;
@@ -272,3 +273,5 @@ act(async () => {
 act(search)();
 act(refresh)();
 setInterval(act(refresh),2000);
+
+initRecordings(api,notice);

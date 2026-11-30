@@ -1,5 +1,5 @@
 """Local live-radio preview. Run: python3 tools/preview_server.py
-Binds to 127.0.0.1. Audio is relayed in memory, never saved to disk.
+Binds to 127.0.0.1. Scheduled recordings use the configured data directory.
 """
 import argparse
 import collections
@@ -19,6 +19,7 @@ import urllib.parse
 import catalog
 import math
 import large_catalog
+from recordings import AUDIO_TYPES, Recorder, clip_span
 import concurrent.futures
 
 TIMEZONE_PATH=pathlib.Path(__file__).resolve().parents[1]/'assets/station-timezones.json'
@@ -997,6 +998,7 @@ REMOTE_FILES = {f'/remote/{name}': (catalog.ROOT/'tools'/'remote'/name, mime)
                 for name, mime in {
                     'remote.css': 'text/css', 'remote.mjs': 'text/javascript',
                     'globe.mjs': 'text/javascript', 'solar.mjs': 'text/javascript',
+                    'recordings.mjs': 'text/javascript',
                 }.items()}
 REMOTE_FILES.update({
     '/remote': (catalog.ROOT/'tools/remote/index.html', 'text/html'),
@@ -1005,9 +1007,10 @@ REMOTE_FILES.update({
 
 
 def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0,
-                  refresh_hours=0,catalog_path=None):
+                  refresh_hours=0,catalog_path=None,data_dir=None):
     state=NowPlayingState()
     browser_state=NowPlayingState()
+    media_path=re.compile(r'/api/recordings/([0-9a-f]{32})/(audio|download|clip)')
     def refresh_catalog():
         try:store.refresh(catalog_path)
         except Exception as exc:
@@ -1019,6 +1022,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
     class Server(http.server.ThreadingHTTPServer):
         def server_close(self):
             self.refresh_stop.set()
+            if self.recorder:self.recorder.close()
             super().server_close()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -1042,9 +1046,73 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             data=json.loads(body.decode('utf-8'))
             if not isinstance(data,dict):raise ValueError('Expected a JSON object')
             return data
+        def send_recording(self, match, query, head=False):
+            if self.server.recorder is None:
+                self.json({'error':'Recording storage is disabled'},404);return
+            uid, operation = match.groups()
+            try:
+                run, path = self.server.recorder.get(uid)
+                audio = path.open('rb')
+            except (KeyError,FileNotFoundError):
+                self.json({'error':'Recording file is unavailable'},404);return
+            with audio:
+                size = os.fstat(audio.fileno()).st_size
+                start,end = 0,size
+                status = 200
+                if operation=='clip':
+                    try:
+                        params = urllib.parse.parse_qs(query)
+                        clip_start,clip_end = (float(params[key][0]) for key in ('start','end'))
+                        if not 0<=clip_start<clip_end<=run['duration']+.001:
+                            raise ValueError()
+                        start,end = clip_span(audio,run['codec'],clip_start,min(clip_end,run['duration']))
+                    except (KeyError,ValueError):
+                        self.json({'error':'Choose a clip interval within the recording'},400);return
+                elif self.headers.get('Range'):
+                    requested = re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})',self.headers['Range'])
+                    if requested:
+                        low,high = requested.groups()
+                        if low:
+                            start = int(low)
+                            end = min(size,int(high)+1) if high else size
+                        elif high:
+                            start = max(0,size-int(high))
+                    if not requested or not (low or high) or start>=end:
+                        self.send_response(416);self.send_header('Content-Range',f'bytes */{size}')
+                        self.send_header('Content-Length','0');self.end_headers();return
+                    status = 206
+                self.send_response(status)
+                self.send_header('Content-Type',AUDIO_TYPES[run['codec']])
+                self.send_header('Content-Length',str(end-start))
+                self.send_header('Cache-Control','no-store')
+                if operation!='clip':
+                    self.send_header('Accept-Ranges','bytes')
+                if status==206:
+                    self.send_header('Content-Range',f'bytes {start}-{end-1}/{size}')
+                if operation!='audio':
+                    filename = path.name if operation=='download' else path.stem+'-clip'+path.suffix
+                    self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
+                self.end_headers()
+                if head:return
+                audio.seek(start)
+                remaining = end-start
+                try:
+                    while remaining and (block := audio.read(min(65536,remaining))):
+                        self.wfile.write(block)
+                        remaining -= len(block)
+                except (BrokenPipeError,ConnectionResetError):
+                    pass
+        def do_HEAD(self):
+            path = urllib.parse.urlsplit(self.path)
+            match = media_path.fullmatch(path.path)
+            if match:
+                self.send_recording(match,path.query,head=True)
+            else:
+                super().do_HEAD()
         def do_POST(self):
             path=urllib.parse.urlsplit(self.path).path
-            if path not in ('/api/remote/cmd','/api/device/state','/api/history/clear'):
+            if path not in ('/api/remote/cmd','/api/device/state','/api/history/clear',
+                            '/api/recordings/schedule','/api/recordings/cancel'):
                 self.json({'error':'Unknown endpoint'},404);return
             origin=self.headers.get('Origin')
             if origin and (origin not in ('http://'+self.headers.get('Host',''),
@@ -1057,14 +1125,31 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 else:
                     try:data=self.read_json()
                     except (OSError,ValueError,RecursionError):raise ValueError('Invalid JSON body')
-                    if path=='/api/remote/cmd':
+                    if path.startswith('/api/recordings/'):
+                        recorder = self.server.recorder
+                        if recorder is None:
+                            self.json({'error':'Recording storage is disabled'},503)
+                        elif path.endswith('/schedule'):
+                            self.json({'job':recorder.add(data)},201)
+                        else:
+                            recorder.cancel(data.get('id'))
+                            self.json({'ok':True})
+                    elif path=='/api/remote/cmd':
                         self.json({'ok':True,'seq':state.submit(data)})
                     else:
                         state.report(data)
                         self.json({'ok':True})
             except ValueError as exc:self.json({'error':str(exc)},400)
+            except KeyError as exc:self.json({'error':exc.args[0]},404)
+            except OSError:self.json({'error':'Could not update recording storage'},503)
         def do_GET(self):
             path=urllib.parse.urlsplit(self.path)
+            if path.path=='/api/recordings':
+                recorder = self.server.recorder
+                self.json(recorder.snapshot() if recorder else {'enabled':False,'jobs':[],'recordings':[]});return
+            match = media_path.fullmatch(path.path)
+            if match:
+                self.send_recording(match,path.query);return
             if path.path in REMOTE_FILES:
                 file, mime = REMOTE_FILES[path.path]
                 self.send_body(file.read_bytes(),mime+'; charset=utf-8');return
@@ -1200,6 +1285,13 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             super().do_GET()
     server=Server(address,Handler)
     server.refresh_stop=threading.Event()
+    server.recorder=None
+    try:
+        if data_dir is not None:
+            server.recorder=Recorder(data_dir,allow_private=allow_private)
+    except Exception:
+        server.server_close()
+        raise
     if refresh_hours>0:
         threading.Thread(target=refresh_periodically,args=(server.refresh_stop,),daemon=True).start()
     return server
@@ -1212,6 +1304,8 @@ if __name__=='__main__':
     p.add_argument('--transcode-kbps',type=int,default=0,help='Optional ffmpeg MP3 transcode bitrate (e.g. 64; 0=passthrough)')
     p.add_argument('--proxy',default='',help='Optional upstream HTTP/HTTPS proxy URL (e.g. http://192.168.10.2:7890)')
     p.add_argument('--refresh-hours',type=float,default=0,help='Refresh the global catalog periodically (0=disabled)')
+    p.add_argument('--data-dir',type=pathlib.Path,default=catalog.ROOT/'relay-data',
+                   help='Persistent schedules and recordings (defaults to relay-data/)')
     p.add_argument('--catalog-path',type=pathlib.Path,default=catalog.ROOT/'assets/global-catalog.json',
                    help='Global snapshot path (defaults to assets/global-catalog.json)')
     a=p.parse_args()
@@ -1225,7 +1319,7 @@ if __name__=='__main__':
     source=next(p for p in (path,bundled,catalog.ROOT/'assets/catalog.json') if p.exists())
     data=json.loads(source.read_text(encoding='utf-8'))
     server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,
-                         transcode_kbps=a.transcode_kbps,refresh_hours=a.refresh_hours,catalog_path=path)
+                         transcode_kbps=a.transcode_kbps,refresh_hours=a.refresh_hours,catalog_path=path,data_dir=a.data_dir)
     print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (relay: /relay?url=... buffer={a.relay_buffer_kb}KiB catalog={len(data["stations"])} stations)',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
