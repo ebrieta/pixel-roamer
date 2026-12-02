@@ -135,7 +135,7 @@
         if (data[4*(y*atlas.width+x)+3]>150) dots.push(vector((i+.5)/count*360-180,lat));
       }
     }
-    return {atlas,dots};
+    return dots;
   }
 
   function cloudAtlas() {
@@ -169,157 +169,179 @@
     return canvas;
   }
 
-  // The fragment shader shades a sphere directly in screen space, including the limb.
-  // Geographic textures are sampled in world coordinates and stay registered as the camera moves.
+  // The orthographic ray shares the overlay's screen origin, scale and geographic basis.
   const earthFragment = `
     precision highp float;
-    uniform vec2 center;
-    uniform float radius, radar, cloudShift;
+    uniform vec2 center, pixelScale;
+    uniform float radius, cloudShift;
     uniform vec3 east, north, forward, sun;
-    uniform vec3 ocean, water, land, rim, radarBase;
-    uniform sampler2D geography, clouds;
+    uniform sampler2D dayMap, nightMap, clouds, specMap;
     const float pi = 3.14159265359;
 
-    float sq(float value) { return value*value; }
+    float cityIntensity(vec2 uv) {
+      vec3 sampleColor = texture2D(nightMap,uv).rgb;
+      // Reject the blue terrain baked into Black Marble while retaining bright neutral cores.
+      return max(max(sampleColor.r-0.83*sampleColor.b-0.012,0.0),
+                 smoothstep(0.23,0.70,sampleColor.r)*sampleColor.r);
+    }
+
+    float cloudDensity(vec2 uv) {
+      vec4 sampleColor = texture2D(clouds,uv);
+      return sampleColor.r*sampleColor.a;
+    }
 
     void main() {
-      vec2 p=(gl_FragCoord.xy-center)/radius;
+      vec2 p=(gl_FragCoord.xy-center)/pixelScale/radius;
       float distanceToCenter=length(p);
-      if (distanceToCenter>1.13) discard;
-      float edge=1.0-smoothstep(-1.1/radius,1.1/radius,distanceToCenter-1.0);
-      if (radar>0.5) {
-        if (edge<=0.0) discard;
-        float falloff=smoothstep(0.08,1.0,distanceToCenter);
-        vec3 matte=radarBase*(1.11-0.50*falloff);
-        gl_FragColor=vec4(matte,edge);
-        return;
-      }
+      if (distanceToCenter>1.065) discard;
+      float aa=0.85/(radius*min(pixelScale.x,pixelScale.y));
+      float edge=1.0-smoothstep(1.0-aa,1.0+aa,distanceToCenter);
 
       float limbSun=dot(p,sun.xy)/max(distanceToCenter,0.001);
-      float limbDay=smoothstep(-0.35,0.67,limbSun);
-      vec3 air=mix(vec3(0.18,0.22,0.57),mix(vec3(0.37,0.69,1.0),rim,0.48),limbDay);
+      float limbDay=smoothstep(-0.04,0.62,limbSun);
       float altitude=max(0.0,distanceToCenter-1.0);
-      float halo=(0.42*exp(-altitude*137.0)+0.16*exp(-altitude*33.0)
-        +0.052*exp(-altitude*12.0))*(0.22+0.78*limbDay);
-      halo*=1.0-smoothstep(1.09,1.13,distanceToCenter);
+      float halo=limbDay*(0.40*exp(-altitude*228.0)+0.11*exp(-altitude*32.0))
+        *(1.0-smoothstep(1.025,1.065,distanceToCenter));
+      vec3 air=mix(vec3(0.16,0.37,0.82),vec3(0.63,0.83,1.0),limbDay);
       if (edge<=0.0) {
         gl_FragColor=vec4(air,halo);
         return;
       }
 
-      float depth=sqrt(max(0.0,1.0-dot(p,p)));
-      vec3 normal=vec3(p,depth);
-      vec3 world=clamp(east*p.x+north*p.y+forward*depth,-1.0,1.0);
+      // The near intersection of a ray parallel to the view axis with the unit sphere.
+      vec2 surface=p/max(1.0,distanceToCenter);
+      float depth=sqrt(max(0.0,1.0-dot(surface,surface)));
+      vec3 normal=vec3(surface,depth);
+      vec3 world=east*surface.x+north*surface.y+forward*depth;
+      vec2 uv=vec2(fract(atan(world.x,world.z)/(2.0*pi)+0.5),
+                   0.5-asin(clamp(world.y,-1.0,1.0))/pi);
       float light=dot(normal,sun);
-      vec2 uv=vec2(atan(world.x,world.z)/(2.0*pi)+0.5,0.5-asin(world.y)/pi);
-      float coverage=texture2D(geography,uv).a;
-      float strata=sin(world.x*19.0+sin(world.z*13.0))*sin(world.y*23.0+world.z*7.0);
-      float arid=exp(-sq((abs(world.y)-0.39)*6.7))
-        *smoothstep(-0.3,0.62,sin(world.x*4.0+world.z*5.0));
-      vec3 terrain=land*(1.18+0.09*strata)+vec3(0.115,0.072,0.028)*arid;
-      terrain=mix(terrain,vec3(0.57,0.66,0.72),0.64*smoothstep(0.87,0.995,abs(world.y)));
-      vec3 sea=mix(water,ocean,0.54+0.46*depth)*1.36;
-      vec3 albedo=mix(sea,terrain,coverage);
-      vec3 night=water*0.29+vec3(0.007,0.010,0.022)+coverage*(land*0.13);
-      float daylight=smoothstep(-0.075,0.59,light);
-      vec3 color=mix(night,albedo,daylight);
+      float dayFactor=smoothstep(-0.14,0.22,light);
+      float nightMask=1.0-smoothstep(-0.12,0.14,light);
+      float ocean=texture2D(specMap,uv).r;
+      vec2 cloudUV=uv+vec2(cloudShift,0.0);
+      float vapor=cloudDensity(cloudUV);
 
-      // Blue and violet scattering give way to a narrow peach edge on the day side.
-      float blue=exp(-sq((light+0.055)*9.3))*0.15;
-      float violet=exp(-sq((light+0.004)*13.0))*0.086;
-      float peach=exp(-sq((light-0.073)*21.0))*0.055;
-      color+=vec3(0.12,0.25,0.76)*blue+vec3(0.51,0.32,0.85)*violet
-        +vec3(1.0,0.65,0.47)*peach;
-      vec3 halfVector=normalize(sun+vec3(0.0,0.0,1.001));
-      float glint=max(0.0,dot(normal,halfVector));
-      color+=(vec3(0.29,0.42,0.58)*pow(glint,22.0)+vec3(0.36,0.28,0.18)*pow(glint,94.0))
-        *(1.0-coverage)*smoothstep(-0.04,0.55,light);
+      vec3 night=mix(vec3(0.025,0.048,0.115),vec3(0.008,0.018,0.055),ocean);
+      night+=vec3(0.031,0.060,0.110)*pow(vapor,0.84);
+      vec3 color=night*(1.0-dayFactor);
+      if (dayFactor>0.0) {
+        vec3 albedo=pow(texture2D(dayMap,uv).rgb,vec3(1.11))*vec3(0.91,0.96,1.04);
+        float shadow=cloudDensity(cloudUV+vec2(-0.0015,0.0015));
+        vec3 day=albedo*(1.0-0.23*shadow)*(0.47+0.53*sqrt(max(light,0.0)));
+        day=mix(day,vec3(0.83,0.89,0.96)*(0.52+0.48*max(light,0.0)),0.81*pow(vapor,1.15));
+        float glint=pow(max(reflect(-sun,normal).z,0.0),42.0)*ocean;
+        day+=vec3(0.22,0.31,0.41)*glint*(1.0-vapor)*smoothstep(0.10,0.52,light);
+        color+=day*dayFactor;
+      }
+      if (nightMask>0.0) {
+        float core=cityIntensity(uv);
+        vec2 d=vec2(1.1/2048.0,1.1/1024.0);
+        float bloom=cityIntensity(uv+vec2(d.x,0.0))+cityIntensity(uv-vec2(d.x,0.0))
+          +cityIntensity(uv+vec2(0.0,d.y))+cityIntensity(uv-vec2(0.0,d.y));
+        float intensity=1.0-exp(-8.5*core);
+        vec3 gold=mix(vec3(1.0,0.73,0.33),vec3(1.0,0.96,0.84),intensity*intensity);
+        color+=(gold*intensity+vec3(1.0,0.61,0.24)*0.21*bloom)*nightMask;
+      }
+      float twilight=(light+0.10)*8.0;
+      color+=vec3(0.017,0.044,0.10)*exp(-twilight*twilight);
 
-      vec2 cloudUV=uv+vec2(cloudShift,0.012*sin(uv.x*12.566+uv.y*10.0));
-      float vapor=texture2D(clouds,cloudUV).r*0.45*smoothstep(-0.10,0.63,light);
-      color=mix(color,vec3(0.67,0.77,0.88),vapor);
-      float scatter=pow(1.0-depth,4.4)*(0.26+0.53*limbDay);
-      color=mix(color,air,scatter)+air*pow(1.0-depth,20.0)*0.18;
+      float fresnel=pow(1.0-depth,3.0)*smoothstep(-0.22,0.55,light);
+      color+=vec3(0.11,0.28,0.61)*fresnel;
+      color=mix(color,vec3(0.72,0.88,1.0),pow(1.0-depth,18.0)*limbDay*0.88);
       float alpha=mix(halo,1.0,edge);
       gl_FragColor=vec4(mix(air,color,edge/max(alpha,0.001)),alpha);
     }`;
 
   class EarthSurface {
-    constructor(canvas,gl,clouds) {
+    constructor(canvas,gl,webgl2,invalidate) {
       this.canvas=canvas;
       this.gl=gl;
-      this.clouds=clouds;
+      this.webgl2=webgl2;
+      this.invalidate=invalidate;
+      this.images=[];
       this.initialize();
       canvas.addEventListener('webglcontextlost',event => event.preventDefault());
-      canvas.addEventListener('webglcontextrestored',() => this.initialize());
+      canvas.addEventListener('webglcontextrestored',() => {
+        this.initialize();
+        this.invalidate();
+      });
+      Promise.all(['day.jpg','night.jpg','clouds.png','spec.jpg'].map(async name => {
+        const image=new Image();
+        image.src='/remote/textures/earth_'+name;
+        await image.decode();
+        return image;
+      })).then(images => {
+        this.images=images;
+        if (!gl.isContextLost()) this.uploadTextures();
+        this.invalidate();
+      }).catch(error => report('Earth texture loading failed · '+error.message));
     }
 
     initialize() {
-      const gl=this.gl;
+      const {gl,webgl2}=this;
       const shader=(type,source) => {
         const compiled=gl.createShader(type);
-        gl.shaderSource(compiled,source);
+        gl.shaderSource(compiled,(webgl2 ? '#version 300 es\n' : '')+source);
         gl.compileShader(compiled);
         if (!gl.getShaderParameter(compiled,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(compiled));
         return compiled;
       };
       const program=gl.createProgram();
-      gl.attachShader(program,shader(gl.VERTEX_SHADER,`
-        attribute vec2 point;
+      const vertex=shader(gl.VERTEX_SHADER,`
+        ${webgl2 ? 'in' : 'attribute'} vec2 point;
         void main() { gl_Position=vec4(point,0.0,1.0); }
-      `));
-      gl.attachShader(program,shader(gl.FRAGMENT_SHADER,earthFragment));
+      `);
+      const fragment=shader(gl.FRAGMENT_SHADER,webgl2
+        ? 'out highp vec4 fragmentColor;\n'+earthFragment.replaceAll('texture2D','texture').replaceAll('gl_FragColor','fragmentColor')
+        : earthFragment);
+      gl.attachShader(program,vertex);
+      gl.attachShader(program,fragment);
       gl.linkProgram(program);
       if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
       gl.useProgram(program);
       gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
       gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
       const point=gl.getAttribLocation(program,'point');
       gl.enableVertexAttribArray(point);
       gl.vertexAttribPointer(point,2,gl.FLOAT,false,0,0);
-      this.uniforms=Object.fromEntries(['center','radius','radar','cloudShift','east','north',
-        'forward','sun','ocean','water','land','rim','radarBase'].map(name => [name,gl.getUniformLocation(program,name)]));
-      this.landTexture=this.texture(program,'geography',0,this.atlas);
-      this.texture(program,'clouds',1,this.clouds);
+      this.uniforms=Object.fromEntries(['center','pixelScale','radius','cloudShift','east','north',
+        'forward','sun'].map(name => [name,gl.getUniformLocation(program,name)]));
+      this.samplers=['dayMap','nightMap','clouds','specMap'].map(name => gl.getUniformLocation(program,name));
+      if (this.images.length) this.uploadTextures();
     }
 
-    texture(program,name,unit,canvas) {
+    uploadTextures() {
       const gl=this.gl;
-      const texture=gl.createTexture();
-      gl.activeTexture(gl.TEXTURE0+unit);
-      gl.bindTexture(gl.TEXTURE_2D,texture);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-      gl.uniform1i(gl.getUniformLocation(program,name),unit);
-      if (canvas) gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas);
-      else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
-      return texture;
-    }
-
-    setLand(atlas) {
-      this.atlas=atlas;
-      const gl=this.gl;
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D,this.landTexture);
-      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,atlas);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+      this.images.forEach((image,unit) => {
+        gl.activeTexture(gl.TEXTURE0+unit);
+        gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        gl.uniform1i(this.samplers[unit],unit);
+      });
     }
 
     draw(view) {
-      const gl=this.gl;
-      if (gl.isContextLost()) return;
-      const {uniforms:u,canvas}=this;
-      const {cx,cy,radius,ratio,basis,viewSun,mode,cloudShift,earthColors}=view;
+      const {gl,uniforms:u,canvas}=this;
+      if (!this.images.length || gl.isContextLost()) return;
+      const {cx,cy,radius,width,height,basis,viewSun,cloudShift}=view;
+      const sx=canvas.width/width, sy=canvas.height/height;
       gl.viewport(0,0,canvas.width,canvas.height);
-      gl.uniform2f(u.center,cx*ratio,canvas.height-cy*ratio);
-      gl.uniform1f(u.radius,radius*ratio);
-      gl.uniform1f(u.radar,Number(mode==='radar'));
+      gl.uniform2f(u.center,cx*sx,canvas.height-cy*sy);
+      gl.uniform2f(u.pixelScale,sx,sy);
+      gl.uniform1f(u.radius,radius);
       gl.uniform1f(u.cloudShift,cloudShift);
       gl.uniform3fv(u.east,basis[0]);
       gl.uniform3fv(u.north,basis[1]);
       gl.uniform3fv(u.forward,basis[2]);
       gl.uniform3fv(u.sun,viewSun);
-      for (const [name,color] of Object.entries(earthColors)) gl.uniform3fv(u[name],color);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawArrays(gl.TRIANGLES,0,3);
     }
@@ -329,25 +351,16 @@
     constructor(canvas) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
-      this.scene = document.createElement('canvas');
-      this.scene.className = 'globe-surface';
-      this.scene.setAttribute('aria-hidden','true');
-      canvas.before(this.scene);
+      this.scene = $('globe-background');
       this.sceneCtx = this.scene.getContext('2d',{alpha:false});
-      const surface = document.createElement('canvas');
-      surface.className = 'globe-surface';
-      surface.setAttribute('aria-hidden','true');
-      const gl = surface.getContext('webgl',{antialias:false,depth:false,premultipliedAlpha:false});
-      const clouds=cloudAtlas();
-      if (gl) {
-        try {
-          this.earth=new EarthSurface(surface,gl,clouds);
-          canvas.before(surface);
-        } catch {
-          // The canvas renderer also works when GPU shaders are unavailable.
-        }
-      }
-      if (!this.earth) {
+      const surface = $('globe-earth');
+      const options={antialias:false,depth:false,premultipliedAlpha:false};
+      const gl2=surface.getContext('webgl2',options);
+      const gl=gl2 || surface.getContext('webgl',options);
+      if (gl) this.earth=new EarthSurface(surface,gl,Boolean(gl2),() => { this.invalidate=true; });
+      else {
+        surface.hidden=true;
+        const clouds=cloudAtlas();
         this.cloudGlow=glowSprite(96,[[0,'#c1d4edb0'],[.38,'#c1d4ed68'],[1,'#c1d4ed00']]);
         const {width,height}=clouds;
         const {data}=clouds.getContext('2d').getImageData(0,0,width,height);
@@ -372,7 +385,7 @@
       this.beacons = [];
       this.hits = [];
       this.invalidate = true;
-      this.mode='hybrid';
+      this.mode='orbital';
       this.lastInput=performance.now();
       this.motionTime=0;
       this.pulseTime=0;
@@ -402,7 +415,6 @@
       if (!width || !height) return;
       this.width = width;
       this.height = height;
-      this.ratio = ratio;
       const mobile = portrait.matches;
       const openWidth=width-(mobile ? 30 : width>1140 ? 655 : 475);
       this.layout = {cx:width*.5-(mobile ? 0 : 5),
@@ -414,15 +426,15 @@
         this.earth.canvas.width=Math.round(width*ratio);
         this.earth.canvas.height=Math.round(height*ratio);
       }
-      this.ctx.setTransform(ratio,0,0,ratio,0,0);
-      this.sceneCtx.setTransform(ratio,0,0,ratio,0,0);
+      this.ctx.setTransform(this.canvas.width/width,0,0,this.canvas.height/height,0,0);
+      this.sceneCtx.setTransform(this.scene.width/width,0,0,this.scene.height/height,0,0);
       this.setLayout(true);
-      if (this.colors && this.earth) this.drawSpace(this.sceneCtx);
+      if (this.colors) this.drawSpace(this.sceneCtx);
     }
 
     setLayout(immediate=false) {
-      const end=this.zen ? {cx:this.width*.5,cy:this.height*.475,
-        radius:Math.min(this.height*.43,this.width*.441)} : this.layout;
+      const end=this.zen ? {cx:this.width*.5,cy:this.height*.49,
+        radius:Math.min(this.height*.465,this.width*.465)} : this.layout;
       if (immediate || reducedMotion.matches) {
         this.cx=end.cx;
         this.cy=end.cy;
@@ -435,10 +447,8 @@
     }
 
     setLand(land) {
-      const {atlas,dots}=landAtlas(land);
-      this.dots=dots;
-      if (this.earth) this.earth.setLand(atlas);
-      else this.land=ringsFrom(land);
+      this.dots=landAtlas(land);
+      if (!this.earth) this.land=ringsFrom(land);
       this.invalidate = true;
     }
 
@@ -458,16 +468,17 @@
         .map(name => [name,style.getPropertyValue('--'+name).trim()]));
       const {light,rim,water,accent,signal} = this.colors;
       const rgb = color => color.slice(1).match(/../g).map(hex => parseInt(hex,16));
-      this.earthColors={ocean:rgb(this.colors.ocean),water:rgb(water),land:rgb(this.colors.land),
-        rim:rgb(rim),radarBase:rgb(this.colors['radar-base'])};
-      for (const color of Object.values(this.earthColors)) color.forEach((value,i) => color[i]=value/255);
-      this.atmosphere = rgb(rim);
-      this.solarColors = this.makeSolarColors(rgb(water));
-      this.cityBloom = glowSprite(24,[[0,light+'76'],[.24,light+'3b'],[.56,light+'1c'],[1,light+'00']]);
-      this.cityCore = glowSprite(12,[[0,'#fff9e7'],[.25,light],[.54,light+'aa'],[1,light+'00']]);
+      if (!this.earth) {
+        this.atmosphere = rgb(rim);
+        this.solarColors = this.makeSolarColors(rgb(water));
+      }
+      if (!this.earth) {
+        this.cityBloom = glowSprite(24,[[0,light+'76'],[.24,light+'3b'],[.56,light+'1c'],[1,light+'00']]);
+        this.cityCore = glowSprite(12,[[0,'#fff9e7'],[.25,light],[.54,light+'aa'],[1,light+'00']]);
+      }
       this.beaconGlow = [accent,signal].map(color =>
         glowSprite(24,[[0,color+'8a'],[.29,color+'53'],[.62,color+'18'],[1,color+'00']]));
-      if (this.earth && this.width) this.drawSpace(this.sceneCtx);
+      if (this.width) this.drawSpace(this.sceneCtx);
       this.invalidate = true;
     }
 
@@ -479,13 +490,12 @@
         const diffuse = Math.max(0,light);
         const darkness = .65*(1-smoothstep(-.14,.065,light))+.42*(1-diffuse);
         const blue=.21*Math.exp(-(((light+.045)*9)**2));
-        const peach=.065*Math.exp(-(((light-.065)*20)**2));
-        const shadow=Math.min(.84,darkness)*(1-blue-peach);
+        const shadow=Math.min(.84,darkness)*(1-blue);
         const offset=i*5;
-        colors[offset]=nightR*shadow+78*blue+244*peach;
-        colors[offset+1]=nightG*shadow+100*blue+169*peach;
-        colors[offset+2]=nightB*shadow+228*blue+126*peach;
-        colors[offset+3]=shadow+blue+peach;
+        colors[offset]=nightR*shadow+50*blue;
+        colors[offset+1]=nightG*shadow+84*blue;
+        colors[offset+2]=nightB*shadow+228*blue;
+        colors[offset+3]=shadow+blue;
         colors[offset+4] = .12+.65*smoothstep(-.24,.62,light);
       }
       return colors;
@@ -501,16 +511,20 @@
       this.target.level = clamp(this.target.level+amount,0,7);
     }
 
-    flyTo(lon,lat,level=this.target.level,{lock=true}={}) {
+    flyToCity(lon,lat,destLevel=Math.max(3.2,this.target.level)) {
+      this.flyTo(lon,lat,destLevel,{city:true});
+    }
+
+    flyTo(lon,lat,level,{lock=true,city=false}={}) {
       this.interact();
       this.velocity = [0,0];
       this.target = {lon:wrap(lon),lat:clamp(lat,-89.8,89.8),level:clamp(level,0,7)};
       const from=vector(this.camera.lon,this.camera.lat);
       const to=vector(this.target.lon,this.target.lat);
       const distance=Math.acos(clamp(dot(from,to),-1,1))/radians;
-      const crest=distance>15 ? Math.min(2.15,(distance-15)*.023) : 0;
-      const duration=clamp(470+distance*6+Math.abs(level-this.camera.level)*50,470,1550);
-      this.flight={from,to,level:this.camera.level,crest,duration,elapsed:0,lock};
+      const duration=city ? 1750 : clamp(470+distance*6+Math.abs(level-this.camera.level)*50,470,1550);
+      this.flight={from,to,level:this.camera.level,city,duration,startedAt:performance.now(),lock};
+      this.drifting=false;
       if (reducedMotion.matches) this.finishFlight();
     }
 
@@ -599,7 +613,8 @@
         this.zoom(-clamp(event.deltaY,-185,185)*.004);
         endManualOrbit();
       },{passive:false});
-      canvas.addEventListener('keydown',event => {
+      const orbitKey=event => {
+        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
         const step = 10/mapScale(this.camera.level);
         const actions = {
           ArrowLeft:() => this.pan(-step,0), ArrowRight:() => this.pan(step,0),
@@ -611,6 +626,12 @@
         beginManualOrbit();
         actions[event.key]();
         endManualOrbit();
+      };
+      canvas.addEventListener('keydown',orbitKey);
+      document.addEventListener('keydown',event => {
+        if (!this.flight || !event.key.startsWith('Arrow') ||
+            event.target.closest?.('input,select,textarea,[contenteditable]') || $('slot-dialog').open) return;
+        orbitKey(event);
       });
     }
 
@@ -627,21 +648,25 @@
       }
       if (this.flight) {
         const flight=this.flight;
-        flight.elapsed+=delta;
-        if (reducedMotion.matches || flight.elapsed>=flight.duration) this.finishFlight();
+        const t=clamp((now-flight.startedAt)/flight.duration,0,1);
+        if (reducedMotion.matches || t===1) this.finishFlight();
         else {
-          const t=flight.elapsed/flight.duration;
-          const progress=smoothstep(0,1,t);
+          const progress=smoothstep(0,flight.city ? .78 : 1,t);
           [this.camera.lon,this.camera.lat]=pointAt(slerp(flight.from,flight.to,progress));
-          const level=flight.level+(this.target.level-flight.level)*progress;
-          this.camera.level=Math.max(-.72,level-flight.crest*4*t*(1-t));
+          if (flight.city) {
+            const crest=Math.min(.34,flight.level);
+            const pullOut=flight.level+(crest-flight.level)*smoothstep(0,.42,t);
+            this.camera.level=pullOut+(this.target.level-crest)*smoothstep(.33,1,t);
+          } else {
+            this.camera.level=flight.level+(this.target.level-flight.level)*progress;
+          }
           this.invalidate=true;
         }
         return;
       }
       this.drifting=!reducedMotion.matches && !ui.following && !this.pointers.size &&
-        now-this.lastInput>10000 && !ui.manual;
-      if (this.drifting) this.pan(1.6*delta/1000*smoothstep(10000,11600,now-this.lastInput),0);
+        now-this.lastInput>8000 && this.camera.level<1.2 && this.target.level<1.2 && !ui.manual;
+      if (this.drifting) this.pan(1.2*delta/1000*smoothstep(8000,9600,now-this.lastInput),0);
       if (!this.pointers.size && Math.hypot(...this.velocity)>.003 && !reducedMotion.matches) {
         this.pan(this.velocity[0]*delta/16,this.velocity[1]*delta/16);
         this.velocity = this.velocity.map(value => value*Math.exp(-delta/115));
@@ -670,12 +695,12 @@
         this.motionTime+=delta;
         this.pulseTime+=delta*(.83+.60*this.audioEnergy);
       }
-      const cloudShift=this.motionTime/1200000;
+      const cloudShift=this.motionTime*.00000018;
       const cloudsMoved=!reducedMotion.matches && this.mode!=='radar' && cloudShift-this.cloudShift>.00007;
       if (cloudsMoved) this.cloudShift=cloudShift;
       this.audioEnergy+=(sampleAudio(now)-this.audioEnergy)*(1-Math.exp(-delta/150));
       const time = Date.now();
-      if (!this.sun || time-this.solarAt>12000) {
+      if (!this.sun || Math.abs(time-this.solarAt)>12000) {
         this.sun = vector(...sunPosition(time/1000));
         this.solarAt = time;
         this.invalidate = true;
@@ -685,18 +710,22 @@
         this.radius=this.baseRadius*mapScale(this.camera.level);
         this.basis = viewBasis(this.camera.lon,this.camera.lat);
         this.viewSun = this.basis.map(axis => dot(axis,this.sun));
-        if (this.mode!=='radar') this.projectLights();
+        if (!this.earth && this.mode!=='radar') this.projectLights();
         if (this.mode!=='orbital') this.cacheTelemetry();
-        if (this.earth) this.earth.draw(this);
-        else this.drawSurface();
+        this.drawEarth();
         updateOrbit(this.camera,now);
       } else if (cloudsMoved && this.basis) {
-        if (this.earth) this.earth.draw(this);
-        else this.drawSurface();
+        this.drawEarth();
       }
       if (this.width && this.basis) this.drawSignals(now,delta);
       drawSpectrum(now);
       requestAnimationFrame(time => this.tick(time));
+    }
+
+    drawEarth() {
+      if (this.mode==='radar') return;
+      if (this.earth) this.earth.draw(this);
+      else this.drawSurface();
     }
 
     project(point) {
@@ -709,8 +738,19 @@
 
     drawSpace(ctx) {
       const {width,height,colors}=this;
-      ctx.fillStyle=colors.space;
+      const tactical=this.mode==='radar';
+      ctx.fillStyle=tactical ? colors.space : '#000';
       ctx.fillRect(0,0,width,height);
+      if (!tactical) {
+        ctx.fillStyle='#b1c9f0';
+        for (const [u,v,size,brightness] of this.stars.slice(0,126)) {
+          ctx.globalAlpha=.12+.25*brightness**2;
+          circle(ctx,u*width,v*height,.36+size**4*.43);
+          ctx.fill();
+        }
+        ctx.globalAlpha=1;
+        return;
+      }
       for (const [x,y,size,opacity] of [[.46,.47,.55,'24'],[.68,.28,.42,'1a'],[.26,.79,.32,'12']]) {
         const haze=ctx.createRadialGradient(width*x,height*y,0,width*x,height*y,Math.max(width,height)*size);
         haze.addColorStop(0,colors.dust+opacity);
@@ -719,7 +759,7 @@
         ctx.fillStyle=haze;
         ctx.fillRect(0,0,width,height);
       }
-      const tone=this.mode==='radar' ? .69 : 1;
+      const tone=.69;
       for (const [u,v,size,brightness,tint] of this.stars) {
         const x=u*width,y=v*height;
         const radius=.25+size**4*.82;
@@ -741,13 +781,6 @@
       const ctx=this.sceneCtx;
       const {width,height,cx,cy,radius,colors}=this;
       this.drawSpace(ctx);
-      if (this.mode==='radar') {
-        ctx.fillStyle=colors['radar-base'];
-        circle(ctx,cx,cy,radius);
-        ctx.fill();
-        return;
-      }
-
       ctx.save();
       circle(ctx,cx,cy,radius);
       ctx.clip();
@@ -763,6 +796,7 @@
 
       this.drawLighting(ctx);
       this.drawFallbackClouds(ctx);
+      this.drawNightLights(ctx);
     }
 
     drawFallbackClouds(ctx) {
@@ -972,9 +1006,10 @@
       const tactical=mode==='radar';
       const ink=colors.radar;
       ctx.save();
-      ctx.strokeStyle=ink+(tactical ? '39' : '26');
+      ctx.strokeStyle=ink+(tactical ? '39' : '14');
       ctx.lineWidth=.66;
       ctx.stroke(this.grid);
+      if (!tactical) { ctx.restore(); return; }
       this.dotPaths.forEach((path,i) => {
         ctx.fillStyle=ink+['47','82','b7'][i];
         ctx.fill(path);
@@ -982,12 +1017,12 @@
       if (radius>baseRadius*1.7) { ctx.restore(); return; }
 
       const bezel=radius+9;
-      for (const [offset,opacity] of [[-4,tactical ? '57' : '38'],[7,tactical ? '43' : '25']]) {
+      for (const [offset,opacity] of [[-4,'57'],[7,'43']]) {
         ctx.strokeStyle=ink+opacity;
         circle(ctx,cx,cy,bezel+offset);
         ctx.stroke();
       }
-      for (const [step,length,opacity] of [[3,2,tactical ? '56' : '30'],[15,5,tactical ? 'b5' : '57']]) {
+      for (const [step,length,opacity] of [[3,2,'56'],[15,5,'b5']]) {
         ctx.strokeStyle=ink+opacity;
         ctx.beginPath();
         const inner=bezel+5-length, outer=bezel+5;
@@ -999,7 +1034,7 @@
         }
         ctx.stroke();
       }
-      if (tactical && !reducedMotion.matches) {
+      if (!reducedMotion.matches) {
         const angle=this.pulseTime*.00042;
         const sweep=ctx.createConicGradient(angle,cx,cy);
         sweep.addColorStop(0,'transparent');
@@ -1032,7 +1067,7 @@
             else ctx.moveTo(cx+radius*x,cy+radius*y);
             connected=true;
           }
-          ctx.strokeStyle=ink+(front ? (tactical ? '62' : '46') : '31');
+          ctx.strokeStyle=ink+(front ? '62' : '31');
           ctx.stroke();
         }
         const travel=(offset+motionTime*(index ? -.000026 : .000042)+1000)%1*Math.PI*2;
@@ -1048,6 +1083,20 @@
     }
 
     drawLock(ctx,x,y,now,color,playing) {
+      if (this.mode!=='orbital') this.drawReticle(ctx,x,y,now,color);
+      if (!playing) return;
+      for (let i=0;i<2;i++) {
+        const wave=reducedMotion.matches ? .22+i*.45 : (this.pulseTime/1740+i/2)%1;
+        ctx.strokeStyle=color;
+        ctx.globalAlpha=.37*(1-wave)**1.45;
+        ctx.lineWidth=.85;
+        circle(ctx,x,y,5+wave*(19+6*this.audioEnergy));
+        ctx.stroke();
+      }
+      ctx.globalAlpha=1;
+    }
+
+    drawReticle(ctx,x,y,now,color) {
       const t=reducedMotion.matches ? 1 : clamp((now-(this.lockAt ?? -400))/400,0,1);
       const ease=1-(1-t)**3;
       const spread=15+12*(1-ease);
@@ -1064,16 +1113,6 @@
         }
       }
       ctx.stroke();
-      ctx.globalAlpha=1;
-      if (!playing) return;
-      for (let i=0;i<2;i++) {
-        const wave=reducedMotion.matches ? .22+i*.45 : (this.pulseTime/1740+i/2)%1;
-        ctx.strokeStyle=color;
-        ctx.globalAlpha=.48*(1-wave)**1.45;
-        ctx.lineWidth=.85;
-        circle(ctx,x,y,5+wave*(19+6*this.audioEnergy));
-        ctx.stroke();
-      }
       ctx.globalAlpha=1;
     }
 
@@ -1101,27 +1140,21 @@
       }
     }
 
-    drawNightLights(ctx,magnet) {
+    drawNightLights(ctx) {
       ctx.save();
       circle(ctx,this.cx,this.cy,this.radius);
       ctx.clip();
       ctx.globalCompositeOperation='lighter';
       for (const light of this.visibleLights) {
         const {x,y,size,bloom,alpha,metro}=light;
-        const nearby=magnet ? 1-this.limitDistance(x-magnet[0],y-magnet[1],65) : 0;
-        const boost=nearby*this.hoverAmount;
         if (metro) {
-          ctx.globalAlpha=Math.min(1,alpha*(.60+boost*.31));
+          ctx.globalAlpha=alpha*.60;
           ctx.drawImage(this.cityBloom,x-bloom/2,y-bloom/2,bloom,bloom);
         }
-        ctx.globalAlpha=Math.min(1,alpha*(.84+boost*.25));
+        ctx.globalAlpha=alpha*.84;
         ctx.drawImage(this.cityCore,x-size/2,y-size/2,size,size);
       }
       ctx.restore();
-    }
-
-    limitDistance(x,y,radius) {
-      return Math.min(1,(x*x+y*y)/(radius*radius));
     }
 
     drawSignals(now,delta) {
@@ -1133,13 +1166,22 @@
       const before=this.hoverAmount || 0;
       const hovered=interest ? 1 : 0;
       this.hoverAmount=reducedMotion.matches ? hovered : before+(hovered-before)*(1-Math.exp(-delta/85));
-      const magnet=this.hoverPoint && this.hoverAmount>.02 ? this.project(this.hoverPoint) : null;
-      if (!tactical) this.drawNightLights(ctx,magnet?.[2]>0 ? magnet : null);
-      if (mode!=='orbital') this.drawTelemetry(ctx);
+      if (tactical) {
+        const {cx,cy,radius}=this;
+        const matte=ctx.createRadialGradient(cx,cy,radius*.08,cx,cy,radius);
+        matte.addColorStop(0,colors['radar-base']);
+        matte.addColorStop(1,colors['radar-base']+'82');
+        ctx.fillStyle=matte;
+        circle(ctx,cx,cy,radius);
+        ctx.fill();
+      }
+      if (tactical || !zen && mode==='hybrid') this.drawTelemetry(ctx);
       const active=activeStation();
       const focused=pinned?.point ? pinned : active?.point ? active : ui.selected;
       const signal=tactical ? colors.radar : colors.signal;
-      if (active?.point) {
+      const broadcasting=active?.point && (ui.output!=='browser' ||
+        !audio.paused && audio.readyState>=HTMLMediaElement.HAVE_CURRENT_DATA);
+      if (broadcasting && !zen) {
         const id=active.urls.find(url => url===ui.device.url) || active.urls[0] || active.name;
         if (this.activeKey!==id) {
           this.arcOrigin=this.lastActivePoint;
@@ -1164,7 +1206,7 @@
         ctx.globalCompositeOperation='lighter';
         ctx.drawImage(this.beaconGlow[0],x-halo,y-halo,2*halo,2*halo);
         ctx.globalCompositeOperation='source-over';
-        const size=hub ? 2 : 1.35;
+        const size=hub ? (tactical ? 2 : 1.65) : 1.35;
         ctx.fillStyle=color;
         if (tactical) {
           ctx.save();
@@ -1177,7 +1219,7 @@
           ctx.fill();
         }
         if (hub || growth>.04) {
-          ctx.strokeStyle=color+(growth>.12 ? 'bf' : '6c');
+          ctx.strokeStyle=color+(growth>.12 ? 'bf' : tactical ? '6c' : '38');
           ctx.lineWidth=.8;
           circle(ctx,x,y,5.5+growth*3);
           ctx.stroke();
@@ -1190,13 +1232,13 @@
           ctx.stroke();
         }
       }
-      if (focused?.point) {
+      if (focused?.point && !zen) {
         const [x,y,z]=this.project(focused.point);
         if (z>0 && x>=0 && x<=width && y>=0 && y<=height) {
           if (!zen && !this.hits.some(entry => entry.station.id && entry.station.id===focused.id)) {
             this.hits.push({x,y,station:focused});
           }
-          const playing=Boolean(active?.point && dot(active.point,focused.point)>.999995);
+          const playing=Boolean(broadcasting && dot(active.point,focused.point)>.999995);
           const aura=12+(playing ? 8*this.audioEnergy : 0);
           ctx.drawImage(this.beaconGlow[1],x-aura,y-aura,2*aura,2*aura);
           ctx.fillStyle='#f6fff8';
@@ -1208,7 +1250,7 @@
       if (pinned && !beaconCard.hidden) {
         const hit=this.hits.find(entry => entry.station===pinned || entry.station.id && entry.station.id===pinned.id);
         if (hit) placeBeacon(hit);
-        else closeBeacon();
+        else if (!this.flight) closeBeacon();
       }
     }
 
@@ -1348,7 +1390,7 @@
   function activeStation() {
     if (ui.output==='browser' && ui.preview) return ui.preview;
     if (ui.output!=='adv' || !ui.online || !ui.device.playing) return null;
-    if (ui.selected?.urls.includes(ui.device.url)) return ui.selected;
+    if (ui.selected?.point && ui.selected.urls.includes(ui.device.url)) return ui.selected;
     return deviceStation || globe.beacons.find(station => station.urls.includes(ui.device.url));
   }
 
@@ -1437,9 +1479,31 @@
     report(`Sent to ADV · ${station.name}`);
   }
 
+  function selectStation(station) {
+    ui.selected=station;
+    if (ui.following) return;
+    if (station.point) {
+      globe.flyToCity(station.lon,station.lat);
+    } else if (station.slot && (station.id || station.name)) {
+      const inputAt=globe.lastInput;
+      // ADV presets store stream metadata. Recover the position from the catalog.
+      const lookup=station.id
+        ? '/api/remote/stations?'+new URLSearchParams({id:station.id})
+        : '/api/remote/search?'+new URLSearchParams({q:station.name});
+      api(lookup).then(({stations}) => {
+        const match=stations.find(entry => station.id===entry.id ||
+          entry.urls.some(url => station.urls.includes(url)));
+        if (!match) return;
+        const {point,lon,lat}=normalize(match);
+        if (!point) return;
+        Object.assign(station,{point,lon,lat});
+        if (ui.selected===station && !ui.following && globe.lastInput===inputAt) globe.flyToCity(lon,lat);
+      }).catch(() => {});
+    }
+  }
+
   async function playStation(station,output=ui.output) {
-    ui.selected = station;
-    if (station.point && !ui.following) globe.flyTo(station.lon,station.lat);
+    selectStation(station);
     if (output==='browser') await playPreview(station);
     else await sendToADV(station,{slot:station.slot});
   }
@@ -1454,7 +1518,7 @@
     const controls = element('div',null,'mini-actions');
     controls.append(
       button('Preview',() => playStation(station,'browser')),
-      button('Send to ADV',() => sendToADV(station)),
+      button('Send to ADV',() => { selectStation(station); return sendToADV(station); }),
       button('+ Slot',() => chooseSlot(station),'Save to a memory slot'),
     );
     if (!station.urls.length) [...controls.children].forEach(node => { node.disabled=true; });
@@ -1612,7 +1676,7 @@
     if (!hit || pinned===hit.station) { closeBeacon(); return; }
     clearTimeout(hoverTimer);
     pinned=hit.station;
-    if (pinned.point && !ui.following) globe.flyTo(pinned.lon,pinned.lat);
+    if (pinned.point && !ui.following) globe.flyToCity(pinned.lon,pinned.lat);
     action(showBeacon)(hit);
   }
 
@@ -1885,7 +1949,7 @@
         (ui.device.url!==randomRequest.url || !randomRequest.playing)) {
       randomRequest=null;
       const {lon,lat}=deviceStation || ui.device;
-      if (!ui.following && [lon,lat].every(Number.isFinite)) globe.flyTo(lon,lat);
+      if (!ui.following && [lon,lat].every(Number.isFinite)) globe.flyToCity(lon,lat);
     }
     if (ui.online) { applyTheme(ui.device.theme); syncCamera(); }
     renderDevice();
@@ -1963,17 +2027,18 @@
 
   const styleButtons=document.querySelectorAll('[data-globe-style]');
   const zenPanels=[...workspace.querySelectorAll('.masthead,.readout,.map-strip,.panels')];
-  const stylePreference='roamer.globeStyle';
+  const stylePreference='roamer.globeStyleV2';
 
   function setGlobeStyle(mode,persist=true) {
-    globe.mode=modes.includes(mode) ? mode : 'hybrid';
+    globe.mode=modes.includes(mode) ? mode : 'orbital';
     workspace.dataset.style=globe.mode;
     styleButtons.forEach(button => button.setAttribute('aria-pressed',
       String(button.dataset.globeStyle===globe.mode)));
     if (persist) {
       try { localStorage.setItem(stylePreference,globe.mode); } catch {}
     }
-    if (globe.earth) globe.drawSpace(globe.sceneCtx);
+    if (globe.earth) globe.earth.canvas.hidden=globe.mode==='radar';
+    globe.drawSpace(globe.sceneCtx);
     globe.invalidate=true;
   }
 
@@ -1995,7 +2060,7 @@
       globe.flyTo(target.lon,target.lat,globe.beforeZenLevel,{lock:false});
     }
     requestAnimationFrame(() => {
-      if (globe.zen===show) (show ? $('zen-exit') : $('zen')).focus({preventScroll:true});
+      if (globe.zen===show) (show ? globe.canvas : $('zen')).focus({preventScroll:true});
     });
   }
 
@@ -2147,7 +2212,7 @@
     if (!$('directory-relay').hidden && $('drawer').open) renderHealth(await api('/api/relay/health'));
   }),3500);
   action(async () => globe.setLand(await api('/api/geo/land')))();
-  action(async () => globe.setLights(await api('/api/geo/lights')))();
+  if (!globe.earth) action(async () => globe.setLights(await api('/api/geo/lights')))();
   action(requestSearch)();
 })().catch(error => {
   const notice=document.getElementById('notice');

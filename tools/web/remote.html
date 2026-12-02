@@ -9,16 +9,18 @@
   <script defer src="/remote/remote.js"></script>
 </head>
 <body>
-  <main class="workspace">
+  <main class="workspace" data-style="orbital">
+    <canvas id="globe-background" class="globe-surface" aria-hidden="true"></canvas>
+    <canvas id="globe-earth" class="globe-surface" aria-hidden="true"></canvas>
     <canvas id="globe" tabindex="0" aria-label="Interactive radio globe. Use arrow keys to orbit and plus or minus to zoom."></canvas>
 
     <header class="masthead">
       <a class="wordmark" href="/remote"><span class="orbit-mark" aria-hidden="true"></span><span>PIXEL<span class="brand-light">ROAMER</span><small>ORBITAL RADIO</small></span></a>
       <div class="mast-actions">
         <div class="globe-styles" role="group" aria-label="Globe style" title="Cycle globe style (V)">
-          <button type="button" data-globe-style="orbital" aria-pressed="false">Orbital</button>
+          <button type="button" data-globe-style="orbital" aria-pressed="true">Orbital</button>
           <button type="button" data-globe-style="radar" aria-pressed="false">Radar</button>
-          <button type="button" data-globe-style="hybrid" aria-pressed="true">Hybrid</button>
+          <button type="button" data-globe-style="hybrid" aria-pressed="false">Hybrid</button>
         </div>
         <button id="zen" class="switch" type="button" aria-pressed="false" title="Enter Zen (F)"><span aria-hidden="true">⛶</span> Zen</button>
         <span class="connection"><i id="feed-led"></i><span id="feed-status">CONNECTING</span></span>
@@ -138,9 +140,9 @@
       <button id="zen-play" type="button" aria-label="Play">▶</button>
       <button id="zen-random" type="button" title="Random teleport (X)" aria-label="Random teleport">⤨</button>
       <div class="globe-styles" role="group" aria-label="Globe style" title="Cycle globe style (V)">
-        <button type="button" data-globe-style="orbital" aria-pressed="false">Orbital</button>
+        <button type="button" data-globe-style="orbital" aria-pressed="true">Orbital</button>
         <button type="button" data-globe-style="radar" aria-pressed="false">Radar</button>
-        <button type="button" data-globe-style="hybrid" aria-pressed="true">Hybrid</button>
+        <button type="button" data-globe-style="hybrid" aria-pressed="false">Hybrid</button>
       </div>
       <button id="zen-exit" type="button" aria-label="Exit Zen (Escape)">Exit <kbd>Esc</kbd></button>
     </div>

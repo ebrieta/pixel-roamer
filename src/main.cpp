@@ -1562,8 +1562,10 @@ void loop() {
             activeExploreGen=0;
             globeState.scanning=false;
             if(!pendingPublicExplore&&pendingExplorePage==catalog::DirectoryPage::First)relayExploreBackoffUntil=now+15000u;
-            // Automatic fallback to local 108-station nearby presets so globe stays populated!
-            if(pendingExplorePage==catalog::DirectoryPage::First&&
+            // Only fall back to local presets when we don't already have live relay beacons
+            // on screen — never wipe out a populated region after a zoom/pan hiccup!
+            const bool keepLive=catalogView==CatalogView::Directory&&exploredSource==ExploreSource::Relay&&catalog::count()>0;
+            if(!keepLive&&pendingExplorePage==catalog::DirectoryPage::First&&
                catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude())){
                 catalogView=CatalogView::Directory;
                 globeState.exploreMode=true;
@@ -1575,7 +1577,7 @@ void loop() {
                 if(pendingExploreToast)setNotice("LOCAL PRESETS",1800);
             } else {
                 globeNeedsPush=true;dirty=true;
-                if(pendingExploreToast)setNotice(pendingPublicExplore?"DIR UNAVAILABLE":"NO MORE PAGES");
+                if(pendingExploreToast)setNotice(pendingPublicExplore?"DIR UNAVAILABLE":keepLive?"NO NEW STATIONS":"NO MORE PAGES");
             }
         }
     }

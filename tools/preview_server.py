@@ -1168,6 +1168,10 @@ REMOTE_FILES.update({
     '/remote': (catalog.ROOT/'tools/web/remote.html', 'text/html'),
     '/remote/remote.css': (catalog.ROOT/'tools/web/remote.css', 'text/css'),
     '/remote/remote.js': (catalog.ROOT/'tools/web/remote.js', 'text/javascript'),
+    '/remote/textures/earth_day.jpg': (catalog.ROOT/'tools/web/textures/earth_day.jpg', 'image/jpeg'),
+    '/remote/textures/earth_night.jpg': (catalog.ROOT/'tools/web/textures/earth_night.jpg', 'image/jpeg'),
+    '/remote/textures/earth_clouds.png': (catalog.ROOT/'tools/web/textures/earth_clouds.png', 'image/png'),
+    '/remote/textures/earth_spec.jpg': (catalog.ROOT/'tools/web/textures/earth_spec.jpg', 'image/jpeg'),
     '/remote/legacy': (catalog.ROOT/'tools/remote/index.html', 'text/html'),
     '/remote/legacy.css': (catalog.ROOT/'tools/remote/remote.css', 'text/css'),
     '/remote/land.json': (catalog.ROOT/'assets/ne_110m_land.geojson', 'application/json'),
@@ -1347,7 +1351,10 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             body=file.read_bytes()
             if path=='/remote/legacy':
                 body=body.replace(b'/remote/remote.css',b'/remote/legacy.css')
-            self.send_body(body,mime+'; charset=utf-8')
+            if mime.startswith('image/'):
+                self.send_body(body,mime,cache='public, max-age=86400')
+            else:
+                self.send_body(body,mime+'; charset=utf-8')
         def send_events(self):
             subscriber=EventSubscriber()
             with events.changed:events.subscribers.add(subscriber)

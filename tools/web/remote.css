@@ -41,6 +41,7 @@ button[aria-pressed="true"], button[aria-selected="true"] { color:var(--accent);
 a { color:inherit; }
 small { color:var(--muted); }
 .workspace { position:relative; isolation:isolate; height:100dvh; min-height:320px; overflow:hidden; }
+.workspace:is([data-style="orbital"],[data-style="hybrid"]) { background:#000; }
 .globe-surface, #globe { position:absolute; inset:0; width:100%; height:100%; }
 .globe-surface { pointer-events:none; }
 #globe { touch-action:none; cursor:grab; }
@@ -226,7 +227,12 @@ dialog::backdrop { background:#0008; }
 }
 [data-zen="true"] .drawer { translate:-22px 0; }
 [data-zen="true"] .twin { translate:22px 0; }
-[data-zen="true"] .zen-controls { translate:0; opacity:1; pointer-events:auto; }
+[data-zen="true"] .zen-controls { translate:0; pointer-events:auto; }
+[data-zen="true"] .zen-controls:is(:hover,:focus-within) { opacity:1; }
+[data-zen="true"] #globe:focus-visible { outline:none; }
+@media (hover:none) {
+  [data-zen="true"] .zen-controls { opacity:1; }
+}
 [data-zen="true"] .notice { bottom:94px; top:auto; }
 @media (max-width:800px) {
   .masthead { height:87px; align-items:flex-start; padding-top:8px; }

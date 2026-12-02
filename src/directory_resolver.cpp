@@ -97,7 +97,7 @@ extern unsigned activeCount;
 extern unsigned activeInView;
 namespace {
 struct StationText {
-    char id[37],name[32],country[16],label[28],genre[15],urls[2][208];
+    char id[37],name[32],country[16],label[28],genre[15],urls[2][168];
 };
 StationText activeText[catalog::MAX_ACTIVE];
 std::unique_ptr<char[]> favoriteRoutes[favorites::capacity][2];
@@ -428,7 +428,9 @@ int asyncReqZoom=1;
 DirectoryPage asyncReqPage=DirectoryPage::First;
 uint32_t asyncReqGen=0;
 
-StagedCatalog* asyncReadyCat=nullptr;
+// Static staging buffer avoids ~13 KiB contiguous heap allocation during playback
+// (when I2S DMA + lwIP keep largest free heap block around 8–11 KiB).
+StagedCatalog stagedCatalog{};
 uint32_t asyncReadyGen=0;
 bool asyncReadyOk=false;
 DirectoryRequest asyncReadyKind=DirectoryRequest::RelayRegion;
@@ -763,50 +765,48 @@ void exploreRelayWorker(void*) {
             off=baseOff+MAX_ACTIVE;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;
         }
 
-        StagedCatalog* staged=nullptr;
         bool ok=false;
         asyncActiveGen.store(gen,std::memory_order_relaxed);
         if(validPage&&(base[0]||country[0])){
-            staged=new (std::nothrow) StagedCatalog();
-            if(staged){
-                if(kind==DirectoryRequest::PublicRegion){
-                    ok=fetchPublicDirectory(country,offset,*staged,isAsyncExploreCancelled);
-                } else {
-                    size_t blen=strlen(base);
-                    while(blen&&base[blen-1]=='/')--blen;
-                    char url[384];
-                    if(kind==DirectoryRequest::Search)searchUrl(url,sizeof(url),base,int(blen),query,offset,MAX_ACTIVE);
-                    else if(kind==DirectoryRequest::Random)snprintf(url,sizeof(url),"%.*s/api/device/random",int(blen),base);
-                    else snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
-                                  int(blen),base,qLon,qLat,qZoom,off);
-                    ok=fetchCompactRelayToStaged(url,*staged,isAsyncExploreCancelled,kind==DirectoryRequest::Random);
-                    // Legacy relays ignore the search limit and return 12 rows per request.
-                    if(kind==DirectoryRequest::Search&&staged->rawCount&&staged->rawCount<MAX_ACTIVE&&
-                       offset+staged->rawCount<staged->total){
-                        searchUrl(url,sizeof(url),base,int(blen),query,offset+staged->rawCount,MAX_ACTIVE-staged->rawCount);
-                        ok=fetchCompactRelayToStaged(url,*staged,isAsyncExploreCancelled)||ok;
-                    }
-                    staged->reqLon=qLon;staged->reqLat=qLat;staged->reqZoom=qZoom;staged->reqOffset=off;
+            stagedCatalog={};
+            if(kind==DirectoryRequest::PublicRegion){
+                ok=fetchPublicDirectory(country,offset,stagedCatalog,isAsyncExploreCancelled);
+            } else {
+                size_t blen=strlen(base);
+                while(blen&&base[blen-1]=='/')--blen;
+                char url[384];
+                if(kind==DirectoryRequest::Search)searchUrl(url,sizeof(url),base,int(blen),query,offset,MAX_ACTIVE);
+                else if(kind==DirectoryRequest::Random)snprintf(url,sizeof(url),"%.*s/api/device/random",int(blen),base);
+                else snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
+                              int(blen),base,qLon,qLat,qZoom,off);
+                ok=fetchCompactRelayToStaged(url,stagedCatalog,isAsyncExploreCancelled,kind==DirectoryRequest::Random);
+                // If paging past the last page of a region, wrap cleanly back to page 1.
+                if(!ok&&kind==DirectoryRequest::RelayRegion&&page==DirectoryPage::Next&&off>0&&!isAsyncExploreCancelled()){
+                    off=0;
+                    stagedCatalog={};
+                    snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=0&limit=24",
+                             int(blen),base,qLon,qLat,qZoom);
+                    ok=fetchCompactRelayToStaged(url,stagedCatalog,isAsyncExploreCancelled,false);
                 }
+                // Legacy relays ignore the search limit and return 12 rows per request.
+                if(kind==DirectoryRequest::Search&&stagedCatalog.rawCount&&stagedCatalog.rawCount<MAX_ACTIVE&&
+                   offset+stagedCatalog.rawCount<stagedCatalog.total){
+                    searchUrl(url,sizeof(url),base,int(blen),query,offset+stagedCatalog.rawCount,MAX_ACTIVE-stagedCatalog.rawCount);
+                    ok=fetchCompactRelayToStaged(url,stagedCatalog,isAsyncExploreCancelled)||ok;
+                }
+                stagedCatalog.reqLon=qLon;stagedCatalog.reqLat=qLat;stagedCatalog.reqZoom=qZoom;stagedCatalog.reqOffset=off;
             }
         }
 
         if(xSemaphoreTake(asyncMutex,portMAX_DELAY)==pdTRUE){
-            if(asyncLatestGen.load(std::memory_order_relaxed)==gen){
-                if(asyncReadyCat){delete asyncReadyCat;asyncReadyCat=nullptr;}
-                if(ok&&staged){
-                    asyncReadyCat=staged;staged=nullptr;
-                    asyncReadyOk=true;
-                } else {
-                    asyncReadyOk=false;
-                }
+            if(asyncLatestGen.load(std::memory_order_relaxed)==gen&&!asyncReqPending){
+                asyncReadyOk=ok;
                 asyncReadyGen=gen;asyncReadyKind=kind;asyncReadyPage=page;
                 asyncReadyFlag.store(true,std::memory_order_release);
             }
             if(!asyncReqPending)asyncBusyFlag.store(false,std::memory_order_release);
             xSemaphoreGive(asyncMutex);
         }
-        if(staged)delete staged;
     }
 }
 
@@ -836,7 +836,6 @@ static uint32_t startDirectoryRequest(DirectoryRequest kind,const char* relayBas
     uint32_t gen=asyncLatestGen.fetch_add(1,std::memory_order_acq_rel)+1;
     if(gen==0)gen=asyncLatestGen.fetch_add(1,std::memory_order_acq_rel)+1;
     if(xSemaphoreTake(asyncMutex,pdMS_TO_TICKS(50))==pdTRUE){
-        if(asyncReadyCat){delete asyncReadyCat;asyncReadyCat=nullptr;}
         asyncReadyFlag.store(false,std::memory_order_release);
         strlcpy(asyncReqBase,relayBase?relayBase:"",sizeof(asyncReqBase));
         strlcpy(asyncReqQuery,query,sizeof(asyncReqQuery));
@@ -873,54 +872,49 @@ AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* t
                 asyncLatestGen.load(std::memory_order_relaxed)==expectedGeneration)
                ?AsyncExploreStatus::Pending:AsyncExploreStatus::Idle;
     }
-    StagedCatalog* cat=nullptr;
-    uint32_t gen=0;
-    bool ok=false;
-    DirectoryRequest kind=DirectoryRequest::RelayRegion;
-    DirectoryPage page=DirectoryPage::First;
+    AsyncExploreStatus result=AsyncExploreStatus::Pending;
     if(xSemaphoreTake(asyncMutex,0)==pdTRUE){
         if(asyncReadyFlag.load(std::memory_order_relaxed)){
-            cat=asyncReadyCat;asyncReadyCat=nullptr;
-            gen=asyncReadyGen;ok=asyncReadyOk;kind=asyncReadyKind;page=asyncReadyPage;
+            const uint32_t gen=asyncReadyGen;
+            const bool ok=asyncReadyOk;
+            const DirectoryRequest kind=asyncReadyKind;
+            const DirectoryPage page=asyncReadyPage;
             asyncReadyFlag.store(false,std::memory_order_release);
+            if(gen!=expectedGeneration){
+                result=AsyncExploreStatus::Idle;
+            } else if(!ok){
+                result=AsyncExploreStatus::Failed;
+            } else {
+                commitStagedCatalog(stagedCatalog);
+                if(kind==DirectoryRequest::RelayRegion){
+                    relayRegionLon=stagedCatalog.reqLon;relayRegionLat=stagedCatalog.reqLat;
+                    relayRegionZoom=stagedCatalog.reqZoom;relayRegionOffset=stagedCatalog.reqOffset;
+                } else if(kind==DirectoryRequest::PublicRegion){
+                    if(page==DirectoryPage::First||!lastCountry[0]){strcpy(lastCountry,stagedCatalog.country);priorCount=0;}
+                    else if(page==DirectoryPage::Previous&&priorCount)--priorCount;
+                    else {
+                        if(priorCount==sizeof(priorOffsets)/sizeof(*priorOffsets)){
+                            memmove(priorOffsets,priorOffsets+1,sizeof(priorOffsets)-sizeof(*priorOffsets));
+                            --priorCount;
+                        }
+                        priorOffsets[priorCount++]=currentOffset;
+                    }
+                    currentOffset=stagedCatalog.reqOffset;nextOffset=stagedCatalog.reqOffset+stagedCatalog.rawCount;
+                }
+                if(total)*total=stagedCatalog.total;
+                if(rows)*rows=stagedCatalog.rawCount;
+                result=AsyncExploreStatus::Applied;
+            }
         }
         xSemaphoreGive(asyncMutex);
-    } else return AsyncExploreStatus::Pending;
-    if(gen!=expectedGeneration){
-        if(cat)delete cat;
-        return AsyncExploreStatus::Idle;
     }
-    if(!ok||!cat){
-        if(cat)delete cat;
-        return AsyncExploreStatus::Failed;
-    }
-    commitStagedCatalog(*cat);
-    if(kind==DirectoryRequest::RelayRegion){
-        relayRegionLon=cat->reqLon;relayRegionLat=cat->reqLat;
-        relayRegionZoom=cat->reqZoom;relayRegionOffset=cat->reqOffset;
-    } else if(kind==DirectoryRequest::PublicRegion){
-        if(page==DirectoryPage::First||!lastCountry[0]){strcpy(lastCountry,cat->country);priorCount=0;}
-        else if(page==DirectoryPage::Previous&&priorCount)--priorCount;
-        else {
-            if(priorCount==sizeof(priorOffsets)/sizeof(*priorOffsets)){
-                memmove(priorOffsets,priorOffsets+1,sizeof(priorOffsets)-sizeof(*priorOffsets));
-                --priorCount;
-            }
-            priorOffsets[priorCount++]=currentOffset;
-        }
-        currentOffset=cat->reqOffset;nextOffset=cat->reqOffset+cat->rawCount;
-    }
-    if(total)*total=cat->total;
-    if(rows)*rows=cat->rawCount;
-    delete cat;
-    return AsyncExploreStatus::Applied;
+    return result;
 }
 
 void cancelExploreRelayAsync() {
     asyncLatestGen.fetch_add(1,std::memory_order_acq_rel);
     if(asyncMutex&&xSemaphoreTake(asyncMutex,pdMS_TO_TICKS(20))==pdTRUE){
         asyncReqPending=false;remoteExploreQueued=false;
-        if(asyncReadyCat){delete asyncReadyCat;asyncReadyCat=nullptr;}
         asyncReadyFlag.store(false,std::memory_order_release);
         xSemaphoreGive(asyncMutex);
     }
