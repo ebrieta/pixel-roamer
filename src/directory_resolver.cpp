@@ -653,9 +653,11 @@ void serviceRemote() {
     const auto st=radio::stats();
     const bool streaming=st.state==radio::State::Playing&&!st.localFile;
     // Give the stream time to build its buffer before opening background HTTP connections.
+    // Scale threshold to the active tier (40 KiB with SD ring, 75% of RAM capacity without SD).
+    const uint32_t minBuf=st.sdActive?40u*1024u:(st.bufferCapacity*3u/4u);
     if(st.state==radio::State::Connecting||st.state==radio::State::Prebuffer||
        st.state==radio::State::Rebuffer||st.state==radio::State::Retry||
-       (streaming&&st.buffered<40u*1024u))return;
+       (streaming&&st.buffered<minBuf))return;
     size_t len=strlen(remoteScratch.base);
     while(len&&remoteScratch.base[len-1]=='/')--len;
     const bool active=interacting||(commandSeen&&now-lastCommandAt<15000);
