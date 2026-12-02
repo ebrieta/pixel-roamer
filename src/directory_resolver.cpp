@@ -97,10 +97,11 @@ extern unsigned activeCount;
 extern unsigned activeInView;
 namespace {
 struct StationText {
-    char id[37],name[32],country[16],label[28],genre[15],urls[2][256];
+    char id[37],name[32],country[16],label[28],genre[15],urls[2][208];
 };
 StationText activeText[catalog::MAX_ACTIVE];
 std::unique_ptr<char[]> favoriteRoutes[favorites::capacity][2];
+StaticJsonDocument<1536> relayItemDoc;
 
 template<size_t N>
 void copyUtf8(char (&dest)[N],const char* source){
@@ -260,70 +261,102 @@ bool fetchPublicDirectory(const char* country,unsigned offset,StagedCatalog& out
     return false;
 }
 
+bool parseHeaderUint(const char* buf,const char* key,unsigned& outVal) {
+    const char* p=strstr(buf,key);
+    if(!p)return false;
+    p+=strlen(key);
+    while(*p==' '||*p==':'||*p=='\t')++p;
+    if(*p<'0'||*p>'9')return false;
+    outVal=static_cast<unsigned>(strtoul(p,nullptr,10));
+    return true;
+}
+
 bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::CancelCheck cancelled,bool random=false) {
     if(cancelled&&cancelled())return false;
     esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=1800;
     cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
     auto client=esp_http_client_init(&cfg);if(!client)return false;
-    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.24");
+    esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.26");
     unsigned n=out.count;
     if(!(cancelled&&cancelled())&&esp_http_client_open(client,0)==ESP_OK&&
        !(cancelled&&cancelled())&&esp_http_client_fetch_headers(client)>=0&&
        !(cancelled&&cancelled())&&esp_http_client_get_status_code(client)==200){
-        // The response can contain two full-length routes per station before filtering.
-        DynamicJsonDocument doc(random?3072:26624);
         radio::BoundedHttpStream stream(client,cancelled);
-        auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
-        if(!(cancelled&&cancelled())&&!err&&doc.is<JsonObject>()){
-            out.total=doc["total"]|0u;
-            out.inView=doc["inView"]|out.total;
-            auto add=[&](JsonVariant item){
-                if(n>=catalog::MAX_ACTIVE)return;
-                const char* id=item["id"]|"";
-                if(!favorites::validId(id))return;
-                unsigned br=item["br"]|128u;
-                if(br<32||br>320)br=128;
-                auto& text=out.text[n];
-                unsigned rc=0;
-                if(item["u"].is<JsonArray>()){
-                    for(auto u:item["u"].as<JsonArray>()){
-                        if(rc>=2)break;
-                        const char* route=u|"";
-                        if(!radio::validStreamUrl(route)||strlen(route)>=sizeof(text.urls[0]))continue;
-                        if(rc&&!strcmp(route,text.urls[0]))continue;
-                        strcpy(text.urls[rc],route);
-                        rc++;
-                    }
+        auto add=[&](JsonVariant item){
+            if(n>=catalog::MAX_ACTIVE||!item.is<JsonObject>())return;
+            const char* id=item["id"]|"";
+            if(!favorites::validId(id))return;
+            unsigned br=item["br"]|128u;
+            if(br<32||br>320)br=128;
+            auto& text=out.text[n];
+            unsigned rc=0;
+            if(item["u"].is<JsonArray>()){
+                for(auto u:item["u"].as<JsonArray>()){
+                    if(rc>=2)break;
+                    const char* route=u|"";
+                    if(!radio::validStreamUrl(route)||strlen(route)>=sizeof(text.urls[0]))continue;
+                    if(rc&&!strcmp(route,text.urls[0]))continue;
+                    strcpy(text.urls[rc],route);
+                    rc++;
                 }
-                if(!rc)return;
-                strcpy(text.id,id);
-                const char* name=item["n"]|"RADIO";
-                copyUtf8(text.name,name);
-                unsigned used=0;
-                for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
-                    if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
-                text.label[used]=0;
-                if(!used)strcpy(text.label,"RADIO");
-                const char* cc=item["cc"]|"??";
-                strcpy(text.country,strlen(cc)==2?cc:"??");
-                copyTag(text.genre,item["g"]|"RADIO");
-                out.bitrate[n]=br;
-                out.routeCount[n]=rc;
-                out.lon[n]=item["lo"]|0.f;
-                out.lat[n]=item["la"]|0.f;
-                out.hasGeo[n]=(item["geo"]|0)!=0&&favorites::validGeo(out.lon[n],out.lat[n]);
-                unsigned cl=item["c"]|1u;
-                if(cl>65535u)cl=65535u;
-                out.clusters[n]=static_cast<uint16_t>(cl?cl:1u);
-                n++;
-            };
-            if(random){
-                add(doc["station"]);
+            }
+            if(!rc)return;
+            strcpy(text.id,id);
+            const char* name=item["n"]|"RADIO";
+            copyUtf8(text.name,name);
+            unsigned used=0;
+            for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
+                if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
+            text.label[used]=0;
+            if(!used)strcpy(text.label,"RADIO");
+            const char* cc=item["cc"]|"??";
+            strcpy(text.country,strlen(cc)==2?cc:"??");
+            copyTag(text.genre,item["g"]|"RADIO");
+            out.bitrate[n]=br;
+            out.routeCount[n]=rc;
+            out.lon[n]=item["lo"]|0.f;
+            out.lat[n]=item["la"]|0.f;
+            out.hasGeo[n]=(item["geo"]|0)!=0&&favorites::validGeo(out.lon[n],out.lat[n]);
+            unsigned cl=item["c"]|1u;
+            if(cl>65535u)cl=65535u;
+            out.clusters[n]=static_cast<uint16_t>(cl?cl:1u);
+            n++;
+        };
+        if(random){
+            relayItemDoc.clear();
+            auto err=deserializeJson(relayItemDoc,stream,DeserializationOption::NestingLimit(6));
+            if(!(cancelled&&cancelled())&&!err&&relayItemDoc.is<JsonObject>()){
+                add(relayItemDoc["station"]);
                 out.total=out.inView=n;
-            } else {
-                const auto stations=doc["stations"].as<JsonArray>();
-                out.rawCount+=stations.size();
-                for(auto item:stations)add(item);
+            }
+        } else {
+            // Stream-parse one station JSON object at a time (0 bytes heap vs 26 KiB DOM!).
+            char header[192]={};
+            size_t hlen=0;
+            bool inArray=false;
+            while(!(cancelled&&cancelled())){
+                int ch=stream.read();
+                if(ch<0)break;
+                if(ch=='['){inArray=true;break;}
+                if(hlen+1<sizeof(header))header[hlen++]=static_cast<char>(ch);
+            }
+            header[hlen]=0;
+            unsigned parsedTotal=0,parsedInView=0;
+            if(parseHeaderUint(header,"\"total\"",parsedTotal))out.total=parsedTotal;
+            if(parseHeaderUint(header,"\"inView\"",parsedInView))out.inView=parsedInView;
+            else if(out.total)out.inView=out.total;
+            while(inArray&&!(cancelled&&cancelled())){
+                int ch=stream.peek();
+                while(ch==' '||ch=='\t'||ch=='\r'||ch=='\n'||ch==','){
+                    stream.read();
+                    ch=stream.peek();
+                }
+                if(ch<0||ch==']')break;
+                relayItemDoc.clear();
+                auto err=deserializeJson(relayItemDoc,stream,DeserializationOption::NestingLimit(5));
+                if(err)break;
+                out.rawCount++;
+                add(relayItemDoc.as<JsonVariant>());
             }
         }
     }
@@ -615,10 +648,14 @@ void serviceRemote() {
         lastPoll=now-3500;lastPost=now-3500;lastPresetPost=now-1500;
         sentRevision=0;pollFailed=false;presetsDirty=true;
     }
+    // Defer background remote HTTP while audio is acquiring or rebuffering so
+    // Core 0 lwIP/Wi-Fi gives the live stream 100% priority.
+    const auto audioState=radio::stats().state;
+    if(audioState==radio::State::Connecting||audioState==radio::State::Prebuffer||audioState==radio::State::Rebuffer)return;
     size_t len=strlen(remoteScratch.base);
     while(len&&remoteScratch.base[len-1]=='/')--len;
-    const bool active=interacting||(commandSeen&&now-lastCommandAt<30000);
-    const uint32_t pollInterval=pollFailed?8000:active?2000:3500;
+    const bool active=interacting||(commandSeen&&now-lastCommandAt<15000);
+    const uint32_t pollInterval=pollFailed?8000:active?2500:4500;
     if(!pending&&!remoteExploreQueued.load()&&now-lastPoll>=pollInterval){
         lastPoll=now;
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=%" PRIu64,

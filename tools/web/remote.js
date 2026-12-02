@@ -8,6 +8,7 @@
   const audio = $('audio');
   const portrait = matchMedia('(max-width:800px)');
   const reducedMotion = matchMedia('(prefers-reduced-motion:reduce)');
+  const lightLevels = 2048;
   const home = {lon:18, lat:29, level:0};
   const zoomScales = [1, 1.10, 1.31, 2.02, 3.60, 7.13, 14.1, 27];
   const mapScale = level => {
@@ -46,6 +47,31 @@
     ctx.arc(x,y,radius,0,2*Math.PI);
   }
 
+  function smoothstep(low,high,value) {
+    const t = clamp((value-low)/(high-low),0,1);
+    return t*t*(3-2*t);
+  }
+
+  function glowSprite(size,stops) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const center = size/2;
+    const gradient = ctx.createRadialGradient(center,center,0,center,center,center);
+    for (const [offset,color] of stops) gradient.addColorStop(offset,color);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0,0,size,size);
+    return canvas;
+  }
+
+  // Broad land tones are mapped to the globe so they stay in place as it rotates.
+  const landTones = [
+    [-42,74,17,'#c7eaff38'], [10,81,18,'#c7eaff26'],
+    [12,24,24,'#c6a8743b'], [47,26,16,'#c6a8742b'], [132,-23,21,'#c6a87430'],
+    [-116,42,17,'#a9b59824'], [-70,-24,12,'#a9b5982b'], [83,31,16,'#c2c7ac32'],
+    [-63,-7,21,'#0d26233a'], [24,-3,15,'#0d262335'],
+  ].map(([lon,lat,size,color]) => ({point:vector(lon,lat),size:size*radians,color}));
+
   function ringsFrom(land) {
     const rings = [];
     for (const {geometry} of land.features) {
@@ -73,21 +99,25 @@
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
       this.scene = document.createElement('canvas');
-      this.sceneCtx = this.scene.getContext('2d');
-      this.shadow = document.createElement('canvas');
-      this.shadowCtx = this.shadow.getContext('2d');
+      this.scene.className = 'globe-surface';
+      this.scene.setAttribute('aria-hidden','true');
+      canvas.before(this.scene);
+      this.sceneCtx = this.scene.getContext('2d',{alpha:false});
+      this.lighting = document.createElement('canvas');
+      this.lightingCtx = this.lighting.getContext('2d');
       this.camera = {...home};
       this.target = {...home};
       this.velocity = [0,0];
       this.pointers = new Map();
       this.land = [];
       this.lights = [];
+      this.visibleLights = [];
       this.beacons = [];
       this.hits = [];
       this.invalidate = true;
       let seed = 1327;
       const uniform = () => ((seed = (Math.imul(1664525, seed)+1013904223)>>>0)/4294967296);
-      this.stars = Array.from({length:265},() => [uniform(),uniform(),uniform(),uniform()]);
+      this.stars = Array.from({length:440},() => [uniform(),uniform(),uniform(),uniform(),uniform()]);
       this.attach();
       new ResizeObserver(() => this.resize()).observe(canvas);
       this.resize();
@@ -119,14 +149,47 @@
     }
 
     setLights({points,scale}) {
-      this.lights = points.map(([x,y,z,strength]) => ({point:[x/scale,y/scale,z/scale],strength}));
+      this.lights = points.map(([x,y,z,strength],i) => {
+        const seed = Math.imul(i+1,0x9e3779b1);
+        const hash = Math.imul(seed^(seed>>>16),0x85ebca6b)>>>0;
+        return {point:[x/scale,y/scale,z/scale],strength,
+          jitterX:(hash & 65535)/65535-.5,jitterY:(hash>>>16)/65535-.5};
+      });
+      this.invalidate = true;
     }
 
     setPalette() {
       const style = getComputedStyle(root);
       this.colors = Object.fromEntries(['space','ocean','water','land','coast','rim','light','accent','signal']
         .map(name => [name,style.getPropertyValue('--'+name).trim()]));
+      const {light,rim,water,accent,signal} = this.colors;
+      const rgb = color => color.slice(1).match(/../g).map(hex => parseInt(hex,16));
+      this.atmosphere = rgb(rim);
+      this.solarColors = this.makeSolarColors(rgb(water));
+      this.cityBloom = glowSprite(24,[[0,light+'76'],[.24,light+'3b'],[.56,light+'1c'],[1,light+'00']]);
+      this.cityCore = glowSprite(12,[[0,'#fff9e7'],[.25,light],[.54,light+'aa'],[1,light+'00']]);
+      this.beaconGlow = [accent,signal].map(color =>
+        glowSprite(24,[[0,color+'8a'],[.29,color+'53'],[.62,color+'18'],[1,color+'00']]));
       this.invalidate = true;
+    }
+
+    makeSolarColors([r,g,b]) {
+      const colors = new Float32Array((2*lightLevels+1)*5);
+      const nightR = r*.24+1, nightG = g*.24+2, nightB = b*.34+4;
+      for (let i=0;i<=2*lightLevels;i++) {
+        const light = i/lightLevels-1;
+        const diffuse = Math.max(0,light);
+        const darkness = .65*(1-smoothstep(-.14,.065,light))+.42*(1-diffuse);
+        const dusk = .19*smoothstep(-.08,.005,light)*(1-smoothstep(.005,.10,light));
+        const shadow = Math.min(.84,darkness)*(1-dusk);
+        const offset = i*5;
+        colors[offset] = nightR*shadow+245*dusk;
+        colors[offset+1] = nightG*shadow+135*dusk;
+        colors[offset+2] = nightB*shadow+77*dusk;
+        colors[offset+3] = shadow+dusk;
+        colors[offset+4] = .12+.65*smoothstep(-.24,.62,light);
+      }
+      return colors;
     }
 
     pan(x,y) {
@@ -259,6 +322,8 @@
         this.invalidate=false;
         this.radius = this.baseRadius*mapScale(this.camera.level);
         this.basis = viewBasis(this.camera.lon,this.camera.lat);
+        this.viewSun = this.basis.map(axis => dot(axis,this.sun));
+        this.projectLights();
         this.drawSurface();
         updateOrbit(this.camera);
       }
@@ -280,52 +345,57 @@
       const {width,height,cx,cy,radius,colors} = this;
       ctx.fillStyle = colors.space;
       ctx.fillRect(0,0,width,height);
-      const nebula = ctx.createRadialGradient(cx,cy,0,cx,cy,Math.max(width,height)*.58);
-      nebula.addColorStop(0,colors.water+'e8');
-      nebula.addColorStop(.65,colors.water+'38');
-      nebula.addColorStop(1,colors.space+'00');
-      ctx.fillStyle = nebula;
-      ctx.fillRect(0,0,width,height);
-      for (const [u,v,size,brightness] of this.stars) {
-        const x = ((u+1+this.camera.lon*.0003)%1)*width;
-        const y = ((v+1+this.camera.lat*.00026)%1)*height;
-        ctx.fillStyle = brightness>.8 ? colors.light : '#b8d5e6';
-        ctx.globalAlpha = .22 + .53*brightness;
-        ctx.fillRect(x,y,.5+1.05*size,.5+1.05*size);
+      for (const [u,v,size,brightness,tint] of this.stars) {
+        const x = ((u+1+this.camera.lon*.00022)%1)*width;
+        const y = ((v+1+this.camera.lat*.00019)%1)*height;
+        const diameter = .55+size**4*1.3;
+        ctx.fillStyle = tint>.83 ? '#ffe0b5' : tint<.43 ? '#9ebce9' : '#e2e9f4';
+        const alpha = .14+.67*brightness**2;
+        if (size>.94 && brightness>.8) {
+          ctx.globalAlpha = alpha*.16;
+          circle(ctx,x,y,2.5);
+          ctx.fill();
+        }
+        ctx.globalAlpha = alpha;
+        circle(ctx,x,y,diameter/2);
+        ctx.fill();
       }
       ctx.globalAlpha = 1;
-      const halo = ctx.createRadialGradient(cx,cy,radius*.91,cx,cy,radius*1.18);
-      halo.addColorStop(0,colors.rim+'00');
-      halo.addColorStop(.32,colors.rim+'49');
-      halo.addColorStop(.48,colors.rim+'17');
-      halo.addColorStop(1,colors.rim+'00');
-      ctx.fillStyle = halo;
-      circle(ctx,cx,cy,radius*1.18);
-      ctx.fill();
 
       ctx.save();
       circle(ctx,cx,cy,radius);
       ctx.clip();
-      const water = ctx.createRadialGradient(cx-radius*.22,cy-radius*.22,0,cx,cy,radius);
+      const water = ctx.createRadialGradient(cx,cy,0,cx,cy,radius);
       water.addColorStop(0,colors.ocean);
-      water.addColorStop(.72,colors.ocean);
+      water.addColorStop(.65,colors.ocean);
       water.addColorStop(1,colors.water);
       ctx.fillStyle = water;
       ctx.fillRect(0,0,width,height);
-      this.drawLand(ctx);
+      this.drawOceanReflection(ctx);
       this.drawGraticule(ctx);
-      this.drawTerminator(ctx);
-      const rim = ctx.createRadialGradient(cx,cy,radius*.78,cx,cy,radius);
-      rim.addColorStop(0,colors.rim+'00');
-      rim.addColorStop(.88,colors.rim+'22');
-      rim.addColorStop(1,colors.rim+'ae');
-      ctx.fillStyle = rim;
-      ctx.fillRect(0,0,width,height);
+      this.drawLand(ctx);
       ctx.restore();
-      ctx.strokeStyle = colors.rim+'9b';
-      ctx.lineWidth = 1;
-      circle(ctx,cx,cy,radius+.3);
-      ctx.stroke();
+
+      this.drawLighting(ctx);
+    }
+
+    drawOceanReflection(ctx) {
+      // The sea mirrors the sun where the normal bisects the sun and view directions.
+      const [sx,sy,sz] = this.viewSun;
+      const strength = smoothstep(-.84,.52,sz);
+      if (strength===0) return;
+      const {cx,cy,radius,colors} = this;
+      const scale = radius/Math.sqrt(2+2*sz);
+      const x = cx+sx*scale, y = cy-sy*scale;
+      const glint = ctx.createRadialGradient(x,y,0,x,y,radius*.47);
+      glint.addColorStop(0,'#e8e4c475');
+      glint.addColorStop(.22,colors.rim+'4e');
+      glint.addColorStop(.56,colors.rim+'20');
+      glint.addColorStop(1,colors.rim+'00');
+      ctx.globalAlpha = strength;
+      ctx.fillStyle = glint;
+      ctx.fillRect(0,0,this.width,this.height);
+      ctx.globalAlpha = 1;
     }
 
     // Follow the limb between each coast exit and re-entry. Only natural coastlines are stroked.
@@ -374,8 +444,26 @@
       }
       ctx.fillStyle = this.colors.land;
       ctx.fill(fill,'evenodd');
-      ctx.lineWidth = this.radius>this.baseRadius*2 ? 1.05 : .7;
-      ctx.strokeStyle = this.colors.coast+'c0';
+      if (this.land.length) {
+        ctx.save();
+        ctx.clip(fill,'evenodd');
+        for (const {point,size,color} of landTones) {
+          const [x,y,z] = this.project(point);
+          if (z<=0) continue;
+          const spread = radius*size;
+          const tone = ctx.createRadialGradient(x,y,0,x,y,spread);
+          tone.addColorStop(0,color);
+          tone.addColorStop(1,color.slice(0,7)+'00');
+          ctx.fillStyle = tone;
+          ctx.fillRect(x-spread,y-spread,2*spread,2*spread);
+        }
+        ctx.restore();
+      }
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = this.colors.water+'70';
+      ctx.stroke(coast);
+      ctx.lineWidth = this.radius>this.baseRadius*2 ? .88 : .62;
+      ctx.strokeStyle = this.colors.coast+'85';
       ctx.stroke(coast);
     }
 
@@ -391,94 +479,164 @@
           visible = z>.015;
         }
       };
-      ctx.strokeStyle = this.colors.coast+'45';
-      ctx.lineWidth = .56;
+      const {cx,cy,radius,colors} = this;
+      const fade = ctx.createRadialGradient(cx,cy,radius*.59,cx,cy,radius);
+      fade.addColorStop(0,colors.coast+'ff');
+      fade.addColorStop(1,colors.coast+'00');
+      ctx.strokeStyle = fade;
+      ctx.globalAlpha = .07;
+      ctx.lineWidth = .65;
       ctx.beginPath();
       for (let lat=-60;lat<=60;lat+=30) drawLine(lat,true);
       for (let lon=-180;lon<180;lon+=30) drawLine(lon,false);
       ctx.stroke();
+      ctx.globalAlpha = 1;
     }
 
-    drawTerminator(ctx) {
-      const {cx,cy,radius,width,height,shadow,shadowCtx} = this;
-      const left = Math.max(0,cx-radius), top = Math.max(0,cy-radius);
-      const w = Math.min(width,cx+radius)-left, h = Math.min(height,cy+radius)-top;
-      if (w<=0 || h<=0) return;
-      const factor = Math.max(2,Math.max(w,h)/246);
-      const sw = Math.max(1,Math.ceil(w/factor)), sh = Math.max(1,Math.ceil(h/factor));
-      if (sw!==shadow.width || sh!==shadow.height) {
-        shadow.width=sw; shadow.height=sh;
-        this.shadowImage=shadowCtx.createImageData(sw,sh);
+    drawLighting(ctx) {
+      const {cx,cy,radius,width,height,lighting,lightingCtx} = this;
+      const halo = clamp(radius*.11,12,54);
+      const extent = radius+halo;
+      const left = Math.max(0,cx-extent), top = Math.max(0,cy-extent);
+      const w = Math.min(width,cx+extent)-left, h = Math.min(height,cy+extent)-top;
+      const scale = Math.min(1,512/Math.min(radius*2,Math.max(w,h)));
+      const sw = Math.ceil(w*scale), sh = Math.ceil(h*scale);
+      if (!this.lightingImage || sw!==lighting.width || sh!==lighting.height) {
+        lighting.width=sw; lighting.height=sh;
+        this.lightingImage=lightingCtx.createImageData(sw,sh);
       }
-      const image = this.shadowImage || (this.shadowImage=shadowCtx.createImageData(sw,sh));
-      const pixels = image.data;
-      const [sx,sy,sz] = this.basis.map(axis => dot(axis,this.sun));
+      const image = this.lightingImage, pixels = image.data;
+      const [sx,sy,sz] = this.viewSun;
+      const [rimR,rimG,rimB] = this.atmosphere;
+      const solar = this.solarColors;
+      const stepX = w/sw/radius, startX = (left-cx)/radius+stepX/2;
+      const stepY = h/sh/radius, startY = (cy-top)/radius-stepY/2;
+      const haloScale = radius/halo;
+
       for (let row=0,i=0;row<sh;row++) {
-        const y = (cy-top-(row+.5)*h/sh)/radius;
+        const y = startY-row*stepY, yy = y*y, sunY = sy*y;
         for (let col=0;col<sw;col++,i+=4) {
-          const x = (left+(col+.5)*w/sw-cx)/radius;
-          const square = x*x+y*y;
-          const z = Math.sqrt(Math.max(0,1-square));
-          const daylight = sx*x+sy*y+sz*z;
-          const night = clamp((.09-daylight)/.29,0,1);
-          const twilight = Math.max(0,1-Math.abs(daylight+.008)/.064);
-          pixels[i]=3+twilight*31;
-          pixels[i+1]=9+twilight*22;
-          pixels[i+2]=20+twilight*14;
-          pixels[i+3]=square>1.025 ? 0 : 166*night+26*twilight;
+          const x = startX+col*stepX, square = x*x+yy;
+          const sunXY = sx*x+sunY;
+          if (square>1) {
+            const distance = Math.sqrt(square);
+            const falloff = Math.max(0,1-(distance-1)*haloScale);
+            const lit = smoothstep(-.29,.58,sunXY/distance);
+            const near = falloff*falloff;
+            const glow = falloff*.024+near*falloff*.14+near**4*.48;
+            pixels[i]=rimR; pixels[i+1]=rimG; pixels[i+2]=rimB;
+            pixels[i+3]=255*glow*(.12+.88*lit);
+            continue;
+          }
+
+          const z = Math.sqrt(1-square);
+          const index = 5*((lightLevels*(1+sunXY+sz*z)+.5)|0);
+          const fresnel = (1-z)*(1-z);
+          const scatter = fresnel*fresnel*solar[index+4], surface = 1-scatter;
+          const opacity = surface*solar[index+3]+scatter;
+          const inverse = 1/opacity;
+          pixels[i]=(surface*solar[index]+rimR*scatter)*inverse;
+          pixels[i+1]=(surface*solar[index+1]+rimG*scatter)*inverse;
+          pixels[i+2]=(surface*solar[index+2]+rimB*scatter)*inverse;
+          pixels[i+3]=255*opacity;
         }
       }
-      shadowCtx.putImageData(image,0,0);
-      ctx.drawImage(shadow,left,top,w,h);
+      lightingCtx.putImageData(image,0,0);
+      ctx.save();
+      circle(ctx,cx,cy,radius);
+      ctx.clip();
+      ctx.drawImage(lighting,left,top,w,h);
+      ctx.restore();
+
+      // The outer halo adds light to space and the stars beyond Earth's limb.
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(left,top,w,h);
+      ctx.moveTo(cx+radius,cy);
+      ctx.arc(cx,cy,radius,0,2*Math.PI);
+      ctx.clip('evenodd');
+      ctx.globalCompositeOperation = 'screen';
+      ctx.drawImage(lighting,left,top,w,h);
+      ctx.restore();
+    }
+
+    projectLights() {
+      const {width,height,radius,baseRadius} = this;
+      const magnification = 1+.26*smoothstep(1,4,radius/baseRadius);
+      // Break up the strict 1.5-degree source grid within each light's screen-space footprint.
+      const dither = Math.min(radius*.018,7);
+      this.visibleLights = [];
+      for (let i=0;i<this.lights.length;i++) {
+        const {point,strength,jitterX,jitterY} = this.lights[i];
+        const depth = dot(point,this.basis[2]);
+        if (depth<=0) continue;
+        const darkness = 1-smoothstep(-.24,.09,dot(point,this.sun));
+        if (darkness<=0) continue;
+        const x = this.cx+radius*dot(point,this.basis[0])+jitterX*dither*depth;
+        const y = this.cy-radius*dot(point,this.basis[1])+jitterY*dither*depth;
+        if (x<-10 || x>width+10 || y<-10 || y>height+10) continue;
+        const size = (1+strength*.8)*magnification;
+        const bloom = (5+strength*3.2)*magnification;
+        this.visibleLights.push({
+          x:x-size/2,y:y-size/2,size,bx:x-bloom/2,by:y-bloom/2,bloom,
+          metro:strength>=2,alpha:darkness*smoothstep(0,.2,depth),phase:i*2.39996,
+        });
+      }
+    }
+
+    drawNightLights(ctx,now) {
+      const motion = !reducedMotion.matches;
+      ctx.globalCompositeOperation = 'lighter';
+      for (const light of this.visibleLights) {
+        if (!light.metro) continue;
+        ctx.globalAlpha = light.alpha*.82;
+        ctx.drawImage(this.cityBloom,light.bx,light.by,light.bloom,light.bloom);
+      }
+      for (const light of this.visibleLights) {
+        ctx.globalAlpha = light.alpha*(motion ? .87+.13*Math.sin(now*.0015+light.phase) : .91);
+        ctx.drawImage(this.cityCore,light.x,light.y,light.size,light.size);
+      }
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
     }
 
     drawSignals(now) {
       const ctx = this.ctx;
       const {width,height,colors} = this;
-      ctx.drawImage(this.scene,0,0,width,height);
-      ctx.fillStyle = colors.light;
-      for (let i=0;i<this.lights.length;i++) {
-        const {point,strength} = this.lights[i];
-        const [x,y,z] = this.project(point);
-        const darkness = clamp((.15-dot(point,this.sun))/.36,0,1);
-        if (z<=0 || darkness<=0 || x<0 || x>width || y<0 || y>height) continue;
-        const shimmer = reducedMotion.matches ? .83 : .79+.17*Math.sin(now*.002+i*2.51);
-        ctx.globalAlpha = darkness*shimmer*(.29+strength*.20);
-        const size = .4+strength*.25;
-        ctx.fillRect(x-size*.5,y-size*.5,size,size);
-        if (strength===3) {
-          ctx.globalAlpha *= .27;
-          ctx.fillRect(x-1.3,y-1.3,2.6,2.6);
-        }
-      }
-      ctx.globalAlpha = 1;
+      ctx.clearRect(0,0,width,height);
+      this.drawNightLights(ctx,now);
       const active = activeStation();
       if (active?.point) this.drawArc(ctx,active.point,now);
       this.hits = [];
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = 'bold 8px ui-monospace, monospace';
       for (const station of this.beacons) {
         const [x,y,z] = this.project(station.point);
         if (z<=0 || x<0 || x>width || y<0 || y>height) continue;
         this.hits.push({x,y,station});
-        const selected = station.id===active?.id || station.id===pinned?.id;
+        const selected = !!station.id &&
+          (station.id===active?.id || station.id===ui.selected?.id || station.id===pinned?.id);
         const color = selected ? colors.signal : colors.accent;
-        const radius = station.count>1 ? 7.3 : 2.5;
-        ctx.fillStyle = color+'29';
-        circle(ctx,x,y,radius+3);
-        ctx.fill();
-        ctx.fillStyle = color;
-        if (station.count>1) {
-          ctx.strokeStyle=color+'bf';
-          ctx.lineWidth=.8;
-          circle(ctx,x,y,radius);
+        const hub = station.count>1;
+        const halo = selected ? 11 : hub ? 8 : 6;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.drawImage(this.beaconGlow[Number(selected)],x-halo,y-halo,2*halo,2*halo);
+        ctx.globalCompositeOperation = 'source-over';
+        if (hub || selected) {
+          ctx.strokeStyle=color+(selected ? 'af' : '76');
+          ctx.lineWidth=.9;
+          circle(ctx,x,y,6.5);
           ctx.stroke();
-          ctx.fillText(station.count>99 ? '99+' : station.count,x,y+.4);
-        } else {
-          circle(ctx,x,y,radius);
-          ctx.fill();
         }
+        if (selected) {
+          ctx.strokeStyle=color+'3b';
+          circle(ctx,x,y,10);
+          ctx.stroke();
+        }
+        ctx.fillStyle = color;
+        circle(ctx,x,y,selected ? 2 : hub ? 1.4 : 1.1);
+        ctx.fill();
+        ctx.fillStyle = selected ? '#eefff8' : '#ffecd0';
+        circle(ctx,x,y,selected ? 1.15 : .65);
+        ctx.fill();
       }
       if (pinned && !$('beacon-card').hidden) {
         const hit = this.hits.find(entry => entry.station.id===pinned.id);
@@ -488,38 +646,83 @@
     }
 
     drawArc(ctx,point,now) {
-      let start = this.basis[2];
-      if (dot(start,point)>.998) start = vector(this.camera.lon-15/mapScale(this.camera.level),this.camera.lat);
-      ctx.strokeStyle = this.colors.signal+'c5';
-      ctx.lineWidth = 1.5;
-      ctx.shadowColor = this.colors.signal;
-      ctx.shadowBlur = 8;
+      const {cx,cy,radius,basis,colors} = this;
+      const scale = mapScale(this.camera.level);
+      const east = dot(point,basis[0])*scale, north = dot(point,basis[1])*scale;
+      const eastOffset = Math.abs(east)>.25 ? -.14*Math.sign(east) : -.51;
+      const northOffset = north<-.25 ? .58 : -.58;
+      const origin = basis[2].map((value,i) => value+
+        (eastOffset*basis[0][i]+northOffset*basis[1][i])/scale);
+      const length = Math.hypot(...origin);
+      const start = origin.map(axis => axis/length);
+      const altitude = .16+.08*(1-clamp(dot(start,point),0,1));
+      const orbitAt = t => {
+        const height = 1+Math.sin(Math.PI*t)*altitude;
+        const ground = slerp(start,point,t);
+        const east = height*dot(ground,basis[0]), north = height*dot(ground,basis[1]);
+        return {
+          x:cx+radius*east, y:cy-radius*north,
+          visible:dot(ground,basis[2])>=0 || east*east+north*north>1,
+        };
+      };
+      const from = orbitAt(0), to = orbitAt(1);
+      const gradient = ctx.createLinearGradient(from.x,from.y,to.x,to.y);
+      gradient.addColorStop(0,colors.signal+'18');
+      gradient.addColorStop(.4,colors.signal+'b0');
+      gradient.addColorStop(.77,'#eefff8');
+      gradient.addColorStop(1,colors.signal);
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.globalCompositeOperation = 'lighter';
       ctx.beginPath();
       let visible = false;
-      for (let i=0;i<=36;i++) {
-        const [x,y,z] = this.project(slerp(start,point,i/36));
-        if (z>0) {
-          if (visible) ctx.lineTo(x,y);
-          else ctx.moveTo(x,y);
+      for (let i=0;i<=52;i++) {
+        const p = orbitAt(i/52);
+        if (p.visible) {
+          if (visible) ctx.lineTo(p.x,p.y);
+          else ctx.moveTo(p.x,p.y);
         }
-        visible = z>0;
+        visible = p.visible;
       }
+      ctx.strokeStyle = colors.signal+'24';
+      ctx.lineWidth = 5.2;
       ctx.stroke();
-      ctx.shadowBlur = 0;
-      const [x,y,z] = this.project(point);
-      if (z<=0) return;
-      ctx.fillStyle=this.colors.signal;
-      circle(ctx,x,y,3);
-      ctx.fill();
-      for (let i=0;i<3;i++) {
-        const wave = reducedMotion.matches ? .25+i*.21 : (now/1700+i/3)%1;
-        ctx.strokeStyle=this.colors.signal;
-        ctx.globalAlpha=.85*(1-wave);
-        ctx.lineWidth=1;
-        circle(ctx,x,y,5+wave*22);
-        ctx.stroke();
+      ctx.strokeStyle = gradient;
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+
+      const motion = !reducedMotion.matches;
+      if (motion) {
+        const progress = (now/1540)%1;
+        for (let i=6;i>=0;i--) {
+          const t = progress-i*.013;
+          if (t<0) continue;
+          const p = orbitAt(t);
+          if (!p.visible) continue;
+          ctx.globalAlpha = (1-i/7)*Math.min(1,(1-progress)*22);
+          ctx.drawImage(this.beaconGlow[1],p.x-7,p.y-7,14,14);
+          ctx.fillStyle = '#effff9';
+          circle(ctx,p.x,p.y,1.85-i*.16);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
       }
-      ctx.globalAlpha=1;
+      if (dot(point,basis[2])>=0) {
+        ctx.drawImage(this.beaconGlow[1],to.x-11,to.y-11,22,22);
+        ctx.fillStyle = '#effff9';
+        circle(ctx,to.x,to.y,2.2);
+        ctx.fill();
+        for (let i=0;i<3;i++) {
+          const wave = motion ? (now/1750+i/3)%1 : .18+i*.24;
+          ctx.strokeStyle = colors.signal;
+          ctx.globalAlpha = .58*(1-wave)**1.35;
+          ctx.lineWidth = .9;
+          circle(ctx,to.x,to.y,5+wave*23);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
   }
 
@@ -800,10 +1003,18 @@
     return `${clock(now+station.lon*240000)} SOLAR · ${light.toUpperCase()}`;
   }
 
+  function renderBeacon(station) {
+    $('beacon-time').textContent=beaconTime(station);
+    const card = stationCard(station,{focus:true});
+    if (station.count>1) {
+      card.lastElementChild.before(element('small',station.count.toLocaleString()+' stations in this hotspot','beacon-count'));
+    }
+    $('beacon-station').replaceChildren(card);
+  }
+
   async function showBeacon(hit) {
     const station=hit.station;
-    $('beacon-time').textContent=beaconTime(station);
-    $('beacon-station').replaceChildren(stationCard(station,{focus:true}));
+    renderBeacon(station);
     beaconCard.hidden=false;
     placeBeacon(hit);
     if (!station.id || station.detailsLoaded) return;
@@ -813,8 +1024,7 @@
     if (!full) return;
     Object.assign(station,normalize(full),{count:station.count});
     if (!$('beacon-card').hidden && (hover===station || pinned===station)) {
-      $('beacon-time').textContent=beaconTime(station);
-      $('beacon-station').replaceChildren(stationCard(station,{focus:true}));
+      renderBeacon(station);
     }
   }
 

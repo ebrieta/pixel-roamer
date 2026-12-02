@@ -46,7 +46,7 @@ A pocket 3D globe internet radio for **M5Stack Cardputer ADV** (ESP32-S3, no PSR
 
 ## Build & Test
 
-Packaged ESP32-S3 image (`v0.26`): **RAM** `203,112 / 327,680 B` (`62.0%`) · **Flash** `1,450,013 / 3,342,336 B` (`43.4%`).
+Packaged ESP32-S3 image (`v0.26`): **RAM** `202,400 / 327,680 B` (`61.8%`) · **Flash** `1,450,273 / 3,342,336 B` (`43.4%`).
 
 ```sh
 # Host regression suite

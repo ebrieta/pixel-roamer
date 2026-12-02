@@ -791,7 +791,7 @@ void serviceRemote(uint32_t now) {
     snapshot.underruns=stats.underruns;snapshot.reconnects=stats.reconnects;
     snapshot.sd=stats.sdActive;
     snapshot.bufPct=ui::bufferPercent(stats);
-    const bool refreshMetrics=now-lastMetricsAt>=(audioRequested?2000u:30000u);
+    const bool refreshMetrics=now-lastMetricsAt>=(audioRequested?12000u:30000u);
     if(!posted||refreshMetrics||cameraChanged||snapshot.view!=last.view||snapshot.sd!=last.sd||
        memcmp(snapshot.presets,last.presets,sizeof(snapshot.presets))||
        strcmp(snapshot.station,last.station)||strcmp(snapshot.url,last.url)||
@@ -952,13 +952,17 @@ static void present() {
 
     // View::Globe — 100% off-screen composed into 4-bit M5Canvas, then atomically blitted!
     roamer_render();
-    // Pulse broadcast ring gently on the playing beacon when on-screen
+    // Pulse broadcast ring gently at 2 Hz on the playing beacon; marquee & EQ ticks
+    // only repaint the clipped right HUD panel (avoids 13 Hz full-globe redraws!).
     bool playingBeaconVisible=false;
     for(unsigned i=0;i<globeState.count;++i)
         if(globeState.beacons[i].visible&&globeState.beacons[i].isPlaying){playingBeaconVisible=true;break;}
     static int64_t lastSolarMinute=-1;
+    static uint32_t lastBeaconPulse=0;
     const int64_t solarMinute=hud.utcEpoch>=1700000000?hud.utcEpoch/60:-1;
-    const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0||playingBeaconVisible||solarMinute!=lastSolarMinute;
+    const bool pulseGlobe=playingBeaconVisible&&(now-lastBeaconPulse>=500);
+    const bool redrawGlobe=globeNeedsPush||roamer_dirty_x()==0||pulseGlobe||solarMinute!=lastSolarMinute;
+    if(redrawGlobe)lastBeaconPulse=now;
     lastSolarMinute=solarMinute;
     if(redrawGlobe){
         ui::composeGlobe(screenBuf,globeState,hud,currentTheme);
