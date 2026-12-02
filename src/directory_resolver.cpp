@@ -4,6 +4,8 @@
 #include <esp_http_client.h>
 #include <atomic>
 #include <new>
+#include <memory>
+#include "preset_slots.h"
 #include "http_client_read.h"
 #include "station_catalog.h"
 #include "audio_service.h"
@@ -89,15 +91,24 @@ bool resolveStation(const char* uuid,SourceRoutes& routes,unsigned& bitrate,netw
 }
 
 namespace catalog {
-extern Station activeStations[favorites::capacity];
-extern uint16_t activeClusters[favorites::capacity];
+extern Station activeStations[catalog::MAX_ACTIVE];
+extern uint16_t activeClusters[catalog::MAX_ACTIVE];
 extern unsigned activeCount;
 extern unsigned activeInView;
 namespace {
 struct StationText {
-    char id[37],name[64],country[16],label[28],genre[15],urls[2][384];
+    char id[37],name[32],country[16],label[28],genre[15],urls[2][256];
 };
-StationText activeText[favorites::capacity];
+StationText activeText[catalog::MAX_ACTIVE];
+std::unique_ptr<char[]> favoriteRoutes[favorites::capacity][2];
+
+template<size_t N>
+void copyUtf8(char (&dest)[N],const char* source){
+    size_t length=strnlen(source,N-1);
+    while(length&&(static_cast<unsigned char>(source[length])&0xc0)==0x80)--length;
+    memcpy(dest,source,length);
+    dest[length]=0;
+}
 char lastCountry[3]="";
 unsigned currentOffset=0,nextOffset=0,priorCount=0,priorOffsets[8];
 
@@ -126,21 +137,36 @@ void copyTag(char (&dest)[15],const char* tags){
 
 
 }
-void useSeeds(){activeCount=0;activeInView=0;lastCountry[0]=0;priorCount=0;}
+void clearFavoriteRoutes(){
+    for(auto& row:favoriteRoutes)for(auto& route:row)route.reset();
+}
+void useSeeds(){activeCount=0;activeInView=0;lastCountry[0]=0;priorCount=0;clearFavoriteRoutes();}
 bool addFavorite(const favorites::Record& record){
-    if(activeCount>=favorites::capacity)return false;
+    if(activeCount>=favorites::capacity||!favorites::validRecord(record))return false;
     for(unsigned i=0;i<activeCount;i++)
         if(favorites::sameId(activeStations[i].id,record.id))return false;
     auto& text=activeText[activeCount];
     strcpy(text.id,record.id);
-    strcpy(text.name,record.displayName);
+    copyUtf8(text.name,record.displayName);
     strcpy(text.country,record.country);
     strcpy(text.genre,record.genre);
     Station station={text.id,text.name,text.name,text.country,text.genre,record.lon,
-                     record.lat,record.hasGeo!=0,record.bitrate,record.routeCount,{}};
+                     record.lat,record.hasGeo!=0,record.bitrate,0,{}};
+    auto& longRoutes=favoriteRoutes[activeCount];
     for(unsigned i=0;i<record.routeCount;++i){
-        strcpy(text.urls[i],record.urls[i]);station.urls[i]=text.urls[i];
+        const size_t size=strlen(record.urls[i])+1;
+        if(size<=sizeof(text.urls[i])){
+            strcpy(text.urls[i],record.urls[i]);
+            station.urls[station.routeCount++]=text.urls[i];
+        } else {
+            // Existing NVS favorites can contain routes longer than the live catalog accepts.
+            longRoutes[i].reset(new(std::nothrow) char[size]);
+            if(!longRoutes[i])continue;
+            memcpy(longRoutes[i].get(),record.urls[i],size);
+            station.urls[station.routeCount++]=longRoutes[i].get();
+        }
     }
+    if(!station.routeCount)return false;
     activeClusters[activeCount]=1;
     activeStations[activeCount++]=station;
     activeInView=activeCount;
@@ -148,13 +174,13 @@ bool addFavorite(const favorites::Record& record){
 }
 namespace {
 struct StagedCatalog {
-    StationText text[favorites::capacity];
-    uint16_t clusters[favorites::capacity]={};
-    float lon[favorites::capacity]={};
-    float lat[favorites::capacity]={};
-    bool hasGeo[favorites::capacity]={};
-    unsigned bitrate[favorites::capacity]={};
-    unsigned routeCount[favorites::capacity]={};
+    StationText text[catalog::MAX_ACTIVE];
+    uint16_t clusters[catalog::MAX_ACTIVE]={};
+    float lon[catalog::MAX_ACTIVE]={};
+    float lat[catalog::MAX_ACTIVE]={};
+    bool hasGeo[catalog::MAX_ACTIVE]={};
+    unsigned bitrate[catalog::MAX_ACTIVE]={};
+    unsigned routeCount[catalog::MAX_ACTIVE]={};
     unsigned count=0;
     unsigned inView=0;
     unsigned total=0;
@@ -182,7 +208,7 @@ bool fetchPublicDirectory(const char* country,unsigned offset,StagedCatalog& out
             radio::BoundedHttpStream stream(client,cancelled);
             auto error=deserializeJson(doc,stream,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(8));
             if(!cancelled()&&!error&&doc.is<JsonArray>())for(auto item:doc.as<JsonArray>()){
-                if(n>=favorites::capacity)break;
+                if(n>=catalog::MAX_ACTIVE)break;
                 ++raw;
                 unsigned br=item["bitrate"]|0u;
                 const char* codec=item["codec"]|"";
@@ -197,16 +223,14 @@ bool fetchPublicDirectory(const char* country,unsigned offset,StagedCatalog& out
                 Station candidate={};
                 auto& text=out.text[n];
                 for(const char* route:urls){
-                    if(!radio::validStreamUrl(route)||(candidate.routeCount&&!strcmp(route,text.urls[0])))continue;
+                    if(!radio::validStreamUrl(route)||strlen(route)>=sizeof(text.urls[0])||(candidate.routeCount&&!strcmp(route,text.urls[0])))continue;
                     char* dest=text.urls[candidate.routeCount];
                     strcpy(dest,route);candidate.urls[candidate.routeCount++]=dest;
                 }
                 if(!candidate.routeCount)continue;
                 // JSON parsing has succeeded. Copy only rows that will be published.
                 strcpy(text.id,id);
-                size_t length=strnlen(name,sizeof(text.name)-1);
-                while(length&&((unsigned char)name[length]&0xc0)==0x80)--length;
-                memcpy(text.name,name,length);text.name[length]=0;
+                copyUtf8(text.name,name);
                 strcpy(text.country,strlen(code)==2?code:"??");
                 unsigned used=0;
                 for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
@@ -237,24 +261,24 @@ bool fetchPublicDirectory(const char* country,unsigned offset,StagedCatalog& out
 }
 
 bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::CancelCheck cancelled,bool random=false) {
-    out.count=0;out.inView=0;out.total=0;
     if(cancelled&&cancelled())return false;
     esp_http_client_config_t cfg={};cfg.url=url;cfg.timeout_ms=1800;
     cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=1024;cfg.buffer_size_tx=512;
     auto client=esp_http_client_init(&cfg);if(!client)return false;
     esp_http_client_set_header(client,"User-Agent","PixelRoamer/0.24");
-    unsigned n=0;
+    unsigned n=out.count;
     if(!(cancelled&&cancelled())&&esp_http_client_open(client,0)==ESP_OK&&
        !(cancelled&&cancelled())&&esp_http_client_fetch_headers(client)>=0&&
        !(cancelled&&cancelled())&&esp_http_client_get_status_code(client)==200){
-        DynamicJsonDocument doc(random?3072:18432);
+        // The response can contain two full-length routes per station before filtering.
+        DynamicJsonDocument doc(random?3072:26624);
         radio::BoundedHttpStream stream(client,cancelled);
         auto err=deserializeJson(doc,stream,DeserializationOption::NestingLimit(6));
         if(!(cancelled&&cancelled())&&!err&&doc.is<JsonObject>()){
             out.total=doc["total"]|0u;
             out.inView=doc["inView"]|out.total;
             auto add=[&](JsonVariant item){
-                if(n>=favorites::capacity)return;
+                if(n>=catalog::MAX_ACTIVE)return;
                 const char* id=item["id"]|"";
                 if(!favorites::validId(id))return;
                 unsigned br=item["br"]|128u;
@@ -265,7 +289,7 @@ bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::Cance
                     for(auto u:item["u"].as<JsonArray>()){
                         if(rc>=2)break;
                         const char* route=u|"";
-                        if(!radio::validStreamUrl(route))continue;
+                        if(!radio::validStreamUrl(route)||strlen(route)>=sizeof(text.urls[0]))continue;
                         if(rc&&!strcmp(route,text.urls[0]))continue;
                         strcpy(text.urls[rc],route);
                         rc++;
@@ -274,8 +298,7 @@ bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::Cance
                 if(!rc)return;
                 strcpy(text.id,id);
                 const char* name=item["n"]|"RADIO";
-                size_t nlen=strnlen(name,sizeof(text.name)-1);
-                memcpy(text.name,name,nlen);text.name[nlen]=0;
+                copyUtf8(text.name,name);
                 unsigned used=0;
                 for(const unsigned char* p=(const unsigned char*)name;*p&&used<sizeof(text.label)-1;p++)
                     if(*p>=32&&*p<127)text.label[used++]=(*p>='a'&&*p<='z')?*p-32:*p;
@@ -298,7 +321,9 @@ bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::Cance
                 add(doc["station"]);
                 out.total=out.inView=n;
             } else {
-                for(auto item:doc["stations"].as<JsonArray>())add(item);
+                const auto stations=doc["stations"].as<JsonArray>();
+                out.rawCount+=stations.size();
+                for(auto item:stations)add(item);
             }
         }
     }
@@ -308,6 +333,7 @@ bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::Cance
 }
 
 void commitStagedCatalog(const StagedCatalog& staged) {
+    clearFavoriteRoutes();
     for(unsigned i=0;i<staged.count;++i){
         activeText[i]=staged.text[i];
         auto& text=activeText[i];
@@ -368,22 +394,80 @@ catalog::RemoteState remoteState{};
 catalog::RemoteCommand remotePending{};
 char remoteTitle[96]={};
 char remoteBase[192]={};
-bool remoteEnabled=false;
-uint32_t remoteRevision=0;
+bool remoteEnabled=false,remoteInteracting=false;
+uint32_t remoteRevision=0,remoteSession=0,remoteEndpoint=0;
+std::unique_ptr<preset_slots::Table> queuedPresets;
 std::atomic<bool> remoteExploreQueued{false};
 
-bool remoteHttp(const char* url,char* response,size_t responseCap,const char* payload=nullptr) {
+// Worker-exclusive HTTP and JSON scratch stays off the FreeRTOS task stack.
+struct RemoteScratch {
+    std::unique_ptr<preset_slots::Table> presets;
+    char base[sizeof(remoteBase)]={};
+    char url[256]={};
+    char ioBuf[1664]={};
+    StaticJsonDocument<768> doc;
+};
+RemoteScratch remoteScratch;
+
+void buildPresetRow(unsigned index,const preset_slots::Slot& slot) {
+    auto& doc=remoteScratch.doc;
+    doc.clear();
+    doc["slot"]=index+1;
+    doc["occupied"]=slot.occupied;
+    doc["id"]=slot.id;
+    doc["name"]=slot.name;
+    doc["country"]=slot.country;
+    doc["url"]=slot.url;
+    doc["bitrate"]=slot.bitrate;
+}
+
+constexpr char presetsPrefix[]="{\"slots\":[";
+constexpr char presetsSuffix[]="]}";
+
+size_t measurePresets(const preset_slots::Table& table) {
+    size_t length=sizeof(presetsPrefix)-1+sizeof(presetsSuffix)-1+table.capacity-1;
+    for(unsigned i=0;i<table.capacity;++i){
+        buildPresetRow(i,*table.get(i));
+        length+=measureJson(remoteScratch.doc);
+    }
+    return length;
+}
+
+bool writeRemoteBody(esp_http_client_handle_t client,const char* data,size_t length) {
+    while(length){
+        const int sent=esp_http_client_write(client,data,length);
+        if(sent<=0)return false;
+        data+=sent;
+        length-=sent;
+    }
+    return true;
+}
+
+bool writePresets(esp_http_client_handle_t client,const preset_slots::Table& table) {
+    if(!writeRemoteBody(client,presetsPrefix,sizeof(presetsPrefix)-1))return false;
+    for(unsigned i=0;i<table.capacity;++i){
+        buildPresetRow(i,*table.get(i));
+        const size_t length=serializeJson(remoteScratch.doc,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf));
+        if(length>=sizeof(remoteScratch.ioBuf)||remoteScratch.doc.overflowed()||
+           (i&&!writeRemoteBody(client,",",1))||!writeRemoteBody(client,remoteScratch.ioBuf,length))return false;
+    }
+    return writeRemoteBody(client,presetsSuffix,sizeof(presetsSuffix)-1);
+}
+
+bool remoteHttp(const char* url,char* response,size_t responseCap,const char* payload=nullptr,
+                const preset_slots::Table* presets=nullptr) {
     esp_http_client_config_t cfg={};
     cfg.url=url;cfg.timeout_ms=1100;cfg.disable_auto_redirect=true;
     cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=512;cfg.buffer_size_tx=512;
-    cfg.method=payload?HTTP_METHOD_POST:HTTP_METHOD_GET;
+    const bool post=payload||presets;
+    cfg.method=post?HTTP_METHOD_POST:HTTP_METHOD_GET;
     auto client=esp_http_client_init(&cfg);
     if(!client)return false;
-    const int len=payload?int(strlen(payload)):0;
-    if(payload)esp_http_client_set_header(client,"Content-Type","application/json");
+    const size_t len=presets?measurePresets(*presets):payload?strlen(payload):0;
+    if(post)esp_http_client_set_header(client,"Content-Type","application/json");
     bool ok=false;
     if(esp_http_client_open(client,len)==ESP_OK&&
-       (!payload||esp_http_client_write(client,payload,len)==len)){
+       (!payload||writeRemoteBody(client,payload,len))&&(!presets||writePresets(client,*presets))){
         const int status=esp_http_client_fetch_headers(client);
         if(status>=0&&esp_http_client_get_status_code(client)==200){
             ok=true;
@@ -399,19 +483,19 @@ bool remoteHttp(const char* url,char* response,size_t responseCap,const char* pa
     return ok;
 }
 
-catalog::RemoteCommand decodeRemote(JsonVariantConst cmd) {
+void decodeRemote(JsonVariantConst cmd,catalog::RemoteCommand& out) {
     using Action=catalog::RemoteAction;
-    catalog::RemoteCommand out{};
+    out.action=Action::None;
     const char* name=cmd["cmd"]|"";
     auto value=cmd["value"];
     if(!strcmp(name,"tune")){
         const char* url=cmd["url"]|"";
-        if(!radio::validStreamUrl(url))return out;
+        if(!radio::validStreamUrl(url))return;
         out.action=Action::Tune;
         strlcpy(out.url,url,sizeof(out.url));
-        strlcpy(out.name,cmd["name"]|"RADIO",sizeof(out.name));
-        strlcpy(out.country,cmd["country"]|"",sizeof(out.country));
-        out.value=cmd["bitrate"]|128;
+        copyUtf8(out.name,cmd["name"]|"RADIO");
+        copyUtf8(out.country,cmd["country"]|"");
+        out.bitrate=cmd["bitrate"]|128u;
     } else if(!strcmp(name,"stop"))out.action=Action::Stop;
     else if(!strcmp(name,"random"))out.action=Action::Random;
     else if(!strcmp(name,"volume")&&value.is<int>()){
@@ -423,118 +507,160 @@ catalog::RemoteCommand decodeRemote(JsonVariantConst cmd) {
         if(!strcmp(preset,"FLAT"))out.value=0;
         else if(!strcmp(preset,"VOICE"))out.value=1;
         else if(!strcmp(preset,"WARM"))out.value=2;
-        else return out;
+        else return;
         out.action=Action::Eq;
-    } else if(!strcmp(name,"theme")&&value.is<int>()&&value.as<int>()>=0&&value.as<int>()<4){
+    } else if(!strcmp(name,"theme")&&value.is<int>()&&value.as<int>()>=-1&&value.as<int>()<4){
         out.action=Action::Theme;out.value=value.as<int>();
-    } else if(value.is<int>()&&value.as<int>()>=1&&value.as<int>()<=9&&
-              (!strcmp(name,"presetSave")||!strcmp(name,"presetRecall")||!strcmp(name,"presetClear"))){
-        if(!strcmp(name,"presetSave"))out.action=Action::PresetSave;
-        else if(!strcmp(name,"presetRecall"))out.action=Action::PresetRecall;
-        else out.action=Action::PresetClear;
-        out.value=value.as<int>()-1;
+    } else if(!strcmp(name,"focus")){
+        const auto lon=cmd["lon"],lat=cmd["lat"],zoom=cmd["zoom"];
+        if(!lon.is<float>()||!lat.is<float>()||!zoom.is<int>())return;
+        out.lon=lon.as<float>();out.lat=lat.as<float>();out.zoom=zoom.as<int>();
+        if(favorites::validGeo(out.lon,out.lat)&&out.zoom>=0&&out.zoom<=7)out.action=Action::Focus;
+    } else if(!strcmp(name,"save_preset")||!strcmp(name,"clear_preset")){
+        const auto slot=cmd["slot"];
+        if(!slot.is<unsigned>()||slot.as<unsigned>()<1||slot.as<unsigned>()>preset_slots::Table::capacity)return;
+        out.value=slot.as<unsigned>()-1;
+        if(!strcmp(name,"clear_preset")){
+            out.action=Action::ClearPreset;
+        } else {
+            const char* url=cmd["url"]|"";
+            if(!radio::validStreamUrl(url))return;
+            out.action=Action::SavePreset;
+            strcpy(out.url,url);
+            copyUtf8(out.name,cmd["name"]|"RADIO");
+            copyUtf8(out.country,cmd["country"]|"");
+            out.bitrate=cmd["bitrate"]|128u;
+        }
     } else if(!strcmp(name,"mute")||!strcmp(name,"rec")){
         out.action=!strcmp(name,"mute")?Action::Mute:Action::Record;
         out.value=value.is<bool>()?int(value.as<bool>()):-1;
+    } else if(value.is<unsigned>()&&value.as<unsigned>()>=1&&value.as<unsigned>()<=preset_slots::Table::capacity){
+        if(!strcmp(name,"preset")||!strcmp(name,"presetRecall"))out.action=Action::Preset;
+        else if(!strcmp(name,"presetSave"))out.action=Action::SaveCurrentPreset;
+        else if(!strcmp(name,"presetClear"))out.action=Action::ClearPreset;
+        out.value=value.as<unsigned>()-1;
     }
-    return out;
 }
 
-// Worker-exclusive scratch buffers kept off the FreeRTOS task stack to avoid
-// stack overflow during concurrent esp_http_client + lwIP + ArduinoJson calls.
-struct RemoteScratch {
-    catalog::RemoteState snapshot{};
-    char base[sizeof(remoteBase)]={};
-    char url[256]={};
-    char ioBuf[1280]={};
-    StaticJsonDocument<768> doc;
-};
-RemoteScratch remoteScratch;
+bool serializeRemoteState(uint32_t session,uint32_t& revision) {
+    xSemaphoreTake(asyncMutex,portMAX_DELAY);
+    if(!remoteEnabled||remoteSession!=session||!remoteRevision){
+        xSemaphoreGive(asyncMutex);
+        return false;
+    }
+    revision=remoteRevision;
+    remoteScratch.doc.clear();
+    const auto& snap=remoteState;
+    remoteScratch.doc["playing"]=snap.playing;
+    remoteScratch.doc["station"]=static_cast<const char*>(snap.station);
+    remoteScratch.doc["url"]=static_cast<const char*>(snap.url);
+    remoteScratch.doc["vol"]=snap.vol;
+    remoteScratch.doc["muted"]=snap.muted;
+    remoteScratch.doc["eq"]=snap.eq;
+    remoteScratch.doc["sleepMin"]=snap.sleepMin;
+    remoteScratch.doc["rec"]=snap.rec;
+    remoteScratch.doc["theme"]=snap.theme;
+    remoteScratch.doc["lon"]=snap.lon;
+    remoteScratch.doc["lat"]=snap.lat;
+    remoteScratch.doc["zoom"]=snap.zoom;
+    remoteScratch.doc["bufPct"]=snap.bufPct;
+    remoteScratch.doc["sd"]=snap.sd;
+    remoteScratch.doc["rssi"]=snap.rssi;
+    remoteScratch.doc["view"]=snap.view;
+    remoteScratch.doc["buffered"]=snap.buffered;
+    remoteScratch.doc["capacity"]=snap.capacity;
+    remoteScratch.doc["underruns"]=snap.underruns;
+    remoteScratch.doc["reconnects"]=snap.reconnects;
+    auto presets=remoteScratch.doc.createNestedArray("presets");
+    for(const auto& slot:snap.presets){
+        if(*slot)presets.add(static_cast<const char*>(slot));
+        else presets.add(nullptr);
+    }
+    const size_t n=serializeJson(remoteScratch.doc,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf));
+    const bool complete=!remoteScratch.doc.overflowed()&&n<sizeof(remoteScratch.ioBuf);
+    xSemaphoreGive(asyncMutex);
+    return complete;
+}
 
 void serviceRemote() {
     static uint64_t lastSeq=0;
-    static uint32_t lastPoll=0,lastPost=0,sentRevision=0,pollInterval=3500;
-    static char lastBase[sizeof(remoteBase)]={};
-    static bool wasEnabled=false,catchUp=false;
-    uint32_t revision=0;
-    bool pending=false;
+    static uint32_t lastPoll=0,lastPost=0,sentRevision=0,lastPresetPost=0,session=0,lastCommandAt=0;
+    static uint32_t endpoint=0;
+    static bool pollFailed=false,catchUp=false,commandSeen=false,presetsDirty=false;
+    uint32_t revision=0,currentSession=0,currentEndpoint=0;
+    bool pending=false,interacting=false;
     remoteScratch.base[0]=0;
     xSemaphoreTake(asyncMutex,portMAX_DELAY);
     if(remoteEnabled){
         strlcpy(remoteScratch.base,remoteBase,sizeof(remoteScratch.base));
         revision=remoteRevision;
-        remoteScratch.snapshot=remoteState;
+        currentSession=remoteSession;
+        currentEndpoint=remoteEndpoint;
         pending=remotePending.action!=catalog::RemoteAction::None;
+        interacting=remoteInteracting;
+        if(queuedPresets){
+            remoteScratch.presets=std::move(queuedPresets);
+            presetsDirty=true;
+        }
     }
     xSemaphoreGive(asyncMutex);
-    if(!remoteScratch.base[0]){wasEnabled=false;return;}
+    if(!remoteScratch.base[0])return;
     const uint32_t now=millis();
-    if(!wasEnabled||strcmp(lastBase,remoteScratch.base)){
-        if(strcmp(lastBase,remoteScratch.base)){
-            strlcpy(lastBase,remoteScratch.base,sizeof(lastBase));
-            lastSeq=0;catchUp=false;
+    if(session!=currentSession){
+        if(endpoint!=currentEndpoint){
+            endpoint=currentEndpoint;
+            lastSeq=0;catchUp=false;commandSeen=false;
         }
-        lastPoll=now-3500;lastPost=now-3500;sentRevision=0;pollInterval=3500;wasEnabled=true;
+        session=currentSession;
+        lastPoll=now-3500;lastPost=now-3500;lastPresetPost=now-1500;
+        sentRevision=0;pollFailed=false;presetsDirty=true;
     }
     size_t len=strlen(remoteScratch.base);
     while(len&&remoteScratch.base[len-1]=='/')--len;
+    const bool active=interacting||(commandSeen&&now-lastCommandAt<30000);
+    const uint32_t pollInterval=pollFailed?8000:active?2000:3500;
     if(!pending&&!remoteExploreQueued.load()&&now-lastPoll>=pollInterval){
         lastPoll=now;
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=%" PRIu64,
                  int(len),remoteScratch.base,catchUp?uint64_t{0}:lastSeq);
-        if(remoteHttp(remoteScratch.url,remoteScratch.ioBuf,512)){
-            pollInterval=3500;
-            remoteScratch.doc.clear();
-            if(!deserializeJson(remoteScratch.doc,remoteScratch.ioBuf,DeserializationOption::NestingLimit(5))&&
-               remoteScratch.doc["seq"].is<uint64_t>()){
-                const uint64_t seq=remoteScratch.doc["seq"].as<uint64_t>();
+        remoteScratch.doc.clear();
+        pollFailed=!remoteHttp(remoteScratch.url,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf))||
+            deserializeJson(remoteScratch.doc,remoteScratch.ioBuf,DeserializationOption::NestingLimit(5))||
+            !remoteScratch.doc["seq"].is<uint64_t>();
+        if(!pollFailed){
+            const uint64_t seq=remoteScratch.doc["seq"].as<uint64_t>();
+            xSemaphoreTake(asyncMutex,portMAX_DELAY);
+            if(remoteEnabled&&remoteSession==session){
                 const bool restarted=seq<lastSeq&&!catchUp;
-                if(restarted)sentRevision=0;
-                const auto event=(seq!=lastSeq||catchUp)?decodeRemote(remoteScratch.doc["cmd"]):catalog::RemoteCommand{};
-                catchUp=restarted&&seq!=0&&event.action==catalog::RemoteAction::None;
+                if(restarted){sentRevision=0;presetsDirty=true;}
+                if(seq!=lastSeq||catchUp)decodeRemote(remoteScratch.doc["cmd"],remotePending);
+                else remotePending.action=catalog::RemoteAction::None;
+                const bool haveCommand=remotePending.action!=catalog::RemoteAction::None;
+                catchUp=restarted&&seq!=0&&!haveCommand;
                 lastSeq=seq;
-                xSemaphoreTake(asyncMutex,portMAX_DELAY);
-                if(remoteEnabled&&!strcmp(remoteScratch.base,remoteBase)){
-                    strlcpy(remoteTitle,remoteScratch.doc["title"]|"",sizeof(remoteTitle));
-                    remotePending=event;
-                }
-                xSemaphoreGive(asyncMutex);
+                if(haveCommand){lastCommandAt=now;commandSeen=true;}
+                strlcpy(remoteTitle,remoteScratch.doc["title"]|"",sizeof(remoteTitle));
             }
-        } else {
-            pollInterval=8000;
+            xSemaphoreGive(asyncMutex);
         }
-        // Give a newly queued directory request and any returned command priority.
         return;
     }
-    if(revision&&(revision!=sentRevision||now-lastPost>=30000)&&now-lastPost>=500&&!remoteExploreQueued.load()){
+    if(pending||remoteExploreQueued.load())return;
+    if(presetsDirty&&remoteScratch.presets&&now-lastPresetPost>=1500){
+        lastPresetPost=now;
+        snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/presets",int(len),remoteScratch.base);
+        if(remoteHttp(remoteScratch.url,nullptr,0,nullptr,remoteScratch.presets.get()))presetsDirty=false;
+        return;
+    }
+    if(revision&&(revision!=sentRevision||now-lastPost>=30000)&&now-lastPost>=500){
         lastPost=now;
-        remoteScratch.doc.clear();
-        const auto& snap=remoteScratch.snapshot;
-        remoteScratch.doc["playing"]=snap.playing;
-        remoteScratch.doc["station"]=static_cast<const char*>(snap.station);
-        remoteScratch.doc["url"]=static_cast<const char*>(snap.url);
-        remoteScratch.doc["vol"]=snap.vol;
-        remoteScratch.doc["muted"]=snap.muted;
-        remoteScratch.doc["eq"]=snap.eq;
-        remoteScratch.doc["sleepMin"]=snap.sleepMin;
-        remoteScratch.doc["rec"]=snap.rec;
-        remoteScratch.doc["theme"]=snap.theme;
-        remoteScratch.doc["buffered"]=snap.buffered;
-        remoteScratch.doc["capacity"]=snap.capacity;
-        remoteScratch.doc["underruns"]=snap.underruns;
-        remoteScratch.doc["reconnects"]=snap.reconnects;
-        auto presets=remoteScratch.doc.createNestedArray("presets");
-        for(const auto& slot:snap.presets){
-            if(*slot)presets.add(static_cast<const char*>(slot));
-            else presets.add(nullptr);
-        }
-        const size_t n=serializeJson(remoteScratch.doc,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf));
+        if(!serializeRemoteState(session,revision))return;
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/state",int(len),remoteScratch.base);
-        if(!remoteScratch.doc.overflowed()&&n<sizeof(remoteScratch.ioBuf)&&remoteHttp(remoteScratch.url,nullptr,0,remoteScratch.ioBuf))sentRevision=revision;
+        if(remoteHttp(remoteScratch.url,nullptr,0,remoteScratch.ioBuf))sentRevision=revision;
     }
 }
 
-void searchUrl(char* url,size_t cap,const char* base,int len,const char* query,unsigned offset) {
+void searchUrl(char* url,size_t cap,const char* base,int len,const char* query,unsigned offset,unsigned limit) {
     char encoded[3*39+1]={};
     size_t pos=0;
     static constexpr char hex[]="0123456789ABCDEF";
@@ -543,7 +669,7 @@ void searchUrl(char* url,size_t cap,const char* base,int len,const char* query,u
         if(isalnum(c)||c=='-'||c=='_'||c=='.')encoded[pos++]=char(c);
         else {encoded[pos++]='%';encoded[pos++]=hex[c>>4];encoded[pos++]=hex[c&15];}
     }
-    snprintf(url,cap,"%.*s/api/device/search?q=%s&offset=%u",len,base,encoded,offset);
+    snprintf(url,cap,"%.*s/api/device/search?q=%s&offset=%u&limit=%u",len,base,encoded,offset,limit);
 }
 
 void exploreRelayWorker(void*) {
@@ -583,10 +709,10 @@ void exploreRelayWorker(void*) {
         int qZoom=zoom<0?0:zoom>7?7:zoom;
         bool validPage=true;
         if(kind==DirectoryRequest::RelayRegion&&page==DirectoryPage::Previous){
-            if(baseOff<24)validPage=false;
-            else{off=baseOff-24;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;}
+            if(baseOff<MAX_ACTIVE)validPage=false;
+            else{off=baseOff-MAX_ACTIVE;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;}
         } else if(kind==DirectoryRequest::RelayRegion&&page==DirectoryPage::Next){
-            off=baseOff+24;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;
+            off=baseOff+MAX_ACTIVE;qLon=prevLon;qLat=prevLat;qZoom=prevZoom;
         }
 
         StagedCatalog* staged=nullptr;
@@ -601,11 +727,17 @@ void exploreRelayWorker(void*) {
                     size_t blen=strlen(base);
                     while(blen&&base[blen-1]=='/')--blen;
                     char url[384];
-                    if(kind==DirectoryRequest::Search)searchUrl(url,sizeof(url),base,int(blen),query,offset);
+                    if(kind==DirectoryRequest::Search)searchUrl(url,sizeof(url),base,int(blen),query,offset,MAX_ACTIVE);
                     else if(kind==DirectoryRequest::Random)snprintf(url,sizeof(url),"%.*s/api/device/random",int(blen),base);
                     else snprintf(url,sizeof(url),"%.*s/api/device/region?lon=%.3f&lat=%.3f&zoom=%d&offset=%u&limit=24",
                                   int(blen),base,qLon,qLat,qZoom,off);
                     ok=fetchCompactRelayToStaged(url,*staged,isAsyncExploreCancelled,kind==DirectoryRequest::Random);
+                    // Legacy relays ignore the search limit and return 12 rows per request.
+                    if(kind==DirectoryRequest::Search&&staged->rawCount&&staged->rawCount<MAX_ACTIVE&&
+                       offset+staged->rawCount<staged->total){
+                        searchUrl(url,sizeof(url),base,int(blen),query,offset+staged->rawCount,MAX_ACTIVE-staged->rawCount);
+                        ok=fetchCompactRelayToStaged(url,*staged,isAsyncExploreCancelled)||ok;
+                    }
                     staged->reqLon=qLon;staged->reqLat=qLat;staged->reqZoom=qZoom;staged->reqOffset=off;
                 }
             }
@@ -686,7 +818,7 @@ uint32_t startRandomRelayAsync(const char* base) {
     return startDirectoryRequest(DirectoryRequest::Random,base,0,0,0,DirectoryPage::First);
 }
 
-AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* total) {
+AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* total,unsigned* rows) {
     if(!expectedGeneration||!asyncMutex)return AsyncExploreStatus::Idle;
     if(!asyncReadyFlag.load(std::memory_order_acquire)){
         return (asyncBusyFlag.load(std::memory_order_acquire)&&
@@ -731,6 +863,7 @@ AsyncExploreStatus pollExploreRelayAsync(uint32_t expectedGeneration,unsigned* t
         currentOffset=cat->reqOffset;nextOffset=cat->reqOffset+cat->rawCount;
     }
     if(total)*total=cat->total;
+    if(rows)*rows=cat->rawCount;
     delete cat;
     return AsyncExploreStatus::Applied;
 }
@@ -745,14 +878,19 @@ void cancelExploreRelayAsync() {
     }
 }
 
-void configureRemote(const char* base,bool enabled) {
+void configureRemote(const char* base,bool enabled,bool interacting) {
     if(!asyncTaskHandle&&(!enabled||!ensureAsyncExplorer()))return;
     if(xSemaphoreTake(asyncMutex,0)!=pdTRUE)return;
     const bool changed=remoteEnabled!=enabled||(enabled&&strcmp(base,remoteBase));
+    remoteInteracting=interacting;
     if(changed){
+        ++remoteSession;
         remoteEnabled=enabled;
-        if(enabled)strlcpy(remoteBase,base,sizeof(remoteBase));
-        remoteTitle[0]=0;remotePending={};
+        if(enabled&&strcmp(base,remoteBase)){
+            ++remoteEndpoint;
+            strlcpy(remoteBase,base,sizeof(remoteBase));
+        }
+        remoteTitle[0]=0;remotePending.action=catalog::RemoteAction::None;
     }
     xSemaphoreGive(asyncMutex);
     if(changed)xTaskNotifyGive(asyncTaskHandle);
@@ -767,11 +905,21 @@ bool publishRemoteState(const catalog::RemoteState& snapshot) {
     return true;
 }
 
+bool publishRemotePresets(const preset_slots::Table& presets) {
+    if(!asyncMutex)return false;
+    std::unique_ptr<preset_slots::Table> snapshot(new(std::nothrow) preset_slots::Table(presets));
+    if(!snapshot||xSemaphoreTake(asyncMutex,0)!=pdTRUE)return false;
+    queuedPresets.swap(snapshot);
+    xSemaphoreGive(asyncMutex);
+    xTaskNotifyGive(asyncTaskHandle);
+    return true;
+}
+
 catalog::RemoteCommand takeRemoteCommand(char* title,size_t cap) {
     catalog::RemoteCommand result{};
     if(asyncMutex&&xSemaphoreTake(asyncMutex,0)==pdTRUE){
         strlcpy(title,remoteTitle,cap);
-        result=remotePending;remotePending={};
+        result=remotePending;remotePending.action=catalog::RemoteAction::None;
         xSemaphoreGive(asyncMutex);
     }
     return result;

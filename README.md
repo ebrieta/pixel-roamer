@@ -4,7 +4,7 @@
 
 A pocket 3D globe internet radio for **M5Stack Cardputer ADV** (ESP32-S3, no PSRAM, `240×135`).
 
-> **Latest packaged firmware: [`v0.25`](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25)** · App-only image: `firmware/PixelRoamer-v0.25-Cardputer-Adv.bin` (checksums in `firmware/SHA256SUMS`)
+> **Latest packaged firmware: [`v0.26`](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.26)** · App-only image: `firmware/PixelRoamer-v0.26-Cardputer-Adv.bin` (checksums in `firmware/SHA256SUMS`)
 
 ## Highlights
 
@@ -17,7 +17,7 @@ A pocket 3D globe internet radio for **M5Stack Cardputer ADV** (ESP32-S3, no PSR
 
 ## Quick Start
 
-1. **Flash firmware**: Grab `PixelRoamer-v0.25-Cardputer-Adv.bin` from [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25) and flash via **M5Launcher** (SD or WebUI OTA). It is an **app-only** image and preserves M5Launcher.
+1. **Flash firmware**: Grab `PixelRoamer-v0.26-Cardputer-Adv.bin` from [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.26) and flash via **M5Launcher** (SD or WebUI OTA). It is an **app-only** image and preserves M5Launcher.
 2. **Connect Wi-Fi**: Boot and press `W` to enter your 2.4 GHz SSID and password (saved in NVS).
 3. **Optional companion relay** (recommended — see [tools/pve/README.md](tools/pve/README.md)):
    ```sh
@@ -46,7 +46,7 @@ A pocket 3D globe internet radio for **M5Stack Cardputer ADV** (ESP32-S3, no PSR
 
 ## Build & Test
 
-Packaged ESP32-S3 image (`v0.25`): **RAM** `197,204 / 327,680 B` (`60.2%`) · **Flash** `1,443,737 / 3,342,336 B` (`43.2%`).
+Packaged ESP32-S3 image (`v0.26`): **RAM** `203,112 / 327,680 B` (`62.0%`) · **Flash** `1,450,013 / 3,342,336 B` (`43.4%`).
 
 ```sh
 # Host regression suite

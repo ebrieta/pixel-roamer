@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en" data-theme="0">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#071016">
+  <title>Pixel Roamer · Orbital Radio</title>
+  <link rel="stylesheet" href="/remote/remote.css">
+  <script defer src="/remote/remote.js"></script>
+</head>
+<body>
+  <main class="workspace">
+    <canvas id="globe" tabindex="0" aria-label="Interactive radio globe. Use arrow keys to orbit and plus or minus to zoom."></canvas>
+
+    <header class="masthead">
+      <a class="wordmark" href="/remote"><span class="orbit-mark" aria-hidden="true"></span><span>PIXEL<span class="brand-light">ROAMER</span><small>ORBITAL RADIO</small></span></a>
+      <div class="mast-actions">
+        <span class="connection"><i id="feed-led"></i><span id="feed-status">CONNECTING</span></span>
+        <button id="follow" class="switch" type="button" aria-pressed="false"><span aria-hidden="true">◎</span> Follow ADV</button>
+      </div>
+    </header>
+
+    <div class="readout" aria-label="Globe coordinates">
+      <span id="coordinates">—</span><span class="readout-separator"></span><span id="utc">— UTC</span>
+    </div>
+
+    <div id="beacon-card" class="beacon-card panel" hidden>
+      <div class="beacon-top"><span id="beacon-time"></span><button id="beacon-close" type="button" aria-label="Close station">×</button></div>
+      <div id="beacon-station"></div>
+    </div>
+
+    <div class="map-strip">
+      <div class="legend"><span><i></i> Station</span><span>✦ City lights</span></div>
+      <div class="map-controls">
+        <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+        <button id="home" type="button" aria-label="Reset orbit"><span id="zoom-label">1.0×</span></button>
+        <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+      </div>
+      <div class="map-controls pager">
+        <button id="previous-beacons" type="button" aria-label="Previous beacons">‹</button>
+        <span id="beacon-page">—</span>
+        <button id="next-beacons" type="button" aria-label="Next beacons">›</button>
+      </div>
+    </div>
+
+    <div class="panels">
+      <details id="drawer" class="drawer panel" open>
+        <summary><span class="summary-icon" aria-hidden="true">⌕</span><span>Radio directory <small>电台目录</small></span></summary>
+        <div class="tabs" role="tablist" aria-label="Directory">
+          <button type="button" id="tab-search" role="tab" aria-controls="directory-search" aria-selected="true">Search</button>
+          <button type="button" id="tab-banks" role="tab" aria-controls="directory-banks" aria-selected="false">Banks</button>
+          <button type="button" id="tab-presets" role="tab" aria-controls="directory-presets" aria-selected="false">Presets</button>
+          <button type="button" id="tab-history" role="tab" aria-controls="directory-history" aria-selected="false">History</button>
+          <button type="button" id="tab-relay" role="tab" aria-controls="directory-relay" aria-selected="false">Relay</button>
+        </div>
+        <div class="directory-content">
+          <section id="directory-search" role="tabpanel" aria-labelledby="tab-search">
+            <label class="search-input"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search stations / 搜索电台" maxlength="120"></label>
+            <div class="list-header"><span id="search-count">Stations</span><div><button id="search-prev" type="button" aria-label="Previous search page">‹</button><button id="search-next" type="button" aria-label="Next search page">›</button></div></div>
+            <div id="search-results" class="station-list"></div>
+          </section>
+          <section id="directory-banks" role="tabpanel" aria-labelledby="tab-banks" hidden>
+            <label class="field">Curated banks · 108 stations <select id="banks"></select></label>
+            <div id="bank-results" class="station-list"></div>
+          </section>
+          <section id="directory-presets" role="tabpanel" aria-labelledby="tab-presets" hidden>
+            <div class="list-header">Memory slots · 1–9</div>
+            <div id="preset-results" class="station-list"></div>
+          </section>
+          <section id="directory-history" role="tabpanel" aria-labelledby="tab-history" hidden>
+            <div class="list-header"><span id="history-count">Recent tracks · up to 100</span><button id="clear-history" type="button">Clear</button></div>
+            <div id="history-results" class="station-list"></div>
+          </section>
+          <section id="directory-relay" role="tabpanel" aria-labelledby="tab-relay" hidden>
+            <form id="custom">
+              <label class="field" for="custom-url">Custom stream <small>MP3 / AAC / HLS</small></label>
+              <input id="custom-url" type="url" maxlength="383" placeholder="https://…" required>
+              <div class="form-actions"><button id="custom-play" type="submit">Play on selected output</button><button id="custom-send" type="button">Send to ADV</button></div>
+            </form>
+            <div class="list-header"><span>PVE relay health</span><button id="refresh-catalog" type="button">Refresh catalog</button></div>
+            <dl id="relay-health" class="health"></dl>
+            <a class="quiet-link" href="/remote/legacy">Scheduled recordings ↗</a>
+          </section>
+        </div>
+      </details>
+
+      <details id="twin" class="twin panel" open>
+        <summary><span class="device-mark" aria-hidden="true"></span><span>Cardputer ADV <small>RADIO TERMINAL</small></span><span id="online" class="offline"><i></i> OFFLINE</span></summary>
+        <div class="twin-body">
+          <div class="screen">
+            <div class="indicators"><span id="badge-relay">RLY</span><span id="badge-sd">SD</span><span id="badge-record">REC</span><span id="badge-sleep">SLP</span><span id="signal" class="signal" aria-label="Wi-Fi signal unavailable"><i></i><i></i><i></i><i></i></span></div>
+            <div id="station-name" class="station-name">Awaiting signal</div>
+            <div class="track-mask"><span id="track">—</span></div>
+            <div class="signal-meter">
+              <div class="buffer"><span id="buffer-label">BUFFER · —</span><progress id="buffer" max="100" value="0" aria-label="Audio buffer"></progress></div>
+              <canvas id="spectrum" width="224" height="56" aria-label="Audio spectrum"></canvas>
+            </div>
+          </div>
+          <div class="outputs" role="group" aria-label="Audio output">
+            <button id="output-adv" title="Play on Cardputer" type="button" aria-pressed="true">Cardputer ADV</button>
+            <button id="output-browser" type="button" aria-pressed="false">Browser Preview</button>
+          </div>
+          <button id="handoff" class="handoff" type="button" hidden>↗ Send to ADV <span>投送到 ADV</span></button>
+          <div class="transport">
+            <button id="play" type="button" title="Play or stop" aria-label="Play or stop">▶</button>
+            <button id="random" type="button" title="Random teleport (X)" aria-label="Random teleport">⤨</button>
+            <input id="volume" type="range" min="0" max="100" value="50" aria-label="Volume">
+            <button id="mute" type="button" aria-pressed="false" aria-label="Mute">MUTE</button>
+          </div>
+          <div class="settings">
+            <label>EQ <select id="eq"><option>FLAT</option><option>VOICE</option><option>WARM</option></select></label>
+            <label>SLP <select id="sleep"><option value="0">OFF</option><option value="15">15m</option><option value="30">30m</option><option value="45">45m</option><option value="60">60m</option></select></label>
+            <button id="record" type="button" aria-pressed="false"><i></i> REC</button>
+          </div>
+          <div class="module-line"><span>MEMORY</span><span>1—9</span></div>
+          <div id="memory" class="memory"></div>
+          <div class="themes" role="group" aria-label="Hardware theme">
+            <button type="button" data-theme-key="0" aria-pressed="true">Classic</button>
+            <button type="button" data-theme-key="1" aria-pressed="false">Night Orbit</button>
+            <button type="button" data-theme-key="2" aria-pressed="false">TE Mono</button>
+            <button type="button" data-theme-key="3" aria-pressed="false">Phosphor</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <dialog id="slot-dialog" class="panel">
+      <div class="dialog-header"><strong id="slot-title">Save to memory</strong><button id="slot-close" type="button" aria-label="Close">×</button></div>
+      <div id="slot-choices" class="slot-choices"></div>
+    </dialog>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <audio id="audio" preload="none" crossorigin="anonymous"></audio>
+  </main>
+</body>
+</html>

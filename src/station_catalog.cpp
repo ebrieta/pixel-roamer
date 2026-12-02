@@ -1,9 +1,6 @@
 #include "stations_data.h"
 #include <math.h>
 #include <string.h>
-#ifdef ARDUINO
-#include "favorites_store.h"
-#endif
 
 namespace catalog {
 namespace {
@@ -15,7 +12,7 @@ struct Bank {
 #include "preset_banks.inc"
 constexpr unsigned BANK_COUNT=sizeof(banks)/sizeof(banks[0]);
 unsigned selectedBank=0;
-const Station* localSearchResults[24]={};
+const Station* localSearchResults[MAX_ACTIVE]={};
 unsigned localSearchCount=0;
 
 bool containsIgnoreCase(const char* hay,const char* needle) {
@@ -47,10 +44,11 @@ bool equalsIgnoreCase(const char* a,const char* b) {
 }
 
 #ifdef ARDUINO
-Station activeStations[favorites::capacity];
-uint16_t activeClusters[favorites::capacity]={};
+Station activeStations[catalog::MAX_ACTIVE];
+uint16_t activeClusters[catalog::MAX_ACTIVE]={};
 unsigned activeCount=0;
 unsigned activeInView=0;
+void clearFavoriteRoutes();
 #endif
 
 unsigned bankCount(){return BANK_COUNT;}
@@ -75,7 +73,7 @@ unsigned stationCluster(unsigned index){
 }
 unsigned regionInView(){
 #ifdef ARDUINO
-    if(activeCount)return activeInView?activeInView:activeCount;
+    if(activeCount)return activeInView;
 #endif
     return count();
 }
@@ -85,6 +83,7 @@ void useBank(unsigned bank){
 #ifdef ARDUINO
     activeCount=0;
     activeInView=0;
+    clearFavoriteRoutes();
 #endif
 }
 bool findPreset(const char* id,unsigned& bankOut,unsigned& indexOut){
@@ -99,7 +98,7 @@ bool findPreset(const char* id,unsigned& bankOut,unsigned& indexOut){
     return false;
 }
 unsigned searchLocal(const char* query,unsigned maxResults){
-    if(maxResults>24)maxResults=24;
+    if(maxResults>MAX_ACTIVE)maxResults=MAX_ACTIVE;
     localSearchCount=0;
     for(unsigned b=0;b<BANK_COUNT&&localSearchCount<maxResults;b++){
         for(unsigned i=0;i<banks[b].count&&localSearchCount<maxResults;i++){
@@ -112,16 +111,17 @@ unsigned searchLocal(const char* query,unsigned maxResults){
         }
     }
 #ifdef ARDUINO
-    if(localSearchCount){activeCount=0;activeInView=localSearchCount;}
+    if(localSearchCount){activeCount=0;activeInView=localSearchCount;clearFavoriteRoutes();}
 #endif
     return localSearchCount;
 }
 unsigned loadNearbyLocal(float longitude,float latitude,unsigned maxResults){
-    if(maxResults>24)maxResults=24;
+    if(!maxResults)return 0;
+    if(maxResults>MAX_ACTIVE)maxResults=MAX_ACTIVE;
     constexpr float RAD=0.01745329252f;
     const float sa=sinf(latitude*RAD),ca=cosf(latitude*RAD);
-    const Station* bestPtr[24]={};
-    float bestScore[24];
+    const Station* bestPtr[MAX_ACTIVE]={};
+    float bestScore[MAX_ACTIVE];
     unsigned found=0;
     for(unsigned b=0;b<BANK_COUNT;b++){
         for(unsigned i=0;i<banks[b].count;i++){
@@ -149,7 +149,7 @@ unsigned loadNearbyLocal(float longitude,float latitude,unsigned maxResults){
     localSearchCount=found;
     for(unsigned i=0;i<found;i++)localSearchResults[i]=bestPtr[i];
 #ifdef ARDUINO
-    if(localSearchCount){activeCount=0;activeInView=localSearchCount;}
+    if(localSearchCount){activeCount=0;activeInView=localSearchCount;clearFavoriteRoutes();}
 #endif
     return localSearchCount;
 }

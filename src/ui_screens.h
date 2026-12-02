@@ -933,7 +933,7 @@ inline void composeBrowserScreen(M5Canvas& c,
 
 inline void composeSearchScreen(M5Canvas& c,
                                 const char* query,bool editing,bool onlineScope,
-                                unsigned totalMatches,unsigned pageOffset,bool searched,
+                                unsigned totalMatches,unsigned page,bool searched,
                                 const BrowserItem* items,unsigned itemCount,unsigned cursor,
                                 const char* nowName,const radio::Stats& audio,bool loading) {
     c.fillScreen(C_BG_DEEP);
@@ -964,7 +964,7 @@ inline void composeSearchScreen(M5Canvas& c,
         c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(16,68);c.print("PRESS S OR DEL TO EDIT QUERY");
     } else {
         c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(5,24);
-        c.printf("%u MATCHES  PAGE %u",totalMatches,pageOffset/12+1);
+        c.printf("%u MATCHES  PAGE %u",totalMatches,page);
         c.setCursor(148,24);c.print(editing?"ENT:GO":",/:PG S:EDIT");
 
         constexpr unsigned VISIBLE=5;
@@ -1033,18 +1033,19 @@ inline void composeHelpScreen(M5Canvas& c) {
         {"ENTER","Tune", "SPACE","Play/Stop"},
         {"C","Channels/SD", "S","Search"},
         {"[ ]","Volume", "M / F","Mute/Fav"},
-        {"N / P","Next/Prev", "B / V","Scan/Page"},
+        {"N / P","Next/Prev", "B / V","Scan/More"},
         {"O / U","Sleep/Clock", "E / J","EQ/Record"},
         {"1-9","Recall Mem", "SH+1-9","Save Mem"},
         {"X / Z","Fly/Theme", "D / W","Diag/WiFi"},
         {"K / G","Favs/Sky", "Q / R","Eco/Relay"},
     };
     for(unsigned i=0;i<sizeof(rows)/sizeof(*rows);i++){
-        int y=24+int(i)*12;
+        int y=24+int(i)*11;
         c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(6,y);c.print(rows[i].k1);
         c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(42,y);c.print(rows[i].d1);
         c.setTextColor(C_AMBER,C_BG_DEEP);c.setCursor(126,y);c.print(rows[i].k2);
         c.setTextColor(C_ICE,C_BG_DEEP);c.setCursor(169,y);c.print(rows[i].d2);
     }
+    c.setTextColor(C_MUTED,C_BG_DEEP);c.setCursor(6,123);c.print("FN+SHIFT+1-9: CLEAR MEM");
 }
 }

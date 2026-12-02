@@ -1,12 +1,14 @@
 """Tests for the buffered companion relay (/relay) and device search/region APIs."""
 import http.server
 import json
+import math
 import pathlib
 import shutil
 import socket
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -215,10 +217,11 @@ def test_metadata_and_remote():
     interval=2048
     clean=MP3_BYTES[catalog.mp3_sync(MP3_BYTES)[0]:]
     seen_headers=[]
+    finish_upstream=threading.Event()
     first='初めての曲'
     second='Björk – Jóga'
     wire=b''.join(clean[i:i+interval]+(icy_block(first) if i==0 else icy_block(second) if i==interval*5 else b'\0')
-                  for i in range(0,24*interval,interval))
+                  for i in range(0,192*interval,interval))
 
     class IcyUpstream(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
@@ -231,6 +234,11 @@ def test_metadata_and_remote():
             try:
                 for i in range(0,len(wire),173):
                     self.wfile.write(wire[i:i+173])
+                # Keep sending audio without new titles until the assertions finish,
+                # so the relay also notices when its test client disconnects.
+                silent_metadata_frame=clean[:interval]+b'\0'
+                while not finish_upstream.wait(.05):
+                    self.wfile.write(silent_metadata_frame)
             except OSError:pass
 
     upstream=http.server.ThreadingHTTPServer(('127.0.0.1',0),IcyUpstream)
@@ -301,10 +309,183 @@ def test_metadata_and_remote():
                     assert json_request(base,'/api/history')['items']==[]
                     json_request(base,'/api/device/state',{'playing':False})
                     assert json_request(base,'/api/nowplaying')['title']==''
+                    assert json_request(base,'/api/device/poll?since=10')['title']==''
+                    json_request(base,'/api/device/state',{'playing':True})
+                    with urllib.request.urlopen(base+relay_path(up_url+'?preview=1','&preview=1'),timeout=8) as preview:
+                        assert preview.headers['Access-Control-Allow-Origin']=='*'
+                        assert catalog.mp3_sync(preview.read(18000))
+                        assert json_request(base,'/api/nowplaying')['url']==up_url
+                        assert json_request(base,'/api/relay/health')['activeRelays']>=2
+                        json_request(base,'/api/device/state',{'playing':False})
+                        assert json_request(base,'/api/nowplaying')['url']==up_url+'?preview=1'
             finally:
                 srv.shutdown();srv.server_close()
     finally:
+        finish_upstream.set()
         upstream.shutdown();upstream.server_close()
+
+
+def test_device_search_and_region_pagination():
+    template=dict(name='Test Radio',countryCode='US',hasGeo=True,bitrate=128,
+                  urls=['https://example.test/radio'])
+    coords=[(x,y) for x in range(-60,61,10) for y in range(-40,41,10)]
+    coords.extend([(0,0),(77,0),(79,0),(180,0),(0,89)])
+    stations=[dict(template,id=str(i),longitude=lon,latitude=lat)
+              for i,(lon,lat) in enumerate(coords)]
+    # Keep the fixture isolated from the curated stations merged into global catalogs.
+    with mock.patch.object(preview_server,'CURATED_STATIONS',[]):
+        store=preview_server.Store({'stations':stations})
+    srv=preview_server.create_server(('127.0.0.1',0),store)
+    base=start_server(srv)
+    try:
+        search='/api/device/search?q=test&full=1'
+        default=json_request(base,search)
+        assert default['total']==len(stations) and len(default['stations'])==12
+        page=json_request(base,search+'&limit=24')
+        assert page['stations'][:12]==default['stations'] and len(page['stations'])==24
+        assert json_request(base,search+'&limit=99')==page
+        assert json_request(base,search+'&limit=-1')['stations']==page['stations'][:1]
+        next_page=json_request(base,search+'&limit=24&offset=24')
+        assert next_page['offset']==24 and len(next_page['stations'])==24
+        assert not {row['id'] for row in page['stations']} & {row['id'] for row in next_page['stations']}
+        json_request(base,search+'&limit=invalid',status=400)
+        for zoom,cone in enumerate((78,72,50,30,16,8,4,2)):
+            route=f'/api/device/region?lon=0&lat=0&zoom={zoom}&limit=24'
+            expected={s['id'] for s in stations if
+                      math.cos(math.radians(s['longitude']))*math.cos(math.radians(s['latitude']))
+                      >= math.cos(math.radians(cone))}
+            seen=[]
+            for offset in range(0,len(expected)+1,24):
+                page=json_request(base,route+f'&offset={offset}')
+                assert page['total']==page['inView']==len(expected)
+                assert page['offset']==offset
+                seen.extend(station['id'] for station in page['stations'])
+                if offset==0 and zoom<=2:assert len(page['stations'])==24
+            assert len(seen)==len(expected) and set(seen)==expected
+        assert not json_request(base,'/api/device/region?lon=150&lat=-75&zoom=7')['stations']
+    finally:
+        srv.shutdown();srv.server_close()
+
+
+def read_event(response, wanted):
+    event=None
+    data=None
+    while line:=response.readline():
+        if line.startswith(b'event: '):event=line[7:].strip().decode()
+        elif line.startswith(b'data: '):data=json.loads(line[6:])
+        elif line==b'\n':
+            if event==wanted:return data
+            event=data=None
+    raise AssertionError(f'SSE disconnected before {wanted}')
+
+
+def test_digital_twin():
+    with tempfile.TemporaryDirectory() as tmp:
+        path=pathlib.Path(tmp)/'catalog.json'
+        initial={'stations':[], 'fetchedAt':'before-refresh'}
+        station={'id':'fresh','name':'Fresh Radio','urls':['https://example.test/radio']}
+        fresh={'stations':[station], 'fetchedAt':'after-refresh'}
+        store=preview_server.Store(initial)
+        srv=preview_server.create_server(('127.0.0.1',0),store,catalog_path=path)
+        base=start_server(srv)
+        try:
+            for suffix,content_type in (
+                ('','text/html'),('/remote.js','text/javascript'),('/remote.css','text/css'),
+            ):
+                with urllib.request.urlopen(base+'/remote'+suffix,timeout=5) as resp:
+                    assert resp.headers.get_content_type()==content_type and resp.read()
+            with urllib.request.urlopen(urllib.request.Request(base+'/remote',method='HEAD'),timeout=5) as resp:
+                assert resp.status==200 and int(resp.headers['Content-Length'])>0 and not resp.read()
+            with urllib.request.urlopen(base+'/api/geo/land',timeout=5) as resp:
+                assert resp.headers['Cache-Control']=='max-age=86400'
+                assert json.load(resp)['features']
+            lights=json_request(base,'/api/geo/lights')
+            assert len(lights['points'])==1600 and lights['scale']==32767
+            assert all(len(row)==4 and 1<=row[-1]<=3 for row in lights['points'])
+            # Exercise the in-container path without removing the firmware include.
+            geo_store=preview_server.Store({'stations':[dict(station,hasGeo=True,longitude=10,latitude=20)]})
+            with mock.patch.object(pathlib.Path,'read_text',side_effect=FileNotFoundError):
+                fallback=preview_server._light_data(geo_store)
+            assert len(fallback['points'])==1 and len(fallback['points'][0])==4
+            banks=json_request(base,'/api/banks')
+            assert len(banks)==9 and sum(len(bank['stations']) for bank in banks)==108
+            assert banks[0]['name']=='Featured'
+            assert all(row['urls'] for bank in banks for row in bank['stations'])
+            health=dict(catalogCount=0,catalogUpdatedAt='before-refresh',activeRelays=0,bufferedBytes=0,
+                        bufferCapacity=0,reconnects=0,transcodeKbps=0,refreshHours=0)
+            assert json_request(base,'/api/relay/health')==health
+
+            with urllib.request.urlopen(base+'/api/events',timeout=5) as events:
+                assert events.headers.get_content_type()=='text/event-stream'
+                assert events.headers['Cache-Control']=='no-cache'
+                snapshot=read_event(events,'state')
+                assert set(snapshot)=={'nowplaying','device','presets','historyCount','relay'}
+                assert snapshot['device']=={'lastSeenAt':0} and snapshot['relay']==health
+                assert len(snapshot['presets'])==9 and snapshot['historyCount']==0
+                assert json_request(base,'/api/device/presets')=={'slots':snapshot['presets'],'rev':0}
+                state=dict(lon=116.4,lat=39.9,zoom=7,bufPct=53,sd=True,rssi=-61,view=5,theme=2)
+                started=time.monotonic()
+                json_request(base,'/api/device/state',state)
+                snapshot=read_event(events,'state')
+                assert time.monotonic()-started<1
+                assert snapshot['device']==dict(state,lastSeenAt=snapshot['device']['lastSeenAt'])
+                assert snapshot['device']['lastSeenAt']>0
+                for invalid in (
+                    {'lon':181},{'lat':-91},{'zoom':8},{'bufPct':101},{'sd':1},{'rssi':1},{'view':6},
+                ):
+                    json_request(base,'/api/device/state',invalid,status=400)
+                commands=[
+                    {'cmd':'theme','value':-1},{'cmd':'preset','value':9},
+                    {'cmd':'focus','lon':-179.3,'lat':42.4,'zoom':7},
+                    dict(cmd='save_preset',slot=3,url=station['urls'][0],name='Fresh Radio',country='US',bitrate=128),
+                    {'cmd':'clear_preset','slot':3},
+                ]
+                for seq,command in enumerate(commands,1):
+                    assert json_request(base,'/api/remote/cmd',command)['seq']==seq
+                    assert json_request(base,f'/api/device/poll?since={seq-1}')['cmd']==command
+                    assert read_event(events,'state')['device']['zoom']==7
+                    if seq>=4:
+                        packet=read_event(events,'presets')
+                        assert packet==json_request(base,'/api/device/presets')
+                        assert packet['rev']==seq-3
+                        slots=packet['slots']
+                        assert slots[2]['occupied']==(seq==4)
+                        if seq==4:assert slots[2]['url']==command['url']
+                for invalid in (
+                    {'cmd':'theme','value':4},{'cmd':'preset','value':0},
+                    {'cmd':'focus','lon':0,'lat':0,'zoom':True},
+                    {'cmd':'save_preset','slot':1,'url':'file:///tmp/radio'},
+                    {'cmd':'clear_preset','slot':10},
+                ):
+                    json_request(base,'/api/remote/cmd',invalid,status=400)
+                row={key:value for key,value in commands[3].items() if key!='cmd'}
+                row.update(slot=9,occupied=True,id='fresh')
+                # The firmware sends a full snapshot in the slots envelope.
+                firmware_slots=[{'slot':slot,'occupied':False} for slot in range(1,9)]+[row]
+                packet=json_request(base,'/api/device/presets',{'slots':firmware_slots})
+                slots=packet['slots']
+                assert set(packet)=={'slots','rev'} and packet['rev']==3
+                assert len(slots)==9 and slots[-1]==row
+                assert read_event(events,'presets')==packet
+                assert json_request(base,'/api/device/presets')==packet
+                assert json_request(base,'/api/device/presets',{'presets':firmware_slots})==packet
+                assert json.loads(path.with_name('presets.json').read_text())==packet
+                json_request(base,'/api/device/presets',{'presets':[row,row]},status=400)
+                with mock.patch.object(preview_server.large_catalog,'fetch',return_value=fresh):
+                    result=json_request(base,'/api/catalog/refresh',{},status=202)
+                    assert result=={'ok':True,'started':True}
+                    snapshot=read_event(events,'state')
+                    assert snapshot['relay']['catalogCount']==1
+                    assert snapshot['relay']['catalogUpdatedAt']=='after-refresh'
+            restored=preview_server.NowPlayingState(presets_path=path.with_name('presets.json'))
+            assert restored.presets()==packet
+            legacy_path=path.with_name('old-presets.json')
+            legacy_path.write_text(json.dumps({'presets':slots}))
+            assert preview_server.NowPlayingState(presets_path=legacy_path).presets()=={'slots':slots,'rev':0}
+            unwritable=preview_server.NowPlayingState(presets_path=path/'missing'/'presets.json')
+            assert unwritable.update_presets(row)['slots'][-1]==row
+        finally:
+            srv.shutdown();srv.server_close()
 
 
 def test_state_bounds():
@@ -321,6 +502,31 @@ def test_state_bounds():
     assert [t['title'] for t in state.tracks()['items'][:2]]==['current','109']
     for i in range(20):state.submit({'cmd':'volume','value':i})
     assert len(state.commands)==16 and state.commands[0][0]==5
+
+
+def test_stop_invalidates_relay_metadata():
+    state=preview_server.NowPlayingState()
+    primary='http://example.test/primary'
+    fallback='http://example.test/fallback'
+    state.report({'playing':True,'url':primary})
+    old_generation=state.relay_generation
+    token=state.begin(fallback,'Fallback')
+    state.title(token,'Before stop')
+    assert state.now()['title']=='Before stop'
+    state.report({'playing':False})
+    state.title(token,'After reconnect')
+    late_token=state.begin(fallback,'Fallback',generation=old_generation)
+    state.title(late_token,'Late handshake')
+    assert state.now()['title']==state.poll(0)['title']==''
+    assert [entry['title'] for entry in state.tracks()['items']]==['Before stop']
+
+    new_token=state.begin(primary,'Station',generation=state.relay_generation)
+    state.title(new_token,'New track')
+    state.report({'playing':False})
+    assert state.now()['title']==state.poll(0)['title']==''
+    state.report({'playing':True})
+    state.title(late_token,'Still stale')
+    assert state.now()['title']==state.poll(0)['title']=='New track'
 
 
 def test_scheduled_refresh():
@@ -423,10 +629,14 @@ def main():
     test_icy_filter()
     test_metadata_and_remote()
     test_state_bounds()
+    test_stop_invalidates_relay_metadata()
     test_scheduled_refresh()
     test_hls()
     test_frame_aligner()
     test_device_catalog_endpoints()
+    test_device_search_and_region_pagination()
+    test_digital_twin()
+    print("PASS digital twin: visible cone pagination, assets, SSE, ADV commands, persisted presets, catalog refresh")
     print("PASS companion APIs: ICY titles, history, phone remote, bounded poll, refresh, HLS validation")
     upstream,up_state=start_flaky_upstream()
     up_url=f'http://127.0.0.1:{upstream.server_port}/live.mp3'
@@ -436,11 +646,8 @@ def main():
         public_relay=preview_server.create_server(('127.0.0.1',0),preview_server.Store({'stations':[]}),allow_private=False,transcode_kbps=transcode)
         pt=threading.Thread(target=public_relay.serve_forever,daemon=True);pt.start()
         try:
-            try:
-                urllib.request.urlopen(f'http://127.0.0.1:{public_relay.server_port}/relay?url={urllib.parse.quote(up_url,safe="")}',timeout=5)
-                raise AssertionError(f'Expected private upstream to be rejected (transcode={transcode})')
-            except urllib.error.HTTPError as err:
-                assert err.code==502,err.code
+            for mode in ('','&preview=1'):
+                json_request(f'http://127.0.0.1:{public_relay.server_port}',relay_path(up_url,mode),status=502)
             try:
                 urllib.request.urlopen(f'http://127.0.0.1:{public_relay.server_port}/relay?url=ftp://example.com/x',timeout=5)
                 raise AssertionError(f'Expected invalid scheme to be rejected (transcode={transcode})')

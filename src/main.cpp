@@ -51,6 +51,7 @@ uint8_t eqPhase=0;
 // Debounced NVS persistence so adjusting volume ([ / ]) or cycling themes never freezes SPI Flash.
 bool volumeSavePending=false,stationSavePending=false,themeSavePending=false;
 uint32_t volumeChangedAt=0,stationChangedAt=0,themeChangedAt=0;
+char stationSaveId[37]="";
 
 // Transient right-panel status toast.
 char hudNotice[24]="";
@@ -64,6 +65,7 @@ void setNotice(const char* text,uint32_t durationMs=2200) {
 // Active UI screen + decoupled Now-Playing metadata.
 ui::View currentView=ui::View::Globe;
 enum class CatalogView : uint8_t {Bank,Directory,Favorites,Search};
+enum class ExploreSource : uint8_t {Local,Relay,Public};
 CatalogView catalogView=CatalogView::Bank;
 char nowPlayingId[37]="";
 char nowPlayingName[32]="";
@@ -75,6 +77,7 @@ bool waitingForRelayTitle=false;
 bool sleepScreenOff=false;
 sleep_timer::SleepTimer sleepTimer;
 preset_slots::Table presets;
+bool presetsSyncPending=true;
 using roamer_audio::EqPreset;
 
 // Live globe exploration state: async background viewport scan so slow/offline
@@ -85,6 +88,10 @@ uint32_t lastCameraMoveAt=0;
 float lastExploredLon=999.f,lastExploredLat=999.f;
 int lastExploredZoom=-1;
 bool initialGlobePopulated=false;
+uint32_t initialExploreGen=0;
+ExploreSource exploredSource=ExploreSource::Local;
+unsigned exploredPage=1;
+const catalog::Station* startupSelection=nullptr;
 uint32_t activeExploreGen=0,activeSearchGen=0,activeRandomGen=0;
 bool pendingPublicExplore=false;
 float pendingExploreLon=0,pendingExploreLat=0;
@@ -101,7 +108,7 @@ bool sdScanning=false;
 // Search state
 char searchQuery[40]="";
 bool searchEditing=true,searchExecuted=false;
-unsigned searchTotal=0,searchOffset=0,searchCursor=0;
+unsigned searchTotal=0,searchOffset=0,searchCursor=0,searchPageSize=catalog::MAX_ACTIVE;
 bool searchPrevChars[128]={};
 bool searchPrevEnter=false,searchPrevDel=false,searchPrevTab=false;
 
@@ -160,6 +167,7 @@ void syncGlobeFavBadges() {
     roamer_set_favorites(mask);
 }
 void installCatalogToGlobe(const char* preferred,int fallback=0) {
+    startupSelection=nullptr;
     roamer_catalog_begin(catalog::count());
     int sel=fallback;
     if(sel<0||sel>=int(catalog::count()))sel=0;
@@ -175,11 +183,24 @@ void installCatalogToGlobe(const char* preferred,int fallback=0) {
 }
 // Update globe pins in-place while preserving exact camera (lon, lat, zoom) so
 // live viewport exploration never yanks the Earth out from under the crosshair!
-void installCatalogKeepCamera() {
+float longitudeDelta(float target,float current) {
+    const float delta=target-current;
+    return delta>180.f?delta-360.f:delta< -180.f?delta+360.f:delta;
+}
+
+void installCatalogKeepCamera(const char* preferred="") {
+    const float lon=roamer_longitude(),lat=roamer_latitude();
     roamer_catalog_begin(catalog::count());
+    int selected=-1;
     for(unsigned i=0;i<catalog::count();++i){
         const auto& s=catalog::get(i);
         roamer_station_set(i,s.displayName,s.country,s.genre,s.lon,s.lat,s.hasGeo);
+        if(*preferred&&favorites::sameId(preferred,s.id))selected=i;
+    }
+    if(selected>=0){
+        roamer_select(selected);
+        roamer_orbit(longitudeDelta(lon,roamer_longitude()),lat-roamer_latitude());
+        startupSelection=nullptr;
     }
     syncGlobeFavBadges();
     roamer_invalidate_scene();
@@ -213,12 +234,23 @@ void migrateFavoriteBadges() {
     prefs.putBool("favoritesV1",true);
 }
 
-const char* selectedId(){return manualMode?"manual":catalog::get(roamer_selected()).id;}
-void scheduleStationSave(){stationSavePending=true;stationChangedAt=millis();}
+void scheduleStationSave(){
+    strlcpy(stationSaveId,nowPlayingId,sizeof(stationSaveId));
+    stationSavePending=true;stationChangedAt=millis();
+}
+
+template<size_t N>
+void copyStationName(char (&dest)[N],const char* name) {
+    size_t length=strnlen(name,N-1);
+    while(length&&(static_cast<unsigned char>(name[length])&0xc0)==0x80)--length;
+    memcpy(dest,name,length);
+    dest[length]=0;
+}
 
 void setNowPlaying(const char* id,const char* name,const char* country,const char* url,unsigned bitrate) {
+    startupSelection=nullptr;
     strlcpy(nowPlayingId,id,sizeof(nowPlayingId));
-    ui::copyTrunc(nowPlayingName,sizeof(nowPlayingName),name,30);
+    copyStationName(nowPlayingName,name);
     strlcpy(nowPlayingCountry,country,sizeof(nowPlayingCountry));
     strlcpy(nowPlayingUrl,url,sizeof(nowPlayingUrl));
     nowPlayingBitrate=bitrate;
@@ -241,7 +273,14 @@ bool playSelectedFromCatalog(unsigned idx) {
     scheduleStationSave();
     return true;
 }
-bool startSelected(){return playSelectedFromCatalog(roamer_selected());}
+bool startSelected(){
+    if(!startupSelection)return playSelectedFromCatalog(roamer_selected());
+    const auto& station=*startupSelection;
+    if(!radio::play(station.urls[0],station.bitrate))return false;
+    setNowPlaying(station.id,station.displayName,station.country,station.urls[0],station.bitrate);
+    scheduleStationSave();
+    return true;
+}
 
 void stopPlayback() {
     radio::stop();audioRequested=false;trackTitle[0]=0;globeNeedsPush=true;dirty=true;
@@ -277,32 +316,50 @@ bool persistPreset(unsigned index,const preset_slots::Slot& old) {
     std::unique_ptr<char[]> data(new(std::nothrow) char[size]);
     if(data&&(size==1||presets.serialize(data.get(),size))){
         if(size==1)data[0]=0;
-        if(prefs.putBytes("slots",data.get(),size)==size)return true;
+        if(prefs.putBytes("slots",data.get(),size)==size){
+            presetsSyncPending=true;
+            return true;
+        }
     }
     if(old.occupied)presets.set(index,old.id,old.name,old.country,old.url,old.bitrate);
     else presets.clear(index);
     return false;
 }
 
+void savePresetSlot(unsigned index,const char* id,const char* displayName,const char* country,
+                    const char* url,unsigned bitrate) {
+    const auto old=*presets.get(index);
+    char name[sizeof(old.name)];
+    copyStationName(name,displayName);
+    if(!presets.set(index,id,name,country,url,bitrate)||!persistPreset(index,old)){
+        setNotice("MEM SAVE FAILED");return;
+    }
+    char msg[24];snprintf(msg,sizeof(msg),"MEM %u SAVED",index+1);
+    setNotice(msg);
+}
+
+void clearPresetSlot(unsigned index) {
+    const auto old=*presets.get(index);
+    presets.clear(index);
+    if(!persistPreset(index,old)){setNotice("MEM SAVE FAILED");return;}
+    char msg[24];snprintf(msg,sizeof(msg),"MEM %u CLEARED",index+1);
+    setNotice(msg);
+}
+
 void usePreset(unsigned index,bool save) {
+    if(save){
+        const int aim=globeState.aimIdx>=0&&currentView==ui::View::Globe&&roamer_mode()==0?
+            globeState.aimIdx:-1;
+        const auto& station=aim>=0?catalog::get(aim):startupSelection?*startupSelection:catalog::get(roamer_selected());
+        const bool playing=audioRequested&&radio::validStreamUrl(nowPlayingUrl);
+        savePresetSlot(index,playing?nowPlayingId:station.id,playing?nowPlayingName:station.displayName,
+                       playing?nowPlayingCountry:station.country,playing?nowPlayingUrl:station.urls[0],
+                       playing?nowPlayingBitrate:station.bitrate);
+        return;
+    }
     const auto* slot=presets.get(index);
     char msg[48];
-    if(save){
-        const int idx=globeState.aimIdx>=0&&currentView==ui::View::Globe&&roamer_mode()==0?
-            globeState.aimIdx:roamer_selected();
-        const auto& station=catalog::get(idx);
-        const bool playing=audioRequested&&nowPlayingUrl[0]&&radio::validStreamUrl(nowPlayingUrl);
-        const auto old=*slot;
-        char name[sizeof(slot->name)];
-        ui::copyTrunc(name,sizeof(name),playing?nowPlayingName:station.displayName,sizeof(name)-1);
-        if(!presets.set(index,playing?nowPlayingId:station.id,name,
-                        playing?nowPlayingCountry:station.country,playing?nowPlayingUrl:station.urls[0],
-                        playing?nowPlayingBitrate:station.bitrate)){
-            setNotice("MEM SAVE FAILED");return;
-        }
-        if(!persistPreset(index,old)){setNotice("MEM SAVE FAILED");return;}
-        snprintf(msg,sizeof(msg),"SAVED MEM %u",index+1);
-    } else if(!slot->occupied){
+    if(!slot->occupied){
         snprintf(msg,sizeof(msg),"MEM %u EMPTY",index+1);
     } else if(radio::play(slot->url,slot->bitrate)){
         setNowPlaying(slot->id,slot->name,slot->country,slot->url,slot->bitrate);
@@ -378,7 +435,7 @@ void buildBrowserItems(unsigned tab,ui::BrowserItem* items,unsigned& countOut) {
         countOut=sdTrackCount;
     } else if(tab<catalog::bankCount()){
         unsigned n=catalog::bankSize(tab);
-        if(n>favorites::capacity)n=favorites::capacity;
+        if(n>catalog::MAX_ACTIVE)n=catalog::MAX_ACTIVE;
         for(unsigned i=0;i<n;++i){
             const auto& s=catalog::bankStation(tab,i);
             items[i]={s.displayName,s.country,s.bitrate,isFavId(s.id),
@@ -394,7 +451,7 @@ void buildBrowserItems(unsigned tab,ui::BrowserItem* items,unsigned& countOut) {
         countOut=favCacheCount;
     } else if(catalogView==CatalogView::Directory||catalogView==CatalogView::Search){
         unsigned n=catalog::count();
-        if(n>favorites::capacity)n=favorites::capacity;
+        if(n>catalog::MAX_ACTIVE)n=catalog::MAX_ACTIVE;
         for(unsigned i=0;i<n;++i){
             const auto& s=catalog::get(i);
             items[i]={s.displayName,s.country,s.bitrate,isFavId(s.id),
@@ -405,6 +462,12 @@ void buildBrowserItems(unsigned tab,ui::BrowserItem* items,unsigned& countOut) {
 }
 
 void openBrowser() {
+    initialGlobePopulated=true;
+    if(activeExploreGen&&activeExploreGen==initialExploreGen){
+        catalog::cancelExploreRelayAsync();
+        activeExploreGen=0;globeState.scanning=false;
+        startupSelection=nullptr;
+    }
     refreshFavCache();
     if(manualMode){
         browserTab=sdBrowserTab();browserCursor=0;refreshSdTracks();
@@ -462,7 +525,10 @@ void tuneFromBrowser() {
 
 void finishSearch(bool online,unsigned total=0) {
     searchExecuted=true;
-    if(!online)total=catalog::searchLocal(searchQuery,12);
+    if(!online){
+        searchOffset=0;searchPageSize=catalog::MAX_ACTIVE;
+        total=catalog::searchLocal(searchQuery,catalog::MAX_ACTIVE);
+    }
     searchTotal=total;
     if(total){
         catalogView=CatalogView::Search;
@@ -473,6 +539,7 @@ void finishSearch(bool online,unsigned total=0) {
 }
 
 void runSearch(unsigned offset) {
+    if(!offset)searchPageSize=catalog::MAX_ACTIVE;
     searchOffset=offset;searchExecuted=false;searchCursor=0;searchTotal=0;
     globeState.exploreMode=false;explorePending=false;
     catalog::cancelExploreRelayAsync();
@@ -485,6 +552,13 @@ void runSearch(unsigned offset) {
 
 static void present();
 
+void showScanNotice(unsigned total) {
+    char msg[24];
+    if(exploredPage==1)snprintf(msg,sizeof(msg),"SCAN: %u / %u",catalog::count(),total);
+    else snprintf(msg,sizeof(msg),"%u MORE (P%u)",catalog::count(),exploredPage);
+    setNotice(msg);
+}
+
 // Populate the globe viewport with up to 24 spatially spread stations around
 // the crosshair (lon, lat, zoom) asynchronously without blocking input or audio.
 bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false,bool publicDirectory=false) {
@@ -495,6 +569,11 @@ bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false,bool 
     const bool lanOk=radio::relayConfigured()&&network::status()==network::Connected;
     const bool inBackoff=!forceToast&&relayExploreBackoffUntil&&int32_t(relayExploreBackoffUntil-now)>0;
     if((lanOk&&!inBackoff)||publicDirectory){
+        if(activeExploreGen&&pendingExplorePage==page&&pendingPublicExplore==publicDirectory&&
+           lon==pendingExploreLon&&lat==pendingExploreLat&&zoom==pendingExploreZoom){
+            pendingExploreToast|=forceToast;
+            return true;
+        }
         uint32_t gen=publicDirectory?catalog::startExploreAsync(lon,lat,page):
             catalog::startExploreRelayAsync(radio::relayUrl(),lon,lat,zoom,page);
         if(gen){
@@ -507,12 +586,13 @@ bool scanCurrentViewport(catalog::DirectoryPage page,bool forceToast=false,bool 
         }
     }
     // Offline, Direct mode, or relay temporarily backed off: instantly load 24 nearby built-in presets.
-    if(page==catalog::DirectoryPage::First&&catalog::loadNearbyLocal(lon,lat,24)){
+    if(page==catalog::DirectoryPage::First&&catalog::loadNearbyLocal(lon,lat)){
         catalogView=CatalogView::Directory;
         globeState.exploreMode=true;
+        exploredSource=ExploreSource::Local;exploredPage=1;
         lastExploredLon=lon;lastExploredLat=lat;lastExploredZoom=zoom;
         installCatalogKeepCamera();
-        if(forceToast)setNotice("24 NEARBY PRESETS",1500);
+        if(forceToast)showScanNotice(catalog::count());
         return true;
     }
     return false;
@@ -570,18 +650,70 @@ void setTheme(uint8_t theme,uint32_t now) {
     globeNeedsPush=true;dirty=true;
 }
 
+struct CameraFocus {
+    uint32_t startedAt=0;
+    float fromLon=0,fromLat=0,targetLon=0,targetLat=0;
+    int fromZoom=0,targetZoom=0;
+    bool active=false;
+};
+CameraFocus remoteFocus;
+
+void startRemoteFocus(const catalog::RemoteCommand& cmd,uint32_t now) {
+    if(manualMode)return;
+    catalog::cancelExploreRelayAsync();
+    activeExploreGen=activeSearchGen=activeRandomGen=0;
+    initialGlobePopulated=true;
+    explorePending=false;
+    globeState.scanning=false;
+    if(roamer_mode()!=0)roamer_input(TOGGLE_SCENE);
+    currentView=ui::View::Globe;
+    remoteFocus={now,roamer_longitude(),roamer_latitude(),cmd.lon,std::clamp(cmd.lat,-80.f,80.f),
+                 roamer_zoom_level(),cmd.zoom,true};
+    globeState.exploreMode=true;
+    globeNeedsPush=true;dirty=true;
+}
+
+void updateRemoteFocus(uint32_t now) {
+    if(!remoteFocus.active)return;
+    if(currentView!=ui::View::Globe||roamer_mode()!=0){
+        remoteFocus.active=false;
+        return;
+    }
+    const float elapsed=std::min((now-remoteFocus.startedAt)/360.f,1.f);
+    const float t=elapsed*elapsed*(3.f-2.f*elapsed);
+    const float lon=remoteFocus.fromLon+longitudeDelta(remoteFocus.targetLon,remoteFocus.fromLon)*t;
+    const float lat=remoteFocus.fromLat+(remoteFocus.targetLat-remoteFocus.fromLat)*t;
+    const int zoom=lroundf(remoteFocus.fromZoom+(remoteFocus.targetZoom-remoteFocus.fromZoom)*t);
+    roamer_zoom(zoom-roamer_zoom_level());
+    roamer_orbit(longitudeDelta(lon,roamer_longitude()),lat-roamer_latitude());
+    globeNeedsPush=true;dirty=true;
+    if(elapsed>=1.f){
+        remoteFocus.active=false;
+        scanCurrentViewport(catalog::DirectoryPage::First,true);
+    }
+}
+
 void serviceRemote(uint32_t now) {
     const bool enabled=radio::relayConfigured()&&radio::relayEnabled()&&network::status()==network::Connected;
-    catalog::configureRemote(radio::relayUrl(),enabled);
+    catalog::configureRemote(radio::relayUrl(),enabled,now-lastInteraction<5000);
+    updateRemoteFocus(now);
     static bool posted=false;
+    static bool relayWasEnabled=false;
+    static float cameraLon=0,cameraLat=0;
+    static int cameraZoom=-1;
+    static uint32_t cameraChangedAt=0;
     static uint32_t lastMetricsAt=0;
     static catalog::RemoteState last{};
-    if(!enabled){posted=false;polledTitle[0]=0;return;}
+    if(!enabled){posted=false;relayWasEnabled=false;polledTitle[0]=0;return;}
+    if(!relayWasEnabled){
+        relayWasEnabled=true;
+        presetsSyncPending=true;
+    }
     const auto cmd=catalog::takeRemoteCommand(polledTitle,sizeof(polledTitle));
     using Action=catalog::RemoteAction;
     switch(cmd.action){
         case Action::Tune: {
-            const unsigned hint=std::clamp(cmd.value,32,320);
+            const unsigned hint=std::clamp(cmd.bitrate,32u,320u);
             if(radio::play(cmd.url,hint)){
                 setNowPlaying("remote",cmd.name[0]?cmd.name:"RADIO",cmd.country,cmd.url,hint);
                 audioRequested=true;
@@ -606,19 +738,36 @@ void serviceRemote(uint32_t now) {
         }
         case Action::Record: toggleRecording(cmd.value);break;
         case Action::Random: randomTeleport();break;
-        case Action::PresetSave: usePreset(cmd.value,true);break;
-        case Action::PresetRecall: usePreset(cmd.value,false);break;
-        case Action::PresetClear: {
-            const auto old=*presets.get(cmd.value);
-            presets.clear(cmd.value);
-            setNotice(persistPreset(cmd.value,old)?"MEM CLEARED":"MEM SAVE FAILED");
+        case Action::Preset: usePreset(cmd.value,false);break;
+        case Action::SaveCurrentPreset: usePreset(cmd.value,true);break;
+        case Action::SavePreset:
+            savePresetSlot(cmd.value,"remote",cmd.name[0]?cmd.name:"RADIO",cmd.country,cmd.url,
+                           std::clamp(cmd.bitrate,32u,320u));
             break;
-        }
-        case Action::Theme: setTheme(cmd.value,now);break;
+        case Action::ClearPreset: clearPresetSlot(cmd.value);break;
+        case Action::Theme: setTheme(cmd.value<0?currentTheme+1:cmd.value,now);break;
+        case Action::Focus: startRemoteFocus(cmd,now);break;
         case Action::None: break;
     }
     if(cmd.action!=Action::None)roamer_volume(radio::volume()*10,radio::muted());
+    static uint32_t lastPresetQueueAt=0;
+    if(presetsSyncPending&&now-lastPresetQueueAt>=100){
+        lastPresetQueueAt=now;
+        if(catalog::publishRemotePresets(presets))presetsSyncPending=false;
+    }
+    const float lon=roamer_longitude(),lat=roamer_latitude();
+    const int zoom=roamer_zoom_level();
+    if(lon!=cameraLon||lat!=cameraLat||zoom!=cameraZoom){
+        cameraLon=lon;cameraLat=lat;cameraZoom=zoom;
+        cameraChangedAt=now;
+    }
+    const bool cameraSettled=!posted||(!remoteFocus.active&&now-cameraChangedAt>=400);
+    const bool cameraChanged=cameraSettled&&(cameraLon!=last.lon||cameraLat!=last.lat||cameraZoom!=last.zoom);
     catalog::RemoteState snapshot{};
+    snapshot.lon=cameraSettled?cameraLon:last.lon;
+    snapshot.lat=cameraSettled?cameraLat:last.lat;
+    snapshot.zoom=cameraSettled?cameraZoom:last.zoom;
+    snapshot.view=static_cast<unsigned>(currentView);
     snapshot.playing=audioRequested;
     if(audioRequested){
         strlcpy(snapshot.station,nowPlayingName,sizeof(snapshot.station));
@@ -640,11 +789,15 @@ void serviceRemote(uint32_t now) {
     const auto stats=radio::stats();
     snapshot.buffered=stats.buffered;snapshot.capacity=stats.bufferCapacity;
     snapshot.underruns=stats.underruns;snapshot.reconnects=stats.reconnects;
-    const bool refreshMetrics=audioRequested&&now-lastMetricsAt>=2000;
-    if(!posted||refreshMetrics||memcmp(snapshot.presets,last.presets,sizeof(snapshot.presets))||
+    snapshot.sd=stats.sdActive;
+    snapshot.bufPct=ui::bufferPercent(stats);
+    const bool refreshMetrics=now-lastMetricsAt>=(audioRequested?2000u:30000u);
+    if(!posted||refreshMetrics||cameraChanged||snapshot.view!=last.view||snapshot.sd!=last.sd||
+       memcmp(snapshot.presets,last.presets,sizeof(snapshot.presets))||
        strcmp(snapshot.station,last.station)||strcmp(snapshot.url,last.url)||
        snapshot.playing!=last.playing||snapshot.vol!=last.vol||snapshot.muted!=last.muted||
        snapshot.eq!=last.eq||snapshot.sleepMin!=last.sleepMin||snapshot.rec!=last.rec||snapshot.theme!=last.theme){
+        snapshot.rssi=std::clamp<int>(WiFi.RSSI(),-120,0);
         if(catalog::publishRemoteState(snapshot)){posted=true;last=snapshot;lastMetricsAt=now;}
     }
 }
@@ -704,7 +857,7 @@ static void present() {
     const bool hasLock=!manualMode&&!skyMode&&globeState.aimIdx>=0&&globeState.aimIdx<int(catalog::count());
     const bool openExplore=!manualMode&&!skyMode&&globeState.exploreMode&&!hasLock;
     const unsigned displayIdx=hasLock?unsigned(globeState.aimIdx):unsigned(roamer_selected());
-    const auto& cur=catalog::get(displayIdx);
+    const auto& cur=!hasLock&&startupSelection?*startupSelection:catalog::get(displayIdx);
     const bool isTargetPlaying=audioRequested&&nowPlayingId[0]&&(manualMode?!strcmp(nowPlayingId,"manual"):favorites::sameId(cur.id,nowPlayingId));
     const bool playingDiff=audioRequested&&nowPlayingId[0]&&!isTargetPlaying;
 
@@ -768,7 +921,7 @@ static void present() {
         tabNames[catalog::bankCount()]="FAVS";
         tabNames[catalog::bankCount()+1]=(catalogView==CatalogView::Search)?"SEARCH":"AREA";
         tabNames[sdBrowserTab()]="SD";
-        ui::BrowserItem items[radio::sdTrackLimit];
+        ui::BrowserItem items[std::max<unsigned>(radio::sdTrackLimit,catalog::MAX_ACTIVE)];
         unsigned ic=0;
         buildBrowserItems(browserTab,items,ic);
         if(ic&&browserCursor>=ic)browserCursor=ic-1;
@@ -777,11 +930,11 @@ static void present() {
         return;
     }
     if(currentView==ui::View::Search){
-        ui::BrowserItem items[favorites::capacity];
+        ui::BrowserItem items[catalog::MAX_ACTIVE];
         unsigned ic=0;
         if(searchExecuted&&catalogView==CatalogView::Search){
             unsigned n=catalog::count();
-            if(n>favorites::capacity)n=favorites::capacity;
+            if(n>catalog::MAX_ACTIVE)n=catalog::MAX_ACTIVE;
             for(unsigned i=0;i<n;++i){
                 const auto& s=catalog::get(i);
                 items[i]={s.displayName,s.country,s.bitrate,isFavId(s.id),
@@ -791,7 +944,7 @@ static void present() {
         }
         if(ic&&searchCursor>=ic)searchCursor=ic-1;
         const bool onlineScope=radio::relayConfigured()&&network::status()==network::Connected;
-        ui::composeSearchScreen(screenBuf,searchQuery,searchEditing,onlineScope,searchTotal,searchOffset,
+        ui::composeSearchScreen(screenBuf,searchQuery,searchEditing,onlineScope,searchTotal,searchOffset/searchPageSize+1,
                                 searchExecuted,items,ic,searchCursor,nowPlayingName,audio,activeSearchGen!=0);
         screenBuf.pushSprite(&d,0,0);
         return;
@@ -866,12 +1019,12 @@ void setup() {
         } else if(isFavId(last.c_str())&&loadFavoriteView()){
             installCatalogToGlobe(last.c_str());
         } else {
-            catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24);
+            catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude());
             catalogView=CatalogView::Directory;
             installCatalogKeepCamera();
         }
     } else if(!manualMode){
-        catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24);
+        catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude());
         catalogView=CatalogView::Directory;
         installCatalogKeepCamera();
     } else {
@@ -885,7 +1038,7 @@ void setup() {
     audioConfigured=network::configured();
     roamer_network_status(network::status());
     if(!audioReady)roamer_audio_status(7,0,0);
-    Serial.printf("Pixel Roamer 0.26\n");
+    Serial.printf("Pixel Roamer v0.26\n");
 }
 
 void loop() {
@@ -956,11 +1109,13 @@ void loop() {
 
     // Once Wi-Fi comes online with LAN relay, enrich the initial globe view with 24 live beacons!
     if(!initialGlobePopulated&&!manualMode&&currentView==ui::View::Globe&&
-       radio::relayConfigured()&&network::status()==network::Connected&&!anyPressed){
-        initialGlobePopulated=true;
-        if(catalogView==CatalogView::Directory){
-            scanCurrentViewport(catalog::DirectoryPage::First,false);
-        }
+       radio::relayConfigured()&&network::status()==network::Connected&&!anyPressed&&
+       !activeExploreGen&&!activeRandomGen&&!explorePending&&
+       (!relayExploreBackoffUntil||int32_t(now-relayExploreBackoffUntil)>=0)){
+        if(catalogView==CatalogView::Bank)startupSelection=&catalog::get(roamer_selected());
+        scanCurrentViewport(catalog::DirectoryPage::First);
+        initialExploreGen=activeExploreGen;
+        if(!activeExploreGen)relayExploreBackoffUntil=now+15000u;
     }
 
     // Dedicated text-input handler while typing in Search view.
@@ -1063,8 +1218,11 @@ void loop() {
         if(newlyPressed&(1ull<<35))setEq(static_cast<EqPreset>((unsigned(radio::eq())+1)%unsigned(EqPreset::Count)));
         if(newlyPressed&(1ull<<36))toggleRecording();
         for(unsigned i=0;i<preset_slots::Table::capacity;++i){
-            if(newlyPressed&(1ull<<(46+i)))usePreset(i,true);
-            else if(newlyPressed&(1ull<<(37+i)))usePreset(i,kstate.shift);
+            const bool shiftedDigit=newlyPressed&(1ull<<(46+i));
+            const bool plainDigit=newlyPressed&(1ull<<(37+i));
+            if(!shiftedDigit&&!plainDigit)continue;
+            if(kstate.fn&&kstate.shift)clearPresetSlot(i);
+            else usePreset(i,shiftedDigit||kstate.shift);
         }
 
         // Global view / utility keys
@@ -1151,8 +1309,8 @@ void loop() {
             }
             if(n&&((newlyPressed&(1u<<UP))||(repeat&&(keys&(1u<<UP))))){searchCursor=(searchCursor+n-1)%n;dirty=true;}
             if(n&&((newlyPressed&(1u<<DOWN))||(repeat&&(keys&(1u<<DOWN))))){searchCursor=(searchCursor+1)%n;dirty=true;}
-            if((newlyPressed&(1u<<LEFT))&&searchOffset>=12){runSearch(searchOffset-12);dirty=true;}
-            if((newlyPressed&(1u<<RIGHT))&&searchOffset+12<searchTotal){runSearch(searchOffset+12);dirty=true;}
+            if((newlyPressed&(1u<<LEFT))&&searchOffset>=searchPageSize){runSearch(searchOffset-searchPageSize);dirty=true;}
+            if((newlyPressed&(1u<<RIGHT))&&searchOffset+searchPageSize<searchTotal){runSearch(searchOffset+searchPageSize);dirty=true;}
             if((newlyPressed&(1u<<FOCUS))&&n){
                 roamer_select(int(searchCursor));
                 if(network::status()!=network::Connected){network::open();network::render();}
@@ -1178,25 +1336,31 @@ void loop() {
             }
         } else if(currentView==ui::View::Globe){
             if((newlyPressed&(1u<<31))&&!manualMode){
+                remoteFocus.active=false;
                 randomTeleport();
             }
-            // Manual region refresh / pagination (B = scan now, V / Shift+V = next/prev 24)
+            // B scans a new viewport or advances a completed scan in the same viewport.
             if((newlyPressed&((1u<<13)|(1u<<14)|(1u<<25)))&&!manualMode){
-                auto s=radio::stats();
-                const auto page=newlyPressed&(1u<<25)?catalog::DirectoryPage::Previous:
-                    newlyPressed&(1u<<14)?catalog::DirectoryPage::Next:catalog::DirectoryPage::First;
+                remoteFocus.active=false;
+                const auto stats=radio::stats();
                 const bool lanOk=radio::relayConfigured()&&network::status()==network::Connected;
-                if(lanOk){
-                    explorePending=false;
-                    scanCurrentViewport(page,true);
-                } else if(s.idle&&(!audioRequested||s.state==radio::State::Error)&&network::status()==network::Connected){
-                    audioRequested=false;
-                    if(!scanCurrentViewport(page,true,true))setNotice("DIR UNAVAILABLE");
-                } else {
-                    scanCurrentViewport(catalog::DirectoryPage::First,true);
-                }
+                const bool publicOk=!lanOk&&stats.idle&&(!audioRequested||stats.state==radio::State::Error)&&
+                    network::status()==network::Connected;
+                const auto source=lanOk?ExploreSource::Relay:publicOk?ExploreSource::Public:ExploreSource::Local;
+                const bool hasPage=catalogView==CatalogView::Directory&&exploredSource==source&&source!=ExploreSource::Local;
+                const bool sameViewport=hasPage&&fabsf(longitudeDelta(roamer_longitude(),lastExploredLon))<1.f&&
+                    fabsf(roamer_latitude()-lastExploredLat)<1.f&&roamer_zoom_level()==lastExploredZoom;
+                using Page=catalog::DirectoryPage;
+                Page page=Page::First;
+                if(hasPage&&(newlyPressed&(1u<<25)))page=Page::Previous;
+                else if(sameViewport||(hasPage&&(newlyPressed&(1u<<14))))page=Page::Next;
+                explorePending=false;
+                if(page==Page::Previous&&exploredPage==1)setNotice("FIRST PAGE");
+                else if(!scanCurrentViewport(page,true,publicOk))setNotice("DIR UNAVAILABLE");
             }
             if((newlyPressed&(1ull<<24))&&!manualMode){
+                initialGlobePopulated=true;
+                remoteFocus.active=false;
                 explorePending=false;globeState.exploreMode=false;
                 catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
                 if(catalogView==CatalogView::Favorites){
@@ -1208,6 +1372,7 @@ void loop() {
             }
             for(int action=LEFT;action<=ZOOM_OUT;action++){
                 if((newlyPressed&(1ull<<action))||(action<=DOWN&&repeat&&(keys&(1ull<<action)))){
+                    if(action!=AUDIO_NOTICE&&action!=FAVORITE)remoteFocus.active=false;
                     if(action==AUDIO_NOTICE){
                         // SPACE: stop if playing, or play locked/selected station!
                         if(audioRequested&&radio::stats().state!=radio::State::Error){
@@ -1215,8 +1380,8 @@ void loop() {
                         } else if(network::status()!=network::Connected){
                             network::open();network::render();
                         } else if(audioReady){
-                            int idx=(globeState.aimIdx>=0&&roamer_mode()==0)?globeState.aimIdx:roamer_selected();
-                            audioRequested=playSelectedFromCatalog(unsigned(idx));
+                            audioRequested=globeState.aimIdx>=0&&roamer_mode()==0?
+                                playSelectedFromCatalog(globeState.aimIdx):startSelected();
                         }
                         dirty=true;continue;
                     }
@@ -1287,6 +1452,7 @@ void loop() {
                     // WITHOUT interrupting playback — press Enter to confirm & tune!
                     roamer_input(action);
                     if(action==NEXT||action==PREVIOUS){
+                        startupSelection=nullptr;
                         explorePending=false;
                         globeState.exploreMode=false;
                         catalog::cancelExploreRelayAsync();activeExploreGen=0;globeState.scanning=false;
@@ -1303,10 +1469,11 @@ void loop() {
         if(currentView!=ui::View::Search){
             catalog::cancelExploreRelayAsync();activeSearchGen=0;
         } else {
-            unsigned total=0;
-            const auto result=catalog::pollExploreRelayAsync(activeSearchGen,&total);
+            unsigned total=0,rows=0;
+            const auto result=catalog::pollExploreRelayAsync(activeSearchGen,&total,&rows);
             if(result!=catalog::AsyncExploreStatus::Pending){
                 activeSearchGen=0;
+                if(!searchOffset&&rows&&rows<searchPageSize)searchPageSize=rows;
                 finishSearch(result==catalog::AsyncExploreStatus::Applied,total);
             }
         }
@@ -1321,34 +1488,45 @@ void loop() {
 
     // Poll background non-blocking viewport scan (stale responses are discarded automatically).
     if(activeExploreGen){
-        auto st=catalog::pollExploreRelayAsync(activeExploreGen);
+        char preferred[37];
+        strlcpy(preferred,startupSelection?startupSelection->id:catalog::get(roamer_selected()).id,sizeof(preferred));
+        unsigned total=0;
+        auto st=catalog::pollExploreRelayAsync(activeExploreGen,&total);
         if(st==catalog::AsyncExploreStatus::Applied){
             activeExploreGen=0;
             globeState.scanning=false;
             relayExploreBackoffUntil=0;
+            if(!pendingPublicExplore)initialGlobePopulated=true;
             catalogView=CatalogView::Directory;
             globeState.exploreMode=true;
-            lastExploredLon=pendingExploreLon;
-            lastExploredLat=pendingExploreLat;
-            lastExploredZoom=pendingExploreZoom;
-            installCatalogKeepCamera();
-            if(pendingExploreToast)setNotice("AREA UPDATED",1400);
+            exploredSource=pendingPublicExplore?ExploreSource::Public:ExploreSource::Relay;
+            using Page=catalog::DirectoryPage;
+            if(pendingExplorePage==Page::First){
+                lastExploredLon=pendingExploreLon;
+                lastExploredLat=pendingExploreLat;
+                lastExploredZoom=pendingExploreZoom;
+                exploredPage=1;
+            } else if(pendingExplorePage==Page::Next)++exploredPage;
+            else if(exploredPage>1)--exploredPage;
+            installCatalogKeepCamera(preferred);
+            if(pendingExploreToast)showScanNotice(total);
         } else if(st==catalog::AsyncExploreStatus::Idle){
             activeExploreGen=0;globeState.scanning=activeRandomGen!=0;dirty=true;
         } else if(st==catalog::AsyncExploreStatus::Failed){
             activeExploreGen=0;
             globeState.scanning=false;
-            if(!pendingPublicExplore)relayExploreBackoffUntil=now+15000u;
+            if(!pendingPublicExplore&&pendingExplorePage==catalog::DirectoryPage::First)relayExploreBackoffUntil=now+15000u;
             // Automatic fallback to local 108-station nearby presets so globe stays populated!
             if(pendingExplorePage==catalog::DirectoryPage::First&&
-               catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude(),24)){
+               catalog::loadNearbyLocal(roamer_longitude(),roamer_latitude())){
                 catalogView=CatalogView::Directory;
                 globeState.exploreMode=true;
+                exploredSource=ExploreSource::Local;exploredPage=1;
                 lastExploredLon=roamer_longitude();
                 lastExploredLat=roamer_latitude();
                 lastExploredZoom=roamer_zoom_level();
-                installCatalogKeepCamera();
-                if(pendingExploreToast)setNotice("LOCAL 24 FALLBACK",1800);
+                installCatalogKeepCamera(preferred);
+                if(pendingExploreToast)setNotice("LOCAL PRESETS",1800);
             } else {
                 globeNeedsPush=true;dirty=true;
                 if(pendingExploreToast)setNotice(pendingPublicExplore?"DIR UNAVAILABLE":"NO MORE PAGES");
@@ -1363,8 +1541,7 @@ void loop() {
         explorePending=false;
         const float lon=roamer_longitude(),lat=roamer_latitude();
         const int zoom=roamer_zoom_level();
-        float dlon=fabsf(lon-lastExploredLon);
-        if(dlon>180.f)dlon=360.f-dlon;
+        const float dlon=fabsf(longitudeDelta(lon,lastExploredLon));
         const float dlat=fabsf(lat-lastExploredLat);
         const float minMove=28.f/float(1<<(zoom<6?zoom:6));
         if(zoom!=lastExploredZoom||dlon>=minMove||dlat>=minMove*0.75f){
@@ -1378,7 +1555,7 @@ void loop() {
         volumeSavePending=false;
     }
     if(stationSavePending&&now-stationChangedAt>=1800){
-        prefs.putString("stationId",selectedId());
+        prefs.putString("stationId",stationSaveId);
         stationSavePending=false;
     }
     if(themeSavePending&&now-themeChangedAt>=1800){

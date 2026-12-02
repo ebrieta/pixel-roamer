@@ -4,7 +4,7 @@
 
 专为 **M5Stack Cardputer ADV**（ESP32-S3，无 PSRAM，`240×135`）打造的掌上三维全球网络收音机。
 
-> **最新已打包固件：[`v0.25`](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25)** · App-only 固件：`firmware/PixelRoamer-v0.25-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
+> **最新已打包固件：[`v0.26`](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.26)** · App-only 固件：`firmware/PixelRoamer-v0.26-Cardputer-Adv.bin`（校验见 `firmware/SHA256SUMS`）
 
 ## 核心特性
 
@@ -16,7 +16,7 @@
 
 ## 快速上手
 
-1. **刷入固件**：从 [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.25) 下载 `PixelRoamer-v0.25-Cardputer-Adv.bin`，通过 **M5Launcher**（SD 卡或 WebUI OTA）刷入。镜像为 **App-only**，不会覆盖 M5Launcher。
+1. **刷入固件**：从 [Releases](https://github.com/ebrieta/pixel-roamer/releases/tag/v0.26) 下载 `PixelRoamer-v0.26-Cardputer-Adv.bin`，通过 **M5Launcher**（SD 卡或 WebUI OTA）刷入。镜像为 **App-only**，不会覆盖 M5Launcher。
 2. **连接 Wi-Fi**：开机按 `W` 输入 2.4 GHz Wi-Fi SSID 与密码（NVS 自动记忆）。
 3. **启用伴随中继**（可选但强烈推荐，详见 [tools/pve/README.md](tools/pve/README.md)）：
    ```sh
@@ -50,7 +50,7 @@
 
 ## 构建与测试
 
-已打包 ESP32-S3 固件（`v0.25`）：**RAM** `197,204 / 327,680 B`（`60.2%`）· **Flash** `1,443,737 / 3,342,336 B`（`43.2%`）。
+已打包 ESP32-S3 固件（`v0.26`）：**RAM** `203,112 / 327,680 B`（`62.0%`）· **Flash** `1,450,013 / 3,342,336 B`（`43.4%`）。
 
 ```sh
 # 主机全量回归测试

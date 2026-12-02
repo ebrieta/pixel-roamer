@@ -10,9 +10,12 @@ import os
 import pathlib
 import random
 import re
+import select
+import socket
 import shutil
 import sys
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -173,26 +176,35 @@ class Store:
     def __init__(self,data):
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._refresh_lock=threading.Lock()
+        self._web_lock=threading.Lock()
+        self._route_revision=0
         self._geo_index=self._build_geo_index(data)
+        self._positions_by_url=self._build_station_positions(self._geo_index)
     def _web_index(self):
-        # Reuse the relay's coordinate estimates, but preserve full web display names.
-        with self.lock:
-            if getattr(self, '_web_source', None) is self._geo_index:
+        # Indexing the directory should not hold up device reports or SSE snapshots.
+        with self._web_lock:
+            with self.lock:
+                source=self._geo_index
+                revision=self._route_revision
+                catalog_stations=self.data['stations']
+            if getattr(self,'_web_source',None) is source and self._web_revision==revision:
                 return self._web_entries, self._web_points
-            positions = {s['id']: (lo, la, exact) for s, lo, la, *_, exact, rank in self._geo_index}
-            stations = {s['id']: s for s, *_ in self._geo_index}
-            stations.update((s['id'], s) for s in self.data['stations'])
+            positions = {s['id']: (lo, la, exact) for s, lo, la, *_, exact, rank in source}
+            stations = {s['id']: s for s, *_ in source}
+            stations.update((s['id'], s) for s in catalog_stations)
             entries = {}
             points = []
             for uid, station in stations.items():
                 position = positions.get(uid)
                 city = station.get('city', '')
-                if position and not city:
-                    lo, la, _ = position
+                city_hints = []
+                if position:
+                    lo,la,_ = position
                     cc = station.get('countryCode')
-                    city = next((key.title() for key, x, y, country in CITY_HINTS
-                                 if (country is None or country == cc)
-                                 and abs(x-lo) < .18 and abs(y-la) < .18), '')
+                    city_hints = [key for key,x,y,country in CITY_HINTS
+                                  if (country is None or country==cc)
+                                  and abs(x-lo)<.18 and abs(y-la)<.18]
+                    if not city and city_hints:city=city_hints[0].title()
                 item = dict(id=uid, name=station['name'], deviceName=_readable_label(station)[0], city=city,
                             country=station.get('country', ''), cc=station.get('countryCode', ''),
                             genre=station.get('genre', ''), bitrate=station.get('bitrate', 128),
@@ -201,20 +213,23 @@ class Store:
                     lo, la, exact = position
                     item.update(lon=round(lo, 3), lat=round(la, 3), approximate=not exact)
                     points.append([uid, item['lon'], item['lat']])
+                item['timezone'] = station_timezone(station)
                 text = {key: str(item[key]).casefold() for key in ('name', 'city', 'genre', 'country', 'cc')}
-                text['all'] = ' '.join(text.values())
+                text['all'] = ' '.join((*text.values(),*city_hints))
                 entries[uid] = (item, text)
             self._web_entries, self._web_points = entries, {'points': points, 'total': len(entries)}
-            self._web_source = self._geo_index
+            self._web_source, self._web_revision = source, revision
             return entries, self._web_points
 
     def web_search(self, query, city, genre, offset):
         entries, _ = self._web_index()
-        terms = query.casefold().split()
+        translations={'爵士':'jazz','古典':'classical','新闻':'news','新聞':'news','摇滚':'rock',
+                      '搖滾':'rock','流行':'pop','电子':'electronic','電子':'electronic','氛围':'ambient'}
+        terms = [(term,translations.get(term,term)) for term in query.casefold().split()]
         city, genre = city.casefold().strip(), genre.casefold().strip()
         matches = [item for item, text in entries.values()
                    if city in text['city'] and genre in text['genre']
-                   and all(term in text['all'] for term in terms)]
+                   and all(term in text['all'] or alias in text['all'] for term,alias in terms)]
         return {'total': len(matches), 'stations': matches[offset:offset+24]}
 
     @staticmethod
@@ -296,6 +311,7 @@ class Store:
                 if station['id'] in old:
                     station['urls']=list(dict.fromkeys(station['urls']+old[station['id']]['urls']))[:3]
             index=self._build_geo_index(fresh)
+            positions=self._build_station_positions(index)
             if path is not None:
                 tmp=path.with_suffix('.tmp')
                 try:
@@ -306,7 +322,20 @@ class Store:
             with self.lock:
                 self.data=fresh
                 self._geo_index=index
+                self._positions_by_url=positions
             return fresh
+    @staticmethod
+    def _build_station_positions(index):
+        positions={}
+        for station,lon,lat,*_ in index:
+            point=dict(id=station['id'],lon=round(lon,3),lat=round(lat,3))
+            for route in station.get('urls',[]):
+                positions.setdefault(route,point)
+        return positions
+
+    def station_position(self,url):
+        return self._positions_by_url.get(url)
+
     def station_name(self,url):
         with self.lock:
             return next((s['name'] for s in self.data['stations'] if url in s.get('urls',[])),'')
@@ -367,6 +396,8 @@ class Store:
             return {'total':total,'inView':total,'offset':offset,
                     'stations':[self._compact(s,lo,la,1) for _,_,s,lo,la in page]}
         z=max(0,min(7,int(zoom)))
+        cone=(78,72,50,30,16,8,4,2)[z]
+        front=math.cos(math.radians(cone))
         radius=[39,60,100,160,256,410,656,1050][z]
         cell_px=[16,14,12,10,9,8,7,6][z]
         visible=[]
@@ -374,59 +405,43 @@ class Store:
             dl=lr-lo0;cd=math.cos(dl);sd=math.sin(dl)
             cz=cl*cd
             pz=sl*sa+cz*ca
-            if pz<=0.08:continue
+            if pz<front:continue
             px=cl*sd*radius
-            if px<-63 or px>63:continue
             py=-(sl*ca-cz*sa)*radius
-            if py<-63 or py>63:continue
             visible.append((px*px+py*py,px,py,(is_bad(s),)+qrank,s,lo,la))
         in_view=len(visible)
-        if visible:
-            cells={}
-            for dist2,px,py,qrank,s,lo,la in visible:
-                key=(int((px+67)//cell_px),int((py+67)//cell_px))
-                cells.setdefault(key,[]).append((qrank,dist2,s['id'],s,lo,la))
-            for bucket in cells.values():
-                bucket.sort(key=lambda item:(item[0],item[1],item[2]))
-            center_key=min(cells.keys(),key=lambda k:cells[k][0][1])
-            ordered=[]
-            hub_keys=[center_key]+sorted(
-                (k for k in cells if k!=center_key),
-                key=lambda k:(-len(cells[k]),cells[k][0][1])
-            )
-            remaining={}
-            for k in hub_keys:
-                bucket=cells[k]
-                c_count=len(bucket)
-                _,_,_,s,lo,la=bucket[0]
-                ordered.append((s,lo,la,c_count))
-                if c_count>1:
-                    remaining[k]=bucket[1:]
-            if remaining:
-                rem_keys=sorted(remaining.keys(),key=lambda k:remaining[k][0][1])
-                idx_pos=0
-                while remaining:
-                    next_keys=[]
-                    for k in rem_keys:
-                        b=remaining[k]
-                        _,_,_,s,lo,la=b.pop(0)
-                        ordered.append((s,lo,la,1))
-                        if b:next_keys.append(k)
-                        else:del remaining[k]
-                    rem_keys=next_keys
-                    idx_pos+=1
-                    if len(ordered)>=offset+limit+24 and idx_pos>0:break
-            page=ordered[offset:offset+limit]
-            return {'total':in_view,'inView':in_view,'offset':offset,'zoom':z,
-                    'stations':[self._compact(s,lo,la,c) for s,lo,la,c in page]}
-        nearest=[]
-        for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
-            dot=sl*sa+cl*ca*math.cos(lr-lo0)
-            nearest.append((-dot,(is_bad(s),)+qrank,s['id'],s,lo,la))
-        nearest.sort(key=lambda item:(item[0],item[1],item[2]))
-        page=nearest[offset:offset+limit]
-        return {'total':len(geo_index),'inView':0,'offset':offset,'zoom':z,
-                'stations':[self._compact(s,lo,la,1) for _,_,_,s,lo,la in page]}
+        cells={}
+        for dist2,px,py,qrank,s,lo,la in visible:
+            key=(int((px+67)//cell_px),int((py+67)//cell_px))
+            cells.setdefault(key,[]).append((qrank,dist2,s['id'],s,lo,la))
+        for bucket in cells.values():
+            bucket.sort(key=lambda item:(item[0],item[1],item[2]))
+        # Start near the view center, then choose cells farthest from those already shown.
+        # Keep one deterministic order for all pages, including subsequent passes through dense cells.
+        pending={key:math.inf for key in cells}
+        hub_keys=[]
+        if pending:
+            key=min(pending,key=lambda k:(cells[k][0][1],k))
+            while pending:
+                hub_keys.append(key)
+                del pending[key]
+                for other in pending:
+                    distance=(other[0]-key[0])**2+(other[1]-key[1])**2
+                    pending[other]=min(pending[other],distance)
+                if pending:
+                    key=max(pending,key=lambda k:(pending[k],len(cells[k]),k))
+        ordered=[]
+        for level in range(max(map(len,cells.values()),default=0)):
+            for key in hub_keys:
+                bucket=cells[key]
+                if level<len(bucket):
+                    _,_,_,s,lo,la=bucket[level]
+                    ordered.append((s,lo,la,len(bucket) if level==0 else 1))
+            if len(ordered)>=offset+limit:break
+            hub_keys=[key for key in hub_keys if len(cells[key])>level+1]
+        page=ordered[offset:offset+limit]
+        return {'total':in_view,'inView':in_view,'offset':offset,'zoom':z,
+                'stations':[self._compact(s,lo,la,c) for s,lo,la,c in page]}
     @staticmethod
     def _compact(s,lo=None,la=None,cluster=1):
         label,_=_readable_label(s)
@@ -498,7 +513,7 @@ class Store:
             self.checks[uid]={'ok':True,'expires':time.monotonic()+900}
             for station in self.data['stations']:
                 if station['id']==uid:station['urls']=list(dict.fromkeys([url]+station['urls']))[:3]
-            self._web_source=None
+            self._route_revision+=1
     def status(self,uid):
         with self.lock:return dict(self.health.get(uid,{'state':'idle'}))
     def routes(self,station):
@@ -594,6 +609,7 @@ class _FrameAligner:
 EQ_MODES=('FLAT','VOICE','WARM')
 SLEEP_MINUTES=(0,15,30,45,60)
 POLL_LIMIT=511
+DEVICE_STATUS_TTL=48
 
 
 def _json_bytes(data):
@@ -612,22 +628,83 @@ def _tune_url(value):
     return catalog.valid_url(value) and _text(value,383) and not any(c.isspace() for c in value)
 
 
-class NowPlayingState:
+def _coordinates(data):
+    return (type(data.get('lon')) in (int,float) and -180<=data['lon']<=180
+            and type(data.get('lat')) in (int,float) and -90<=data['lat']<=90
+            and _integer(data.get('zoom'),0,7))
+
+
+def _preset(slot, data=None):
+    data={} if data is None else data
+    url=data.get('url','')
+    occupied=data.get('occupied',bool(url))
+    if (not _integer(slot,1,9) or type(occupied) is not bool
+            or (occupied and not _tune_url(url))):
+        raise ValueError('Invalid preset')
+    if not occupied:
+        return dict(slot=slot,occupied=False,id='',name='',country='',url='',bitrate=0)
+    for field,limit in (('id',128),('name',120),('country',40)):
+        if not _text(data.get(field,''),limit):
+            raise ValueError('Invalid preset metadata')
+    bitrate=data.get('bitrate',0)
+    if not _integer(bitrate,0,320):raise ValueError('Invalid preset bitrate')
+    return dict(slot=slot,occupied=True,id=data.get('id',''),name=data.get('name',''),
+                country=data.get('country',''),url=url,bitrate=bitrate)
+
+
+class EventStream:
     def __init__(self):
+        self.changed=threading.Condition()
+        self.subscribers=set()
+        self.closed=False
+
+    def publish(self,*events):
+        pending=dict.fromkeys(events)
+        with self.changed:
+            for subscriber in self.subscribers:
+                subscriber.pending.update(pending)
+            self.changed.notify_all()
+
+
+class EventSubscriber:
+    def __init__(self):
+        self.pending={}
+
+
+class NowPlayingState:
+    def __init__(self, publish=None, presets_path=None):
         self.lock=threading.Lock()
         self.history=collections.deque(maxlen=100)
         self.commands=collections.deque(maxlen=16)
         self.seq=0
         self.device={}
         self.device_seen_at=0
+        self.publish=publish or (lambda *events:None)
+        self.presets_path=presets_path
+        self.slots={slot:_preset(slot) for slot in range(1,10)}
+        self.presets_rev=0
+        if presets_path is not None:
+            try:
+                saved=json.loads(presets_path.read_text(encoding='utf-8'))
+                updates=self._preset_rows(saved['slots'] if 'slots' in saved else saved['presets'])
+                revision=saved.get('rev',0)
+                if type(revision) is not int or revision<0:raise ValueError('Invalid preset revision')
+            except (OSError,ValueError,TypeError,KeyError,RecursionError):
+                pass
+            else:
+                self.slots.update(updates)
+                self.presets_rev=revision
         self.current=dict(title='',station='',url='',updatedAt=0)
         self.active=None
+        self.relay_generation=0
         self.tune_names={}
         self.relay_health=None
 
-    def begin(self,url,station,health=None):
+    def begin(self,url,station,health=None,*,generation=None):
         token=object()
         with self.lock:
+            # A stopped relay can finish its upstream handshake after ADV has moved on.
+            if generation is not None and generation!=self.relay_generation:return token
             # A fallback relay URL still gets its catalog label when the device
             # reports a different source from a previous tune.
             if self.device.get('url')==url and self.device.get('station'):
@@ -637,6 +714,7 @@ class NowPlayingState:
             self.relay_health=health
             if self.current['url']!=url or self.current['station']!=station:
                 self.current=dict(title='',station=station,url=url,updatedAt=int(time.time()))
+        self.publish('state')
         return token
 
     def title(self,token,title):
@@ -647,10 +725,13 @@ class NowPlayingState:
             if title:
                 self.history.appendleft(dict(ts=ts,station=self.current['station'],
                                              url=self.current['url'],title=title))
+        if title:self.publish('state','history')
+        else:self.publish('state')
 
     def now(self):
         with self.lock:
             packet = dict(self.current,device=dict(self.device),deviceSeenAt=self.device_seen_at)
+            if self.device.get('playing') is False:packet['title']=''
             health = self.relay_health
         return dict(packet, relay=health() if health else None)
 
@@ -659,10 +740,18 @@ class NowPlayingState:
 
     def clear(self):
         with self.lock:self.history.clear()
+        self.publish('state','history')
 
     def report(self,data):
         validators={
             'playing':lambda v:type(v) is bool,
+            'lon':lambda v:type(v) in (int,float) and -180<=v<=180,
+            'lat':lambda v:type(v) in (int,float) and -90<=v<=90,
+            'zoom':lambda v:_integer(v,0,7),
+            'bufPct':lambda v:_integer(v,0,100),
+            'sd':lambda v:type(v) is bool,
+            'rssi':lambda v:_integer(v,-120,0),
+            'view':lambda v:_integer(v,0,5),
             'station':lambda v:_text(v,120),
             'url':lambda v:v=='' or _tune_url(v),
             'vol':lambda v:_integer(v,0,100),
@@ -685,9 +774,11 @@ class NowPlayingState:
             was_playing=self.device.get('playing')
             self.device.update(data)
             self.device_seen_at=int(time.time())
-            if data.get('playing') is False and was_playing and self.current['url']==previous_url:
+            if data.get('playing') is False and was_playing is not False:
+                self.relay_generation+=1
                 self.active=None
-                if self.current['title']:self.current.update(title='',updatedAt=int(time.time()))
+                self.relay_health=None
+                if self.current['title']:self.current.update(title='',updatedAt=self.device_seen_at)
             url=self.device.get('url')
             station=self.device.get('station')
             if self.device.get('playing') and url and url!=previous_url and url!=self.current['url']:
@@ -695,15 +786,83 @@ class NowPlayingState:
                 self.current=dict(title='',station=station or '',url=url,updatedAt=int(time.time()))
             elif url==self.current['url'] and station:
                 self.current['station']=station
+        self.publish('state')
+
+    @staticmethod
+    def _preset_rows(rows):
+        if not isinstance(rows,list) or len(rows)>9:
+            raise ValueError('Expected up to nine preset slots')
+        updates={}
+        for row in rows:
+            if not isinstance(row,dict):raise ValueError('Invalid preset')
+            preset=_preset(row.get('slot'),row)
+            slot=preset['slot']
+            if slot in updates:raise ValueError('Duplicate preset slot')
+            updates[slot]=preset
+        return updates
+
+    def _preset_snapshot(self):
+        return {'slots':list(self.slots.values()),'rev':self.presets_rev}
+
+    def presets(self):
+        with self.lock:return self._preset_snapshot()
+
+    def _commit_presets(self,slots):
+        if slots==self.slots:return False
+        self.slots=slots
+        self.presets_rev+=1
+        self._save_presets()
+        return True
+
+    def _save_presets(self):
+        if self.presets_path is None:return
+        tmp=None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.presets_path.parent,delete=False) as file:
+                tmp=pathlib.Path(file.name)
+                file.write(_json_bytes(self._preset_snapshot()))
+            tmp.replace(self.presets_path)
+        except OSError:
+            pass
+        finally:
+            if tmp is not None:
+                try:tmp.unlink(missing_ok=True)
+                except OSError:pass
+
+    def update_presets(self,data):
+        if set(data) in ({'presets'},{'slots'}):
+            updates=self._preset_rows(next(iter(data.values())))
+            replace=True
+        else:
+            preset=_preset(data.get('slot'),data)
+            updates={preset['slot']:preset}
+            replace=False
+        with self.lock:
+            slots={slot:_preset(slot) for slot in range(1,10)} if replace else self.slots.copy()
+            slots.update(updates)
+            changed=self._commit_presets(slots)
+            snapshot=self._preset_snapshot()
+        if changed:self.publish('state','presets')
+        return snapshot
 
     def submit(self,data):
         cmd=data.get('cmd')
         if not isinstance(cmd,str):raise ValueError('Invalid command')
         fields=set(data)-{'cmd'}
-        if cmd=='tune':
-            valid=(fields<={'url','name','country','bitrate'} and _tune_url(data.get('url'))
+        preset=None
+        if cmd in ('tune','save_preset'):
+            tune_fields={'url','name','country','bitrate'}
+            if cmd=='save_preset':tune_fields.add('slot')
+            valid=(fields<=tune_fields and _tune_url(data.get('url'))
                    and _text(data.get('name',''),120) and _text(data.get('country',''),40)
                    and _integer(data.get('bitrate',0),0,320))
+            if cmd=='save_preset' and valid:
+                preset=_preset(data.get('slot'),data)
+        elif cmd=='clear_preset':
+            valid=fields=={'slot'} and _integer(data['slot'],1,9)
+            if valid:preset=_preset(data['slot'])
+        elif cmd=='focus':
+            valid=fields=={'lon','lat','zoom'} and _coordinates(data)
         elif cmd=='volume':
             valid=fields=={'value'} and _integer(data['value'],-1,100)
         elif cmd=='eq':
@@ -714,8 +873,8 @@ class NowPlayingState:
             valid=not fields or (fields=={'value'} and type(data['value']) is bool)
         else:
             valid=cmd in ('stop','random') and not fields
-            if cmd in ('presetSave','presetRecall','presetClear','theme'):
-                low, high = (0, 3) if cmd=='theme' else (1, 9)
+            if cmd in ('presetSave','presetRecall','presetClear','preset','theme'):
+                low, high = (-1, 3) if cmd=='theme' else (1, 9)
                 valid=fields=={'value'} and _integer(data['value'],low,high)
         if not valid:raise ValueError('Invalid command fields')
         with self.lock:
@@ -726,12 +885,15 @@ class NowPlayingState:
             self.commands.append((seq,data))
             if cmd=='tune':
                 self.tune_names={data['url']:data.get('name','')}
-            return seq
+            changed=preset is not None and self._commit_presets({**self.slots,preset['slot']:preset})
+        if changed:self.publish('state','presets')
+        else:self.publish('state')
+        return seq
 
     def poll(self,since):
         with self.lock:
             packet=dict(seq=self.seq,cmd=self.commands[-1][1] if since<self.seq else None,
-                        title=self.current['title'])
+                        title='' if self.device.get('playing') is False else self.current['title'])
         budget=POLL_LIMIT-len(_json_bytes(dict(packet,title='')))
         title=packet['title']
         while title and len(_json_bytes(title))-2>budget:title=title[:-1]
@@ -752,6 +914,7 @@ class BufferedRelay:
         self.station=station
         self.hls=hls
         self._metadata_token=None
+        self._relay_generation=metadata.relay_generation if metadata is not None else None
         self.allow_private=allow_private
         self.buffer_bytes=max(32*1024,int(buffer_bytes))
         self.transcode_kbps=max(0,int(transcode_kbps))
@@ -799,7 +962,8 @@ class BufferedRelay:
     def _register_metadata(self,parser=None):
         if self.metadata is None or self._stop.is_set():return
         if self._metadata_token is None:
-            self._metadata_token=self.metadata.begin(self.url,self.station,self.health)
+            self._metadata_token=self.metadata.begin(self.url,self.station,self.health,
+                                                     generation=self._relay_generation)
         else:
             self.reconnects+=1
         if parser is not None:
@@ -1001,28 +1165,171 @@ REMOTE_FILES = {f'/remote/{name}': (catalog.ROOT/'tools'/'remote'/name, mime)
                     'recordings.mjs': 'text/javascript',
                 }.items()}
 REMOTE_FILES.update({
-    '/remote': (catalog.ROOT/'tools/remote/index.html', 'text/html'),
+    '/remote': (catalog.ROOT/'tools/web/remote.html', 'text/html'),
+    '/remote/remote.css': (catalog.ROOT/'tools/web/remote.css', 'text/css'),
+    '/remote/remote.js': (catalog.ROOT/'tools/web/remote.js', 'text/javascript'),
+    '/remote/legacy': (catalog.ROOT/'tools/remote/index.html', 'text/html'),
+    '/remote/legacy.css': (catalog.ROOT/'tools/remote/remote.css', 'text/css'),
     '/remote/land.json': (catalog.ROOT/'assets/ne_110m_land.geojson', 'application/json'),
 })
 
 
+def _land_data():
+    def round_positions(value):
+        if isinstance(value,list):return [round_positions(item) for item in value]
+        return round(value,4)
+    source=json.loads(REMOTE_FILES['/remote/land.json'][0].read_bytes())
+    for feature in source['features']:
+        geom=feature['geometry']
+        geom['coordinates']=round_positions(geom['coordinates'])
+    return source
+
+
+def _light_data(store):
+    path=catalog.ROOT/'include/night_lights.inc'
+    try:
+        tuples=re.findall(r'\{(-?\d+),(-?\d+),(-?\d+),(\d+)\}',path.read_text())
+    except FileNotFoundError:
+        tuples=[]
+    if tuples:
+        points=[list(map(int,point)) for point in tuples[:1600]]
+    else:
+        bins=collections.Counter()
+        with store.lock:
+            index=store._geo_index
+        for station,lon,lat,*_ in index:
+            cell=(round(lon/1.5)*1.5,round(lat/1.5)*1.5)
+            bins[cell]+=1 if station.get('hasGeo') else .45
+        points=[]
+        for (lon,lat),density in bins.most_common(1600):
+            l,b=math.radians(lon),math.radians(lat)
+            coordinates=(math.cos(b)*math.sin(l),math.sin(b),math.cos(b)*math.cos(l))
+            points.append([*(round(axis*32767) for axis in coordinates),
+                           3 if density>=18 else 2 if density>=6 else 1])
+    return {'scale':32767,'points':points}
+
+
+def _banks_data(store):
+    assets=catalog.ROOT/'assets'
+    curated=json.loads((assets/'preset-banks.json').read_bytes())
+    featured={'name':'Featured','stations':[
+        {'id':station['id'],'label':station['displayName']} for station in CURATED_STATIONS
+    ]}
+    banks=[featured,*curated]
+    ids={entry['id'] for bank in banks for entry in bank['stations']}
+    with store.lock:
+        stations={s['id']:s for s in store.data['stations'] if s['id'] in ids}
+    stations.update((s['id'],s) for s in CURATED_STATIONS)
+    if ids-stations.keys() and (assets/'global-catalog.json').exists():
+        bundled=json.loads((assets/'global-catalog.json').read_bytes())
+        for station in bundled['stations']:
+            if station['id'] in ids:stations.setdefault(station['id'],station)
+    for bank in banks:
+        for entry in bank['stations']:
+            station=stations.get(entry['id'])
+            if not station:continue
+            entry.update(name=station['name'],country=station.get('country',''),
+                         cc=station.get('countryCode',''),genre=station.get('genre',''),
+                         bitrate=station.get('bitrate',128),urls=station.get('urls',[])[:3],
+                         timezone=station_timezone(station))
+            if station.get('hasGeo'):
+                entry.update(lon=station['longitude'],lat=station['latitude'])
+    return banks
+
+
 def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0,
                   refresh_hours=0,catalog_path=None,data_dir=None):
-    state=NowPlayingState()
-    browser_state=NowPlayingState()
+    catalog_path=pathlib.Path(catalog_path) if catalog_path is not None else None
+    events=EventStream()
+    state=NowPlayingState(events.publish,catalog_path.with_name('presets.json') if catalog_path else None)
+    browser_state=NowPlayingState(events.publish)
+    preview_state=NowPlayingState(events.publish)
     media_path=re.compile(r'/api/recordings/([0-9a-f]{32})/(audio|download|clip)')
-    audit_dir = pathlib.Path(data_dir)/'audit' if data_dir is not None else None
+    audit_dir=pathlib.Path(data_dir)/'audit' if data_dir is not None else None
+    refresh_lock=threading.Lock()
+    relay_lock=threading.Lock()
+    active_relays=set()
+    closed_reconnects=0
+    geo_lock=threading.Lock()
+    geo_cache={}
+    geo_sources={
+        '/api/geo/land':_land_data,
+        '/api/geo/lights':lambda:_light_data(store),
+        '/api/banks':lambda:_banks_data(store),
+    }
+
+    def relay_health():
+        data=store.data
+        count=len(data['stations'])
+        updated=data.get('fetchedAt',data.get('updatedAt'))
+        with relay_lock:
+            health=[relay.health() for relay in active_relays]
+            reconnects=closed_reconnects+sum(item['reconnects'] for item in health)
+        return dict(catalogCount=count,catalogUpdatedAt=updated,activeRelays=len(health),
+                    bufferedBytes=sum(item['buffered'] for item in health),
+                    bufferCapacity=sum(item['capacity'] for item in health),reconnects=reconnects,
+                    transcodeKbps=transcode_kbps,refreshHours=refresh_hours)
+
+    def history():
+        items=[item for source in (state,browser_state,preview_state) for item in source.tracks()['items']]
+        return {'items':sorted(items,key=lambda item:item['ts'],reverse=True)[:100]}
+
+    def playing(*,sse=False):
+        now=state.now()
+        preview=preview_state.now()
+        browser=browser_state.now()
+        reported_playing=now['device'].get('playing')
+        adv_relay=now['relay'] and now['relay']['state']=='streaming'
+        adv_active=(reported_playing and time.time()-now['deviceSeenAt']<DEVICE_STATUS_TTL
+                    or reported_playing is not False and adv_relay)
+        if not sse and browser['relay'] and browser['relay']['state']=='streaming':
+            foreground=browser
+        elif not adv_active and preview['relay'] and preview['relay']['state']=='streaming':
+            foreground=preview
+        else:
+            foreground=now
+        result=dict(now)
+        result.update((key,foreground[key]) for key in ('station','url','title','updatedAt','relay'))
+        if sse:
+            result['preview']={key:preview[key] for key in ('station','url','title','updatedAt','relay')}
+            result['location']=store.station_position(now['device'].get('url') or now['url'])
+        return result
+
+    def event_data(name):
+        if name=='history':return history()
+        if name=='presets':return state.presets()
+        now=playing(sse=True)
+        device=dict(now.pop('device'),lastSeenAt=now.pop('deviceSeenAt'))
+        return dict(nowplaying=now,device=device,presets=state.presets()['slots'],
+                    historyCount=len(history()['items']),relay=relay_health())
+
     def refresh_catalog():
-        try:store.refresh(catalog_path)
+        try:
+            fresh=store.refresh(catalog_path)
+            with geo_lock:
+                geo_cache.pop('/api/geo/lights',None)
+                geo_cache.pop('/api/banks',None)
+            events.publish('state')
+            return fresh
         except Exception as exc:
             print(f'[catalog] refresh failed: {exc}',file=sys.stderr,flush=True)
+            raise
+
+    def refresh_worker():
+        try:refresh_catalog()
+        except Exception:pass
+        finally:refresh_lock.release()
 
     def refresh_periodically(stop):
-        while not stop.wait(refresh_hours*3600):refresh_catalog()
+        while not stop.wait(refresh_hours*3600):
+            if refresh_lock.acquire(blocking=False):refresh_worker()
 
     class Server(http.server.ThreadingHTTPServer):
         def server_close(self):
             self.refresh_stop.set()
+            with events.changed:
+                events.closed=True
+                events.changed.notify_all()
             if self.recorder:self.recorder.close()
             super().server_close()
 
@@ -1030,17 +1337,66 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
         def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(catalog.ROOT/'simulator'),**kwargs)
         def json(self,data,status=200):
             self.send_body(_json_bytes(data),'application/json; charset=utf-8',status)
-        def send_body(self,body,content_type,status=200):
+        def send_body(self,body,content_type,status=200,*,cache='no-store'):
             self.send_response(status);self.send_header('Content-Type',content_type)
-            self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)))
-            self.end_headers();self.wfile.write(body)
-        def read_json(self):
+            self.send_header('Cache-Control',cache);self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            if self.command!='HEAD':self.wfile.write(body)
+        def send_remote(self,path):
+            file,mime=REMOTE_FILES[path]
+            body=file.read_bytes()
+            if path=='/remote/legacy':
+                body=body.replace(b'/remote/remote.css',b'/remote/legacy.css')
+            self.send_body(body,mime+'; charset=utf-8')
+        def send_events(self):
+            subscriber=EventSubscriber()
+            with events.changed:events.subscribers.add(subscriber)
+            self.protocol_version='HTTP/1.1'
+            self.close_connection=True
+            self.connection.settimeout(5)
+            def write(payload):
+                block=f'{len(payload):X}\r\n'.encode()+payload+b'\r\n'
+                self.wfile.write(block)
+                self.wfile.flush()
+            def send(name):
+                write(f'event: {name}\ndata: '.encode()+_json_bytes(event_data(name))+b'\n\n')
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type','text/event-stream')
+                self.send_header('Cache-Control','no-cache')
+                self.send_header('Connection','keep-alive')
+                self.send_header('Transfer-Encoding','chunked')
+                self.send_header('X-Accel-Buffering','no')
+                self.end_headers()
+                send('state')
+                last_ping=time.monotonic()
+                while True:
+                    with events.changed:
+                        events.changed.wait_for(lambda:events.closed or subscriber.pending,timeout=1)
+                        if events.closed:break
+                        pending=tuple(subscriber.pending)
+                        subscriber.pending.clear()
+                    # This connection is dedicated to SSE. A readable socket means EOF or
+                    # another request, so release the subscriber even between heartbeats.
+                    if select.select([self.connection],[],[],0)[0]:break
+                    for name in pending:send(name)
+                    now=time.monotonic()
+                    if now-last_ping>=15:
+                        write(b': ping\n\n')
+                        last_ping=now
+                self.wfile.write(b'0\r\n\r\n')
+            except OSError:
+                pass
+            finally:
+                self.close_connection=True
+                with events.changed:events.subscribers.discard(subscriber)
+        def read_json(self,limit=4096):
             if self.headers.get('Transfer-Encoding'):
                 raise ValueError('Transfer-Encoding is unsupported')
             if self.headers.get_content_type()!='application/json':
                 raise ValueError('Expected application/json')
             size=int(self.headers.get('Content-Length','0'))
-            if not 0<size<=4096:raise ValueError('Invalid JSON body size')
+            if not 0<size<=limit:raise ValueError('Invalid JSON body size')
             self.connection.settimeout(5)
             body=self.rfile.read(size)
             if len(body)!=size:raise ValueError('Incomplete JSON body')
@@ -1108,12 +1464,15 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             match = media_path.fullmatch(path.path)
             if match:
                 self.send_recording(match,path.query,head=True)
+            elif path.path in REMOTE_FILES:
+                self.send_remote(path.path)
             else:
                 super().do_HEAD()
         def do_POST(self):
             path=urllib.parse.urlsplit(self.path).path
             if path not in ('/api/remote/cmd','/api/device/state','/api/history/clear',
-                            '/api/recordings/schedule','/api/recordings/cancel'):
+                            '/api/recordings/schedule','/api/recordings/cancel',
+                            '/api/device/presets','/api/catalog/refresh'):
                 self.json({'error':'Unknown endpoint'},404);return
             origin=self.headers.get('Origin')
             if origin and (origin not in ('http://'+self.headers.get('Host',''),
@@ -1121,10 +1480,14 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 self.json({'error':'Cross-origin request rejected'},403);return
             try:
                 if path=='/api/history/clear':
-                    state.clear();browser_state.clear()
+                    for source in (state,browser_state,preview_state):source.clear()
                     self.json({'ok':True})
+                elif path=='/api/catalog/refresh':
+                    started=refresh_lock.acquire(blocking=False)
+                    if started:threading.Thread(target=refresh_worker,daemon=True).start()
+                    self.json({'ok':True,'started':started},202)
                 else:
-                    try:data=self.read_json()
+                    try:data=self.read_json(12288 if path=='/api/device/presets' else 4096)
                     except (OSError,ValueError,RecursionError):raise ValueError('Invalid JSON body')
                     if path.startswith('/api/recordings/'):
                         recorder = self.server.recorder
@@ -1137,6 +1500,8 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                             self.json({'ok':True})
                     elif path=='/api/remote/cmd':
                         self.json({'ok':True,'seq':state.submit(data)})
+                    elif path=='/api/device/presets':
+                        self.json(state.update_presets(data))
                     else:
                         state.report(data)
                         self.json({'ok':True})
@@ -1172,8 +1537,18 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             if match:
                 self.send_recording(match,path.query);return
             if path.path in REMOTE_FILES:
-                file, mime = REMOTE_FILES[path.path]
-                self.send_body(file.read_bytes(),mime+'; charset=utf-8');return
+                self.send_remote(path.path);return
+            if path.path in geo_sources:
+                with geo_lock:
+                    if path.path not in geo_cache:geo_cache[path.path]=_json_bytes(geo_sources[path.path]())
+                    body=geo_cache[path.path]
+                self.send_body(body,'application/json; charset=utf-8',cache='max-age=86400');return
+            if path.path=='/api/events':
+                self.send_events();return
+            if path.path=='/api/device/presets':
+                self.json(state.presets());return
+            if path.path=='/api/relay/health':
+                self.json(relay_health());return
             if path.path=='/api/remote/globe':
                 self.json(store._web_index()[1]);return
             if path.path=='/api/remote/search':
@@ -1189,14 +1564,9 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 ids = q.get('id', [])[:24]
                 self.json({'stations': [entries[uid][0] for uid in ids if uid in entries]});return
             if path.path=='/api/nowplaying':
-                now = state.now()
-                browser = browser_state.now()
-                if browser['relay'] and browser['relay']['state']=='streaming':
-                    now.update((key,browser[key]) for key in ('station','url','title','updatedAt','relay'))
-                self.json(now);return
+                self.json(playing());return
             if path.path=='/api/history':
-                items = state.tracks()['items'] + browser_state.tracks()['items']
-                self.json({'items':sorted(items,key=lambda item:item['ts'],reverse=True)[:100]});return
+                self.json(history());return
             if path.path=='/api/device/poll':
                 try:
                     since=urllib.parse.parse_qs(path.query,keep_blank_values=True).get('since',['0'])
@@ -1209,7 +1579,8 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                     q=urllib.parse.parse_qs(path.query)
                     query=(q.get('q') or [''])[0][:80]
                     offset=max(0,min(60000,int((q.get('offset') or ['0'])[0])))
-                    self.json(store.device_search(query,offset,12,full_names=q.get('full')==['1']))
+                    limit=max(1,min(24,int((q.get('limit') or ['12'])[0])))
+                    self.json(store.device_search(query,offset,limit,full_names=q.get('full')==['1']))
                 except ValueError:self.json({'error':'Invalid query'},400)
                 return
             if path.path=='/api/device/region':
@@ -1239,29 +1610,39 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                     try:catalog.public_address(target,allow_fake_ip=False)
                     except (catalog.SourceError,OSError) as exc:
                         self.json({'error':str(exc)[:180]},502);return
+                preview=q.get('preview')==['1']
+                metadata=preview_state if preview else browser_state if q.get('browser')==['1'] else state
                 relay=BufferedRelay(target,allow_private=allow_private,
                                     buffer_bytes=relay_buffer_kb*1024,
-                                    transcode_kbps=transcode_kbps,metadata=browser_state if q.get("browser")==["1"] else state,
+                                    transcode_kbps=transcode_kbps,metadata=metadata,
                                     station=store.station_name(target) or urllib.parse.urlsplit(target).hostname,
                                     hls=hls)
+                with relay_lock:active_relays.add(relay)
                 try:
-                    content_type,bitrate=relay.start()
-                except Exception as exc:
-                    store.mark_bad_url(target)
-                    self.json({'error':str(exc)[:180]},502);return
-                self.send_response(200)
-                self.send_header('Content-Type',content_type)
-                self.send_header('icy-br',str(bitrate))
-                self.send_header('X-Roamer-Relay','1')
-                self.send_header('Cache-Control','no-store')
-                self.send_header('Connection','close')
-                self.end_headers()
-                self.close_connection=True
-                try:
+                    try:
+                        content_type,bitrate=relay.start()
+                    except Exception as exc:
+                        store.mark_bad_url(target)
+                        self.json({'error':str(exc)[:180]},502);return
+                    self.send_response(200)
+                    self.send_header('Content-Type',content_type)
+                    self.send_header('icy-br',str(bitrate))
+                    self.send_header('X-Roamer-Relay','1')
+                    self.send_header('Cache-Control','no-store')
+                    self.send_header('Connection','close')
+                    if preview:self.send_header('Access-Control-Allow-Origin','*')
+                    self.end_headers()
+                    self.close_connection=True
                     for chunk in relay.iter_chunks():
                         self.wfile.write(chunk);self.wfile.flush()
-                except (BrokenPipeError,ConnectionResetError,OSError):pass
-                finally:relay.close()
+                except OSError:pass
+                finally:
+                    nonlocal closed_reconnects
+                    relay.close()
+                    with relay_lock:
+                        closed_reconnects+=relay.health()['reconnects']
+                        active_relays.discard(relay)
+                    events.publish('state')
                 return
             if path.path=='/api/explore':
                 try:
@@ -1277,7 +1658,7 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             if path.path=='/api/catalog':
                 if urllib.parse.parse_qs(path.query).get('refresh')==['1']:
                     try:
-                        data=store.refresh(catalog_path);self.json({'total':len(data['stations'])})
+                        data=refresh_catalog();self.json({'total':len(data['stations'])})
                     except Exception:self.json({'error':'目录刷新失败，保留已缓存的电台。'},503)
                 else:
                     data=store.snapshot();data['total']=len(data['stations']);data['stations']=data['stations'][:24];self.json(data)
