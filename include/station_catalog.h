@@ -65,6 +65,7 @@ struct RemoteState {
 void configureRemote(const char* base,bool enabled,bool interacting);
 bool publishRemoteState(const RemoteState& snapshot);
 bool publishRemotePresets(const preset_slots::Table& presets);
+bool consumeRemotePresetsResync();
 RemoteCommand takeRemoteCommand(char* title,size_t cap);
 void useSeeds();
 bool addFavorite(const favorites::Record& record);

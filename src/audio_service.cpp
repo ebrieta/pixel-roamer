@@ -43,8 +43,8 @@ namespace radio {
 namespace {
 using namespace roamer_audio;
 
-constexpr size_t INGRESS_RAM_BYTES=16*1024;
-constexpr size_t EGRESS_RAM_BYTES=32*1024;
+constexpr size_t INGRESS_RAM_BYTES=12*1024;
+constexpr size_t EGRESS_RAM_BYTES=24*1024;
 constexpr size_t SD_RING_BYTES=1024*1024; // 1 MiB sequential ring file on MicroSD
 constexpr size_t SD_ADAPTIVE_CUSHION=160*1024; // Gently build ~88 KiB cushion on SD
 constexpr size_t RAM_ADAPTIVE_CUSHION=INGRESS_RAM_BYTES+EGRESS_RAM_BYTES;
@@ -756,8 +756,8 @@ public:
         cfg.channel_format=I2S_CHANNEL_FMT_RIGHT_LEFT;
         cfg.communication_format=I2S_COMM_FORMAT_STAND_I2S;
         cfg.intr_alloc_flags=ESP_INTR_FLAG_LEVEL1;
-        // 16 x 256 frames (~85 ms @ 48 kHz, ~93 ms @ 44.1 kHz, ~171 ms @ 24 kHz).
-        cfg.dma_buf_count=16;cfg.dma_buf_len=256;
+        // 12 x 256 frames (~64 ms @ 48 kHz, ~70 ms @ 44.1 kHz, ~128 ms @ 24 kHz).
+        cfg.dma_buf_count=12;cfg.dma_buf_len=256;
         cfg.tx_desc_auto_clear=true;
         if(i2s_driver_install(PORT,&cfg,0,nullptr)!=ESP_OK){errorCode=-17;return false;}
         active_=true;
@@ -816,7 +816,7 @@ public:
         if(active_){
             if(localFile.load()&&ring.consumerFinished(netDone.load())&&!interrupted()){
                 flush();
-                const uint32_t drainMs=4096000u/unsigned(hertz)+5;
+                const uint32_t drainMs=3072000u/unsigned(hertz)+5;
                 const uint32_t started=millis();
                 while(!interrupted()&&millis()-started<drainMs)vTaskDelay(pdMS_TO_TICKS(5));
             }

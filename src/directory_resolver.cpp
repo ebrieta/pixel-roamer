@@ -101,7 +101,18 @@ struct StationText {
 };
 StationText activeText[catalog::MAX_ACTIVE];
 std::unique_ptr<char[]> favoriteRoutes[favorites::capacity][2];
-StaticJsonDocument<1536> relayItemDoc;
+
+// Worker-exclusive HTTP and JSON scratch stays off the FreeRTOS task stack
+// and is shared between explore parsing and remote polling (both on roamer-dir).
+struct RemoteScratch {
+    std::unique_ptr<preset_slots::Table> presets;
+    char base[192]={};
+    char url[256]={};
+    char ioBuf[1664]={};
+    StaticJsonDocument<1536> doc;
+};
+RemoteScratch remoteScratch;
+std::atomic<bool> remotePresetsResync{false};
 
 template<size_t N>
 void copyUtf8(char (&dest)[N],const char* source){
@@ -323,10 +334,10 @@ bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::Cance
             n++;
         };
         if(random){
-            relayItemDoc.clear();
-            auto err=deserializeJson(relayItemDoc,stream,DeserializationOption::NestingLimit(6));
-            if(!(cancelled&&cancelled())&&!err&&relayItemDoc.is<JsonObject>()){
-                add(relayItemDoc["station"]);
+            remoteScratch.doc.clear();
+            auto err=deserializeJson(remoteScratch.doc,stream,DeserializationOption::NestingLimit(6));
+            if(!(cancelled&&cancelled())&&!err&&remoteScratch.doc.is<JsonObject>()){
+                add(remoteScratch.doc["station"]);
                 out.total=out.inView=n;
             }
         } else {
@@ -352,11 +363,11 @@ bool fetchCompactRelayToStaged(const char* url,StagedCatalog& out,network::Cance
                     ch=stream.peek();
                 }
                 if(ch<0||ch==']')break;
-                relayItemDoc.clear();
-                auto err=deserializeJson(relayItemDoc,stream,DeserializationOption::NestingLimit(5));
+                remoteScratch.doc.clear();
+                auto err=deserializeJson(remoteScratch.doc,stream,DeserializationOption::NestingLimit(5));
                 if(err)break;
                 out.rawCount++;
-                add(relayItemDoc.as<JsonVariant>());
+                add(remoteScratch.doc.as<JsonVariant>());
             }
         }
     }
@@ -431,16 +442,6 @@ bool remoteEnabled=false,remoteInteracting=false;
 uint32_t remoteRevision=0,remoteSession=0,remoteEndpoint=0;
 std::unique_ptr<preset_slots::Table> queuedPresets;
 std::atomic<bool> remoteExploreQueued{false};
-
-// Worker-exclusive HTTP and JSON scratch stays off the FreeRTOS task stack.
-struct RemoteScratch {
-    std::unique_ptr<preset_slots::Table> presets;
-    char base[sizeof(remoteBase)]={};
-    char url[256]={};
-    char ioBuf[1664]={};
-    StaticJsonDocument<768> doc;
-};
-RemoteScratch remoteScratch;
 
 void buildPresetRow(unsigned index,const preset_slots::Slot& slot) {
     auto& doc=remoteScratch.doc;
@@ -638,7 +639,7 @@ void serviceRemote() {
         }
     }
     xSemaphoreGive(asyncMutex);
-    if(!remoteScratch.base[0])return;
+    if(!remoteScratch.base[0]){remoteScratch.presets.reset();return;}
     const uint32_t now=millis();
     if(session!=currentSession){
         if(endpoint!=currentEndpoint){
@@ -673,7 +674,7 @@ void serviceRemote() {
             xSemaphoreTake(asyncMutex,portMAX_DELAY);
             if(remoteEnabled&&remoteSession==session){
                 const bool restarted=seq<lastSeq&&!catchUp;
-                if(restarted){sentRevision=0;presetsDirty=true;}
+                if(restarted){sentRevision=0;presetsDirty=true;remotePresetsResync.store(true,std::memory_order_release);}
                 if(seq!=lastSeq||catchUp)decodeRemote(remoteScratch.doc["cmd"],remotePending);
                 else remotePending.action=catalog::RemoteAction::None;
                 const bool haveCommand=remotePending.action!=catalog::RemoteAction::None;
@@ -690,7 +691,10 @@ void serviceRemote() {
     if(presetsDirty&&remoteScratch.presets&&now-lastPresetPost>=1500){
         lastPresetPost=now;
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/presets",int(len),remoteScratch.base);
-        if(remoteHttp(remoteScratch.url,nullptr,0,nullptr,remoteScratch.presets.get()))presetsDirty=false;
+        if(remoteHttp(remoteScratch.url,nullptr,0,nullptr,remoteScratch.presets.get())){
+            presetsDirty=false;
+            remoteScratch.presets.reset(); // Reclaim ~4.2 KiB heap immediately after sync.
+        }
         return;
     }
     const uint32_t postInterval=streaming?2000u:500u;
@@ -808,7 +812,7 @@ bool ensureAsyncExplorer() {
     if(!asyncMutex)asyncMutex=xSemaphoreCreateMutex();
     if(!asyncMutex)return false;
     if(!asyncTaskHandle){
-        if(xTaskCreatePinnedToCore(exploreRelayWorker,"roamer-dir",8192,nullptr,1,&asyncTaskHandle,0)!=pdPASS){
+        if(xTaskCreatePinnedToCore(exploreRelayWorker,"roamer-dir",6144,nullptr,1,&asyncTaskHandle,0)!=pdPASS){
             asyncTaskHandle=nullptr;
             return false;
         }
@@ -955,6 +959,10 @@ bool publishRemotePresets(const preset_slots::Table& presets) {
     xSemaphoreGive(asyncMutex);
     xTaskNotifyGive(asyncTaskHandle);
     return true;
+}
+
+bool consumeRemotePresetsResync() {
+    return remotePresetsResync.exchange(false,std::memory_order_acq_rel);
 }
 
 catalog::RemoteCommand takeRemoteCommand(char* title,size_t cap) {

@@ -112,8 +112,13 @@ unsigned searchTotal=0,searchOffset=0,searchCursor=0,searchPageSize=catalog::MAX
 bool searchPrevChars[128]={};
 bool searchPrevEnter=false,searchPrevDel=false,searchPrevTab=false;
 
-// Cached Favorites snapshot (loaded from NVS without touching active catalog).
-favorites::Record favCache[favorites::capacity];
+// Compact Favorites summary cache (1.4 KiB vs 11 KiB full records; full URLs load on demand from NVS).
+struct FavSummary {
+    uint8_t slot;
+    uint16_t bitrate;
+    char id[37],displayName[64],country[16];
+};
+FavSummary favCache[favorites::capacity];
 unsigned favCacheCount=0;
 
 struct FavoritesNvs {
@@ -147,7 +152,14 @@ void refreshFavCache() {
     FavoriteBank bank(adapter);
     favorites::Record rec;
     for(unsigned i=0,n=bank.slots();i<n&&favCacheCount<favorites::capacity;++i){
-        if(bank.read(i,rec))favCache[favCacheCount++]=rec;
+        if(bank.read(i,rec)){
+            auto& dst=favCache[favCacheCount++];
+            dst.slot=static_cast<uint8_t>(i);
+            dst.bitrate=rec.bitrate;
+            strlcpy(dst.id,rec.id,sizeof(dst.id));
+            strlcpy(dst.displayName,rec.displayName,sizeof(dst.displayName));
+            strlcpy(dst.country,rec.country,sizeof(dst.country));
+        }
     }
 }
 bool isFavId(const char* id) {
@@ -210,8 +222,17 @@ void installCatalogKeepCamera(const char* preferred="") {
 bool loadFavoriteView() {
     refreshFavCache();
     if(!favCacheCount)return false;
+    Preferences storage;
+    if(!storage.begin("roamerfav",false))return false;
+    FavoritesNvs adapter{storage};
+    FavoriteBank bank(adapter);
     catalog::useSeeds();
-    for(unsigned i=0;i<favCacheCount;++i)catalog::addFavorite(favCache[i]);
+    favorites::Record rec;
+    unsigned loaded=0;
+    for(unsigned i=0;i<favCacheCount;++i){
+        if(bank.read(favCache[i].slot,rec)&&catalog::addFavorite(rec))++loaded;
+    }
+    if(!loaded)return false;
     catalogView=CatalogView::Favorites;
     return true;
 }
@@ -753,6 +774,7 @@ void serviceRemote(uint32_t now) {
         case Action::None: break;
     }
     if(cmd.action!=Action::None)roamer_volume(radio::volume()*10,radio::muted());
+    if(catalog::consumeRemotePresetsResync())presetsSyncPending=true;
     static uint32_t lastPresetQueueAt=0;
     if(presetsSyncPending&&now-lastPresetQueueAt>=100){
         lastPresetQueueAt=now;
@@ -1308,12 +1330,18 @@ void loop() {
                 if(browserTab<catalog::bankCount()){
                     toggleFavStation(catalog::bankStation(browserTab,browserCursor));
                 } else if(browserTab==catalog::bankCount()&&browserCursor<favCacheCount){
-                    catalog::Station tmp={favCache[browserCursor].id,favCache[browserCursor].displayName,
-                        favCache[browserCursor].displayName,favCache[browserCursor].country,
-                        favCache[browserCursor].genre,favCache[browserCursor].lon,favCache[browserCursor].lat,
-                        favCache[browserCursor].hasGeo!=0,favCache[browserCursor].bitrate,favCache[browserCursor].routeCount,
-                        {favCache[browserCursor].urls[0],favCache[browserCursor].urls[1],""}};
-                    toggleFavStation(tmp);
+                    Preferences storage;
+                    favorites::Record rec;
+                    if(storage.begin("roamerfav",false)){
+                        FavoritesNvs adapter{storage};
+                        FavoriteBank bank(adapter);
+                        if(bank.read(favCache[browserCursor].slot,rec)){
+                            catalog::Station tmp={rec.id,rec.displayName,rec.displayName,rec.country,
+                                rec.genre,rec.lon,rec.lat,rec.hasGeo!=0,rec.bitrate,rec.routeCount,
+                                {rec.urls[0],rec.urls[1],""}};
+                            toggleFavStation(tmp);
+                        }
+                    }
                 } else if(catalogView==CatalogView::Directory||catalogView==CatalogView::Search){
                     toggleFavStation(catalog::get(browserCursor));
                 }
