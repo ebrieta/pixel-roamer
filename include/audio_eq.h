@@ -77,6 +77,12 @@ class StereoBiquadEq {
                          1.0f + alpha / a, middle, 1.0f - alpha / a);
     }
 
+    static int16_t roundAndClip(float output) {
+        if (output >= 32767.0f) return 32767;
+        if (output <= -32768.0f) return -32768;
+        return static_cast<int16_t>(output + (output < 0.0f ? -0.5f : 0.5f));
+    }
+
     int16_t processChannel(int16_t input, State (&state)[2]) const {
         const float first = state[0].process(static_cast<float>(input), sections_[0]);
         const float output = state[1].process(first, sections_[1]);
@@ -84,9 +90,7 @@ class StereoBiquadEq {
             state[0] = state[1] = {};
             return 0;
         }
-        if (output >= 32767.0f) return 32767;
-        if (output <= -32768.0f) return -32768;
-        return static_cast<int16_t>(output + (output < 0.0f ? -0.5f : 0.5f));
+        return roundAndClip(output);
     }
 
 public:
@@ -127,6 +131,18 @@ public:
         if (bypass_) return;
         left = processChannel(left, state_[0]);
         right = processChannel(right, state_[1]);
+    }
+
+    int16_t processMono(int16_t sample) {
+        if (bypass_) return sample;
+        auto& state = state_[0];
+        const float first = state[0].process(static_cast<float>(sample), sections_[0]);
+        const float output = state[1].process(first, sections_[1]);
+        if (!(output >= -1e6f && output <= 1e6f)) {
+            state[0] = state[1] = {};
+            return 0;
+        }
+        return roundAndClip(output);
     }
 };
 

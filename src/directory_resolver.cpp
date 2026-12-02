@@ -490,8 +490,9 @@ bool writePresets(esp_http_client_handle_t client,const preset_slots::Table& tab
 bool remoteHttp(const char* url,char* response,size_t responseCap,const char* payload=nullptr,
                 const preset_slots::Table* presets=nullptr) {
     esp_http_client_config_t cfg={};
-    cfg.url=url;cfg.timeout_ms=1100;cfg.disable_auto_redirect=true;
-    cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.buffer_size=512;cfg.buffer_size_tx=512;
+    cfg.url=url;cfg.timeout_ms=1800;cfg.disable_auto_redirect=true;
+    if(strncmp(url,"https://",8)==0)cfg.crt_bundle_attach=esp_crt_bundle_attach;
+    cfg.buffer_size=512;cfg.buffer_size_tx=512;
     const bool post=payload||presets;
     cfg.method=post?HTTP_METHOD_POST:HTTP_METHOD_GET;
     auto client=esp_http_client_init(&cfg);
@@ -648,14 +649,17 @@ void serviceRemote() {
         lastPoll=now-3500;lastPost=now-3500;lastPresetPost=now-1500;
         sentRevision=0;pollFailed=false;presetsDirty=true;
     }
-    // Defer background remote HTTP while audio is acquiring or rebuffering so
-    // Core 0 lwIP/Wi-Fi gives the live stream 100% priority.
-    const auto audioState=radio::stats().state;
-    if(audioState==radio::State::Connecting||audioState==radio::State::Prebuffer||audioState==radio::State::Rebuffer)return;
+    const auto st=radio::stats();
+    const bool streaming=st.state==radio::State::Playing&&!st.localFile;
+    // Give the stream time to build its buffer before opening background HTTP connections.
+    if(st.state==radio::State::Connecting||st.state==radio::State::Prebuffer||
+       st.state==radio::State::Rebuffer||st.state==radio::State::Retry||
+       (streaming&&st.buffered<40u*1024u))return;
     size_t len=strlen(remoteScratch.base);
     while(len&&remoteScratch.base[len-1]=='/')--len;
     const bool active=interacting||(commandSeen&&now-lastCommandAt<15000);
-    const uint32_t pollInterval=pollFailed?8000:active?2500:4500;
+    const uint32_t pollInterval=streaming?(pollFailed?10000u:active?3000u:8000u)
+                                         :(pollFailed?8000u:active?2500u:4500u);
     if(!pending&&!remoteExploreQueued.load()&&now-lastPoll>=pollInterval){
         lastPoll=now;
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=%" PRIu64,
@@ -689,7 +693,8 @@ void serviceRemote() {
         if(remoteHttp(remoteScratch.url,nullptr,0,nullptr,remoteScratch.presets.get()))presetsDirty=false;
         return;
     }
-    if(revision&&(revision!=sentRevision||now-lastPost>=30000)&&now-lastPost>=500){
+    const uint32_t postInterval=streaming?2000u:500u;
+    if(revision&&(revision!=sentRevision||now-lastPost>=30000)&&now-lastPost>=postInterval){
         lastPost=now;
         if(!serializeRemoteState(session,revision))return;
         snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/state",int(len),remoteScratch.base);

@@ -791,8 +791,8 @@ public:
             equalizer_.configure(preset,hertz);
             configuredEq_=preset;eqRate_=hertz;
         }
-        if(preset!=EqPreset::Flat)equalizer_.processSample(sample[0],sample[1]);
-        const int16_t mono=static_cast<int16_t>((int32_t(sample[0])+sample[1])/2);
+        const int16_t rawMono=static_cast<int16_t>((int32_t(sample[0])+sample[1])/2);
+        const int16_t mono=preset!=EqPreset::Flat?equalizer_.processMono(rawMono):rawMono;
         const VolumeSetting vol{volume(),muted()};
         const unsigned gain=vol.target()*volumeScale.load(std::memory_order_relaxed)/1024u;
         int16_t emitted[2];

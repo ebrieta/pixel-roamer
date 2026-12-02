@@ -694,9 +694,12 @@ void updateRemoteFocus(uint32_t now) {
 }
 
 void serviceRemote(uint32_t now) {
+    updateRemoteFocus(now);
+    static uint32_t lastRemoteTick=0;
+    if(now-lastRemoteTick<100)return;
+    lastRemoteTick=now;
     const bool enabled=radio::relayConfigured()&&radio::relayEnabled()&&network::status()==network::Connected;
     catalog::configureRemote(radio::relayUrl(),enabled,now-lastInteraction<5000);
-    updateRemoteFocus(now);
     static bool posted=false;
     static bool relayWasEnabled=false;
     static float cameraLon=0,cameraLat=0;
@@ -755,8 +758,12 @@ void serviceRemote(uint32_t now) {
         lastPresetQueueAt=now;
         if(catalog::publishRemotePresets(presets))presetsSyncPending=false;
     }
-    const float lon=roamer_longitude(),lat=roamer_latitude();
-    const int zoom=roamer_zoom_level();
+    float lon=roamer_longitude();
+    if(!std::isfinite(lon))lon=0.f;
+    else if(lon< -180.f||lon>180.f)lon=longitudeDelta(fmodf(lon,360.f),0.f);
+    const float rawLat=roamer_latitude();
+    const float lat=std::isfinite(rawLat)?std::clamp(rawLat,-90.f,90.f):0.f;
+    const int zoom=std::clamp(roamer_zoom_level(),0,7);
     if(lon!=cameraLon||lat!=cameraLat||zoom!=cameraZoom){
         cameraLon=lon;cameraLat=lat;cameraZoom=zoom;
         cameraChangedAt=now;
@@ -770,7 +777,14 @@ void serviceRemote(uint32_t now) {
     snapshot.view=static_cast<unsigned>(currentView);
     snapshot.playing=audioRequested;
     if(audioRequested){
-        strlcpy(snapshot.station,nowPlayingName,sizeof(snapshot.station));
+        size_t length=0;
+        for(const unsigned char raw:nowPlayingName){
+            if(!raw||length==sizeof(snapshot.station)-1)break;
+            const char c=raw>=32&&raw<=126?static_cast<char>(raw):' ';
+            if(c!=' '||length)snapshot.station[length++]=c;
+        }
+        while(length&&snapshot.station[length-1]==' ')--length;
+        snapshot.station[length]='\0';
         if(radio::validStreamUrl(nowPlayingUrl))strlcpy(snapshot.url,nowPlayingUrl,sizeof(snapshot.url));
     }
     snapshot.vol=radio::volume()*10;snapshot.muted=radio::muted();
@@ -790,7 +804,7 @@ void serviceRemote(uint32_t now) {
     snapshot.buffered=stats.buffered;snapshot.capacity=stats.bufferCapacity;
     snapshot.underruns=stats.underruns;snapshot.reconnects=stats.reconnects;
     snapshot.sd=stats.sdActive;
-    snapshot.bufPct=ui::bufferPercent(stats);
+    snapshot.bufPct=std::clamp(ui::bufferPercent(stats),0u,100u);
     const bool refreshMetrics=now-lastMetricsAt>=(audioRequested?12000u:30000u);
     if(!posted||refreshMetrics||cameraChanged||snapshot.view!=last.view||snapshot.sd!=last.sd||
        memcmp(snapshot.presets,last.presets,sizeof(snapshot.presets))||
@@ -1593,9 +1607,9 @@ void loop() {
         const uint32_t barScale=s.sdActive?160u*1024u:(s.bufferCapacity?s.bufferCapacity:1u);
         const int barPct=static_cast<int>(s.buffered>=barScale?100u:(uint64_t(s.buffered)*100u/barScale));
         roamer_audio_status((int)s.state,barPct,s.underruns);
-        if(audioRequested&&Serial&&!screenOff)Serial.printf("audio=%s mode=%s/%s buffer=%u/%u sd=%u refill=%u reconnects=%u pcm=%u spd=%u heap=%u largest=%u error=%d route=%u/%u\n",
+        if(audioRequested&&Serial)Serial.printf("audio=%s mode=%s/%s buffer=%u/%u sd=%u refill=%u reconnects=%u pcm=%u pcmDry=%u pcmGap=%u spd=%u heap=%u largest=%u error=%d route=%u/%u\n",
             radio::stateName(s.state),s.relayActive?"relay":"direct",s.sdActive?"sd":"ram",s.buffered,s.bufferCapacity,s.sdBuffered,
-            s.underruns,s.reconnects,s.pcmBlocks,s.playoutPermille,ESP.getFreeHeap(),
+            s.underruns,s.reconnects,s.pcmBlocks,s.pcmQueueDry,s.pcmMaxGapMs,s.playoutPermille,ESP.getFreeHeap(),
             heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),s.error,s.route,s.routeCount);
         if(!screenOff&&(currentView==ui::View::Clock||currentView==ui::View::Globe||audioRequested||lastReportedRadioState!=(int)s.state))dirty=true;
         lastReportedRadioState=(int)s.state;

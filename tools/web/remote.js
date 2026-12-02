@@ -12,6 +12,7 @@
   const home = {lon:18, lat:29, level:0};
   const zoomScales = [1, 1.10, 1.31, 2.02, 3.60, 7.13, 14.1, 27];
   const mapScale = level => {
+    if (level<0) return 1.32**level;
     const low = Math.floor(level);
     const high = Math.min(7, low + 1);
     return zoomScales[low] * (zoomScales[high] / zoomScales[low]) ** (level - low);
@@ -94,6 +95,236 @@
     return rings;
   }
 
+  const modes = ['orbital','radar','hybrid'];
+  const workspace = document.querySelector('.workspace');
+  const seededRandom = initial => {
+    let seed = initial;
+    return () => ((seed = (Math.imul(1664525,seed)+1013904223)>>>0)/4294967296);
+  };
+
+  function landAtlas(land) {
+    const atlas = document.createElement('canvas');
+    atlas.width = 2048;
+    atlas.height = 1024;
+    const ctx = atlas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    for (const {geometry} of land.features) {
+      const shapes = geometry.type==='MultiPolygon' ? geometry.coordinates : [geometry.coordinates];
+      for (const shape of shapes) {
+        ctx.beginPath();
+        for (const ring of shape) {
+          ring.forEach(([lon,lat],i) => {
+            const x = (lon+180)/360*atlas.width;
+            const y = (90-lat)/180*atlas.height;
+            if (i===0) ctx.moveTo(x,y);
+            else ctx.lineTo(x,y);
+          });
+          ctx.closePath();
+        }
+        ctx.fill('evenodd');
+      }
+    }
+
+    const {data} = ctx.getImageData(0,0,atlas.width,atlas.height);
+    const dots = [];
+    for (let lat=-86;lat<=86;lat+=2.1) {
+      const count = Math.max(1,Math.round(360*Math.cos(lat*radians)/2.1));
+      const y = Math.floor((90-lat)/180*atlas.height);
+      for (let i=0;i<count;i++) {
+        const x = Math.floor((i+.5)/count*atlas.width);
+        if (data[4*(y*atlas.width+x)+3]>150) dots.push(vector((i+.5)/count*360-180,lat));
+      }
+    }
+    return {atlas,dots};
+  }
+
+  function cloudAtlas() {
+    const canvas = document.createElement('canvas');
+    canvas.width=512;
+    canvas.height=256;
+    const ctx=canvas.getContext('2d');
+    const pixels=ctx.createImageData(canvas.width,canvas.height);
+    const random=seededRandom(56527);
+    const layers=[8,16,32,64,128].map(width => ({
+      width,height:width/2,values:Float32Array.from({length:width*width/2},random),
+    }));
+    for (let y=0,i=0;y<canvas.height;y++) {
+      for (let x=0;x<canvas.width;x++,i+=4) {
+        let noise=0, weight=.49;
+        for (const {width,height,values} of layers) {
+          const u=x/canvas.width*width, v=y/canvas.height*(height-1);
+          const a=Math.floor(u), b=Math.floor(v), next=(a+1)%width;
+          const s=smoothstep(0,1,u-a), t=smoothstep(0,1,v-b);
+          const top=values[b*width+a]*(1-s)+values[b*width+next]*s;
+          const bottom=values[(b+1)*width+a]*(1-s)+values[(b+1)*width+next]*s;
+          noise+=(top*(1-t)+bottom*t)*weight;
+          weight*=.55;
+        }
+        const density=smoothstep(.42,.71,noise)*smoothstep(0,.12,Math.min(y,canvas.height-y)/canvas.height);
+        pixels.data[i]=pixels.data[i+1]=pixels.data[i+2]=Math.round(255*density);
+        pixels.data[i+3]=255;
+      }
+    }
+    ctx.putImageData(pixels,0,0);
+    return canvas;
+  }
+
+  // The fragment shader shades a sphere directly in screen space, including the limb.
+  // Geographic textures are sampled in world coordinates and stay registered as the camera moves.
+  const earthFragment = `
+    precision highp float;
+    uniform vec2 center;
+    uniform float radius, radar, cloudShift;
+    uniform vec3 east, north, forward, sun;
+    uniform vec3 ocean, water, land, rim, radarBase;
+    uniform sampler2D geography, clouds;
+    const float pi = 3.14159265359;
+
+    float sq(float value) { return value*value; }
+
+    void main() {
+      vec2 p=(gl_FragCoord.xy-center)/radius;
+      float distanceToCenter=length(p);
+      if (distanceToCenter>1.13) discard;
+      float edge=1.0-smoothstep(-1.1/radius,1.1/radius,distanceToCenter-1.0);
+      if (radar>0.5) {
+        if (edge<=0.0) discard;
+        float falloff=smoothstep(0.08,1.0,distanceToCenter);
+        vec3 matte=radarBase*(1.11-0.50*falloff);
+        gl_FragColor=vec4(matte,edge);
+        return;
+      }
+
+      float limbSun=dot(p,sun.xy)/max(distanceToCenter,0.001);
+      float limbDay=smoothstep(-0.35,0.67,limbSun);
+      vec3 air=mix(vec3(0.18,0.22,0.57),mix(vec3(0.37,0.69,1.0),rim,0.48),limbDay);
+      float altitude=max(0.0,distanceToCenter-1.0);
+      float halo=(0.42*exp(-altitude*137.0)+0.16*exp(-altitude*33.0)
+        +0.052*exp(-altitude*12.0))*(0.22+0.78*limbDay);
+      halo*=1.0-smoothstep(1.09,1.13,distanceToCenter);
+      if (edge<=0.0) {
+        gl_FragColor=vec4(air,halo);
+        return;
+      }
+
+      float depth=sqrt(max(0.0,1.0-dot(p,p)));
+      vec3 normal=vec3(p,depth);
+      vec3 world=clamp(east*p.x+north*p.y+forward*depth,-1.0,1.0);
+      float light=dot(normal,sun);
+      vec2 uv=vec2(atan(world.x,world.z)/(2.0*pi)+0.5,0.5-asin(world.y)/pi);
+      float coverage=texture2D(geography,uv).a;
+      float strata=sin(world.x*19.0+sin(world.z*13.0))*sin(world.y*23.0+world.z*7.0);
+      float arid=exp(-sq((abs(world.y)-0.39)*6.7))
+        *smoothstep(-0.3,0.62,sin(world.x*4.0+world.z*5.0));
+      vec3 terrain=land*(1.18+0.09*strata)+vec3(0.115,0.072,0.028)*arid;
+      terrain=mix(terrain,vec3(0.57,0.66,0.72),0.64*smoothstep(0.87,0.995,abs(world.y)));
+      vec3 sea=mix(water,ocean,0.54+0.46*depth)*1.36;
+      vec3 albedo=mix(sea,terrain,coverage);
+      vec3 night=water*0.29+vec3(0.007,0.010,0.022)+coverage*(land*0.13);
+      float daylight=smoothstep(-0.075,0.59,light);
+      vec3 color=mix(night,albedo,daylight);
+
+      // Blue and violet scattering give way to a narrow peach edge on the day side.
+      float blue=exp(-sq((light+0.055)*9.3))*0.15;
+      float violet=exp(-sq((light+0.004)*13.0))*0.086;
+      float peach=exp(-sq((light-0.073)*21.0))*0.055;
+      color+=vec3(0.12,0.25,0.76)*blue+vec3(0.51,0.32,0.85)*violet
+        +vec3(1.0,0.65,0.47)*peach;
+      vec3 halfVector=normalize(sun+vec3(0.0,0.0,1.001));
+      float glint=max(0.0,dot(normal,halfVector));
+      color+=(vec3(0.29,0.42,0.58)*pow(glint,22.0)+vec3(0.36,0.28,0.18)*pow(glint,94.0))
+        *(1.0-coverage)*smoothstep(-0.04,0.55,light);
+
+      vec2 cloudUV=uv+vec2(cloudShift,0.012*sin(uv.x*12.566+uv.y*10.0));
+      float vapor=texture2D(clouds,cloudUV).r*0.45*smoothstep(-0.10,0.63,light);
+      color=mix(color,vec3(0.67,0.77,0.88),vapor);
+      float scatter=pow(1.0-depth,4.4)*(0.26+0.53*limbDay);
+      color=mix(color,air,scatter)+air*pow(1.0-depth,20.0)*0.18;
+      float alpha=mix(halo,1.0,edge);
+      gl_FragColor=vec4(mix(air,color,edge/max(alpha,0.001)),alpha);
+    }`;
+
+  class EarthSurface {
+    constructor(canvas,gl,clouds) {
+      this.canvas=canvas;
+      this.gl=gl;
+      this.clouds=clouds;
+      this.initialize();
+      canvas.addEventListener('webglcontextlost',event => event.preventDefault());
+      canvas.addEventListener('webglcontextrestored',() => this.initialize());
+    }
+
+    initialize() {
+      const gl=this.gl;
+      const shader=(type,source) => {
+        const compiled=gl.createShader(type);
+        gl.shaderSource(compiled,source);
+        gl.compileShader(compiled);
+        if (!gl.getShaderParameter(compiled,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(compiled));
+        return compiled;
+      };
+      const program=gl.createProgram();
+      gl.attachShader(program,shader(gl.VERTEX_SHADER,`
+        attribute vec2 point;
+        void main() { gl_Position=vec4(point,0.0,1.0); }
+      `));
+      gl.attachShader(program,shader(gl.FRAGMENT_SHADER,earthFragment));
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      gl.useProgram(program);
+      gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+      const point=gl.getAttribLocation(program,'point');
+      gl.enableVertexAttribArray(point);
+      gl.vertexAttribPointer(point,2,gl.FLOAT,false,0,0);
+      this.uniforms=Object.fromEntries(['center','radius','radar','cloudShift','east','north',
+        'forward','sun','ocean','water','land','rim','radarBase'].map(name => [name,gl.getUniformLocation(program,name)]));
+      this.landTexture=this.texture(program,'geography',0,this.atlas);
+      this.texture(program,'clouds',1,this.clouds);
+    }
+
+    texture(program,name,unit,canvas) {
+      const gl=this.gl;
+      const texture=gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0+unit);
+      gl.bindTexture(gl.TEXTURE_2D,texture);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+      gl.uniform1i(gl.getUniformLocation(program,name),unit);
+      if (canvas) gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas);
+      else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
+      return texture;
+    }
+
+    setLand(atlas) {
+      this.atlas=atlas;
+      const gl=this.gl;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D,this.landTexture);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,atlas);
+    }
+
+    draw(view) {
+      const gl=this.gl;
+      if (gl.isContextLost()) return;
+      const {uniforms:u,canvas}=this;
+      const {cx,cy,radius,ratio,basis,viewSun,mode,cloudShift,earthColors}=view;
+      gl.viewport(0,0,canvas.width,canvas.height);
+      gl.uniform2f(u.center,cx*ratio,canvas.height-cy*ratio);
+      gl.uniform1f(u.radius,radius*ratio);
+      gl.uniform1f(u.radar,Number(mode==='radar'));
+      gl.uniform1f(u.cloudShift,cloudShift);
+      gl.uniform3fv(u.east,basis[0]);
+      gl.uniform3fv(u.north,basis[1]);
+      gl.uniform3fv(u.forward,basis[2]);
+      gl.uniform3fv(u.sun,viewSun);
+      for (const [name,color] of Object.entries(earthColors)) gl.uniform3fv(u[name],color);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES,0,3);
+    }
+  }
+
   class OrbitalGlobe {
     constructor(canvas) {
       this.canvas = canvas;
@@ -103,6 +334,31 @@
       this.scene.setAttribute('aria-hidden','true');
       canvas.before(this.scene);
       this.sceneCtx = this.scene.getContext('2d',{alpha:false});
+      const surface = document.createElement('canvas');
+      surface.className = 'globe-surface';
+      surface.setAttribute('aria-hidden','true');
+      const gl = surface.getContext('webgl',{antialias:false,depth:false,premultipliedAlpha:false});
+      const clouds=cloudAtlas();
+      if (gl) {
+        try {
+          this.earth=new EarthSurface(surface,gl,clouds);
+          canvas.before(surface);
+        } catch {
+          // The canvas renderer also works when GPU shaders are unavailable.
+        }
+      }
+      if (!this.earth) {
+        this.cloudGlow=glowSprite(96,[[0,'#c1d4edb0'],[.38,'#c1d4ed68'],[1,'#c1d4ed00']]);
+        const {width,height}=clouds;
+        const {data}=clouds.getContext('2d').getImageData(0,0,width,height);
+        this.cloudPatches=[];
+        for (let y=16;y<height-12;y+=12) {
+          for (let x=(y%24)/2;x<width;x+=22) {
+            const opacity=data[4*(y*width+x)]/255;
+            if (opacity>.13) this.cloudPatches.push({point:vector(x/width*360-180,90-y/height*180),opacity});
+          }
+        }
+      }
       this.lighting = document.createElement('canvas');
       this.lightingCtx = this.lighting.getContext('2d');
       this.camera = {...home};
@@ -112,12 +368,28 @@
       this.land = [];
       this.lights = [];
       this.visibleLights = [];
+      this.dots = [];
       this.beacons = [];
       this.hits = [];
       this.invalidate = true;
-      let seed = 1327;
-      const uniform = () => ((seed = (Math.imul(1664525, seed)+1013904223)>>>0)/4294967296);
-      this.stars = Array.from({length:440},() => [uniform(),uniform(),uniform(),uniform(),uniform()]);
+      this.mode='hybrid';
+      this.lastInput=performance.now();
+      this.motionTime=0;
+      this.pulseTime=0;
+      this.cloudShift=0;
+      this.audioEnergy=0;
+      this.graticules=[15,30].map(step => {
+        const lines=[];
+        for (let lat=-75;lat<=75;lat+=step) {
+          lines.push(Array.from({length:121},(_,i) => vector(i*3-180,lat)));
+        }
+        for (let lon=-180;lon<180;lon+=step) {
+          lines.push(Array.from({length:61},(_,i) => vector(lon,i*3-90)));
+        }
+        return lines;
+      });
+      const random=seededRandom(1327);
+      this.stars=Array.from({length:540},() => Array.from({length:5},random));
       this.attach();
       new ResizeObserver(() => this.resize()).observe(canvas);
       this.resize();
@@ -132,19 +404,41 @@
       this.height = height;
       this.ratio = ratio;
       const mobile = portrait.matches;
-      this.cx = width*.5 - (mobile ? 0 : 5);
-      this.cy = mobile ? Math.min(height*.43,height-170) : height*.53;
-      const openWidth = width - (mobile ? 30 : width > 1140 ? 655 : 475);
-      this.baseRadius = Math.max(95,Math.min(height*(mobile ? .31 : .367),openWidth*.51));
+      const openWidth=width-(mobile ? 30 : width>1140 ? 655 : 475);
+      this.layout = {cx:width*.5-(mobile ? 0 : 5),
+        cy:mobile ? Math.min(height*.43,height-170) : height*.53,
+        radius:Math.max(90,Math.min(height*(mobile ? .31 : .367),openWidth*.51))};
       this.canvas.width = this.scene.width = Math.round(width*ratio);
       this.canvas.height = this.scene.height = Math.round(height*ratio);
+      if (this.earth) {
+        this.earth.canvas.width=Math.round(width*ratio);
+        this.earth.canvas.height=Math.round(height*ratio);
+      }
       this.ctx.setTransform(ratio,0,0,ratio,0,0);
       this.sceneCtx.setTransform(ratio,0,0,ratio,0,0);
-      this.invalidate = true;
+      this.setLayout(true);
+      if (this.colors && this.earth) this.drawSpace(this.sceneCtx);
+    }
+
+    setLayout(immediate=false) {
+      const end=this.zen ? {cx:this.width*.5,cy:this.height*.475,
+        radius:Math.min(this.height*.43,this.width*.441)} : this.layout;
+      if (immediate || reducedMotion.matches) {
+        this.cx=end.cx;
+        this.cy=end.cy;
+        this.baseRadius=end.radius;
+        this.layoutFlight=null;
+      } else {
+        this.layoutFlight={start:{cx:this.cx,cy:this.cy,radius:this.baseRadius},end,elapsed:0};
+      }
+      this.invalidate=true;
     }
 
     setLand(land) {
-      this.land = ringsFrom(land);
+      const {atlas,dots}=landAtlas(land);
+      this.dots=dots;
+      if (this.earth) this.earth.setLand(atlas);
+      else this.land=ringsFrom(land);
       this.invalidate = true;
     }
 
@@ -160,16 +454,20 @@
 
     setPalette() {
       const style = getComputedStyle(root);
-      this.colors = Object.fromEntries(['space','ocean','water','land','coast','rim','light','accent','signal']
+      this.colors = Object.fromEntries(['space','ocean','water','land','coast','rim','light','accent','signal','radar','radar-base','dust']
         .map(name => [name,style.getPropertyValue('--'+name).trim()]));
       const {light,rim,water,accent,signal} = this.colors;
       const rgb = color => color.slice(1).match(/../g).map(hex => parseInt(hex,16));
+      this.earthColors={ocean:rgb(this.colors.ocean),water:rgb(water),land:rgb(this.colors.land),
+        rim:rgb(rim),radarBase:rgb(this.colors['radar-base'])};
+      for (const color of Object.values(this.earthColors)) color.forEach((value,i) => color[i]=value/255);
       this.atmosphere = rgb(rim);
       this.solarColors = this.makeSolarColors(rgb(water));
       this.cityBloom = glowSprite(24,[[0,light+'76'],[.24,light+'3b'],[.56,light+'1c'],[1,light+'00']]);
       this.cityCore = glowSprite(12,[[0,'#fff9e7'],[.25,light],[.54,light+'aa'],[1,light+'00']]);
       this.beaconGlow = [accent,signal].map(color =>
         glowSprite(24,[[0,color+'8a'],[.29,color+'53'],[.62,color+'18'],[1,color+'00']]));
+      if (this.earth && this.width) this.drawSpace(this.sceneCtx);
       this.invalidate = true;
     }
 
@@ -180,13 +478,14 @@
         const light = i/lightLevels-1;
         const diffuse = Math.max(0,light);
         const darkness = .65*(1-smoothstep(-.14,.065,light))+.42*(1-diffuse);
-        const dusk = .19*smoothstep(-.08,.005,light)*(1-smoothstep(.005,.10,light));
-        const shadow = Math.min(.84,darkness)*(1-dusk);
-        const offset = i*5;
-        colors[offset] = nightR*shadow+245*dusk;
-        colors[offset+1] = nightG*shadow+135*dusk;
-        colors[offset+2] = nightB*shadow+77*dusk;
-        colors[offset+3] = shadow+dusk;
+        const blue=.21*Math.exp(-(((light+.045)*9)**2));
+        const peach=.065*Math.exp(-(((light-.065)*20)**2));
+        const shadow=Math.min(.84,darkness)*(1-blue-peach);
+        const offset=i*5;
+        colors[offset]=nightR*shadow+78*blue+244*peach;
+        colors[offset+1]=nightG*shadow+100*blue+169*peach;
+        colors[offset+2]=nightB*shadow+228*blue+126*peach;
+        colors[offset+3]=shadow+blue+peach;
         colors[offset+4] = .12+.65*smoothstep(-.24,.62,light);
       }
       return colors;
@@ -202,9 +501,34 @@
       this.target.level = clamp(this.target.level+amount,0,7);
     }
 
-    go(lon,lat,level=this.target.level) {
+    flyTo(lon,lat,level=this.target.level,{lock=true}={}) {
+      this.interact();
       this.velocity = [0,0];
       this.target = {lon:wrap(lon),lat:clamp(lat,-89.8,89.8),level:clamp(level,0,7)};
+      const from=vector(this.camera.lon,this.camera.lat);
+      const to=vector(this.target.lon,this.target.lat);
+      const distance=Math.acos(clamp(dot(from,to),-1,1))/radians;
+      const crest=distance>15 ? Math.min(2.15,(distance-15)*.023) : 0;
+      const duration=clamp(470+distance*6+Math.abs(level-this.camera.level)*50,470,1550);
+      this.flight={from,to,level:this.camera.level,crest,duration,elapsed:0,lock};
+      if (reducedMotion.matches) this.finishFlight();
+    }
+
+    finishFlight() {
+      if (this.flight.lock) this.lockAt=performance.now();
+      this.camera={...this.target};
+      this.flight=null;
+      this.invalidate=true;
+    }
+
+    interact() {
+      this.lastInput=performance.now();
+    }
+
+    cancelFlight() {
+      if (!this.flight) return;
+      this.target={...this.camera,level:Math.max(0,this.camera.level)};
+      this.flight=null;
     }
 
     hit(x,y) {
@@ -237,6 +561,7 @@
           if (event.pointerType==='mouse') hoverBeacon(this.hit(event.offsetX,event.offsetY));
           return;
         }
+        this.interact();
         const dx = event.offsetX-before.x, dy = event.offsetY-before.y;
         if (!moved && Math.hypot(dx,dy)<3) return;
         if (!moved) beginManualOrbit();
@@ -253,6 +578,7 @@
         }
       });
       canvas.addEventListener('pointerup',event => {
+        if (this.pointers.has(event.pointerId)) this.interact();
         if (!moved && this.pointers.has(event.pointerId)) selectBeacon(this.hit(event.offsetX,event.offsetY));
         this.pointers.delete(event.pointerId);
         if (performance.now()-motionAt>95) this.velocity=[0,0];
@@ -261,6 +587,7 @@
       for (const type of ['pointercancel','lostpointercapture']) {
         canvas.addEventListener(type,event => {
           if (!this.pointers.delete(event.pointerId)) return;
+          this.interact();
           this.velocity=[0,0];
           if (!this.pointers.size) endManualOrbit();
         });
@@ -287,7 +614,34 @@
       });
     }
 
-    advance(delta) {
+    advance(delta,now) {
+      if (this.layoutFlight) {
+        const flight=this.layoutFlight;
+        flight.elapsed+=delta;
+        const t=reducedMotion.matches ? 1 : smoothstep(0,420,flight.elapsed);
+        this.cx=flight.start.cx+(flight.end.cx-flight.start.cx)*t;
+        this.cy=flight.start.cy+(flight.end.cy-flight.start.cy)*t;
+        this.baseRadius=flight.start.radius+(flight.end.radius-flight.start.radius)*t;
+        if (t===1) this.layoutFlight=null;
+        this.invalidate=true;
+      }
+      if (this.flight) {
+        const flight=this.flight;
+        flight.elapsed+=delta;
+        if (reducedMotion.matches || flight.elapsed>=flight.duration) this.finishFlight();
+        else {
+          const t=flight.elapsed/flight.duration;
+          const progress=smoothstep(0,1,t);
+          [this.camera.lon,this.camera.lat]=pointAt(slerp(flight.from,flight.to,progress));
+          const level=flight.level+(this.target.level-flight.level)*progress;
+          this.camera.level=Math.max(-.72,level-flight.crest*4*t*(1-t));
+          this.invalidate=true;
+        }
+        return;
+      }
+      this.drifting=!reducedMotion.matches && !ui.following && !this.pointers.size &&
+        now-this.lastInput>10000 && !ui.manual;
+      if (this.drifting) this.pan(1.6*delta/1000*smoothstep(10000,11600,now-this.lastInput),0);
       if (!this.pointers.size && Math.hypot(...this.velocity)>.003 && !reducedMotion.matches) {
         this.pan(this.velocity[0]*delta/16,this.velocity[1]*delta/16);
         this.velocity = this.velocity.map(value => value*Math.exp(-delta/115));
@@ -311,7 +665,15 @@
       const delta = clamp(now-(this.previousFrame || now-16),1,40);
       this.previousFrame = now;
       if (!this.colors) this.setPalette();
-      this.advance(delta);
+      this.advance(delta,now);
+      if (!reducedMotion.matches) {
+        this.motionTime+=delta;
+        this.pulseTime+=delta*(.83+.60*this.audioEnergy);
+      }
+      const cloudShift=this.motionTime/1200000;
+      const cloudsMoved=!reducedMotion.matches && this.mode!=='radar' && cloudShift-this.cloudShift>.00007;
+      if (cloudsMoved) this.cloudShift=cloudShift;
+      this.audioEnergy+=(sampleAudio(now)-this.audioEnergy)*(1-Math.exp(-delta/150));
       const time = Date.now();
       if (!this.sun || time-this.solarAt>12000) {
         this.sun = vector(...sunPosition(time/1000));
@@ -320,14 +682,19 @@
       }
       if (this.width && this.invalidate) {
         this.invalidate=false;
-        this.radius = this.baseRadius*mapScale(this.camera.level);
+        this.radius=this.baseRadius*mapScale(this.camera.level);
         this.basis = viewBasis(this.camera.lon,this.camera.lat);
         this.viewSun = this.basis.map(axis => dot(axis,this.sun));
-        this.projectLights();
-        this.drawSurface();
-        updateOrbit(this.camera);
+        if (this.mode!=='radar') this.projectLights();
+        if (this.mode!=='orbital') this.cacheTelemetry();
+        if (this.earth) this.earth.draw(this);
+        else this.drawSurface();
+        updateOrbit(this.camera,now);
+      } else if (cloudsMoved && this.basis) {
+        if (this.earth) this.earth.draw(this);
+        else this.drawSurface();
       }
-      if (this.width && this.basis) this.drawSignals(now);
+      if (this.width && this.basis) this.drawSignals(now,delta);
       drawSpectrum(now);
       requestAnimationFrame(time => this.tick(time));
     }
@@ -340,27 +707,46 @@
       ];
     }
 
-    drawSurface() {
-      const ctx = this.sceneCtx;
-      const {width,height,cx,cy,radius,colors} = this;
-      ctx.fillStyle = colors.space;
+    drawSpace(ctx) {
+      const {width,height,colors}=this;
+      ctx.fillStyle=colors.space;
       ctx.fillRect(0,0,width,height);
+      for (const [x,y,size,opacity] of [[.46,.47,.55,'24'],[.68,.28,.42,'1a'],[.26,.79,.32,'12']]) {
+        const haze=ctx.createRadialGradient(width*x,height*y,0,width*x,height*y,Math.max(width,height)*size);
+        haze.addColorStop(0,colors.dust+opacity);
+        haze.addColorStop(.46,colors.dust+'09');
+        haze.addColorStop(1,colors.dust+'00');
+        ctx.fillStyle=haze;
+        ctx.fillRect(0,0,width,height);
+      }
+      const tone=this.mode==='radar' ? .69 : 1;
       for (const [u,v,size,brightness,tint] of this.stars) {
-        const x = ((u+1+this.camera.lon*.00022)%1)*width;
-        const y = ((v+1+this.camera.lat*.00019)%1)*height;
-        const diameter = .55+size**4*1.3;
-        ctx.fillStyle = tint>.83 ? '#ffe0b5' : tint<.43 ? '#9ebce9' : '#e2e9f4';
-        const alpha = .14+.67*brightness**2;
-        if (size>.94 && brightness>.8) {
-          ctx.globalAlpha = alpha*.16;
-          circle(ctx,x,y,2.5);
+        const x=u*width,y=v*height;
+        const radius=.25+size**4*.82;
+        const alpha=(.12+.65*brightness**2)*tone;
+        ctx.fillStyle=tint>.83 ? '#ffe0b5' : tint<.43 ? '#9ebce9' : '#e2e9f4';
+        if (size>.92 && brightness>.79) {
+          ctx.globalAlpha=alpha*.12;
+          circle(ctx,x,y,3);
           ctx.fill();
         }
-        ctx.globalAlpha = alpha;
-        circle(ctx,x,y,diameter/2);
+        ctx.globalAlpha=alpha;
+        circle(ctx,x,y,radius);
         ctx.fill();
       }
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha=1;
+    }
+
+    drawSurface() {
+      const ctx=this.sceneCtx;
+      const {width,height,cx,cy,radius,colors}=this;
+      this.drawSpace(ctx);
+      if (this.mode==='radar') {
+        ctx.fillStyle=colors['radar-base'];
+        circle(ctx,cx,cy,radius);
+        ctx.fill();
+        return;
+      }
 
       ctx.save();
       circle(ctx,cx,cy,radius);
@@ -372,11 +758,30 @@
       ctx.fillStyle = water;
       ctx.fillRect(0,0,width,height);
       this.drawOceanReflection(ctx);
-      this.drawGraticule(ctx);
       this.drawLand(ctx);
       ctx.restore();
 
       this.drawLighting(ctx);
+      this.drawFallbackClouds(ctx);
+    }
+
+    drawFallbackClouds(ctx) {
+      const {cx,cy,radius}=this;
+      const angle=-this.cloudShift*2*Math.PI;
+      const c=Math.cos(angle),s=Math.sin(angle);
+      ctx.save();
+      circle(ctx,cx,cy,radius);
+      ctx.clip();
+      for (const {point:[a,b,d],opacity} of this.cloudPatches) {
+        const point=[a*c+d*s,b,d*c-a*s];
+        const [x,y,z]=this.project(point);
+        const daylight=smoothstep(-.03,.57,dot(point,this.sun));
+        if (z<=0 || daylight===0) continue;
+        const size=radius*.24;
+        ctx.globalAlpha=opacity*daylight*smoothstep(0,.36,z)*.36;
+        ctx.drawImage(this.cloudGlow,x-size/2,y-size/2,size,size);
+      }
+      ctx.restore();
     }
 
     drawOceanReflection(ctx) {
@@ -467,32 +872,6 @@
       ctx.stroke(coast);
     }
 
-    drawGraticule(ctx) {
-      const drawLine = (coord, parallel) => {
-        let visible = false;
-        for (let value=parallel ? -180 : -90; value<=(parallel ? 180 : 90); value+=3) {
-          const [x,y,z] = this.project(parallel ? vector(value,coord) : vector(coord,value));
-          if (z>.015) {
-            if (visible) ctx.lineTo(x,y);
-            else ctx.moveTo(x,y);
-          }
-          visible = z>.015;
-        }
-      };
-      const {cx,cy,radius,colors} = this;
-      const fade = ctx.createRadialGradient(cx,cy,radius*.59,cx,cy,radius);
-      fade.addColorStop(0,colors.coast+'ff');
-      fade.addColorStop(1,colors.coast+'00');
-      ctx.strokeStyle = fade;
-      ctx.globalAlpha = .07;
-      ctx.lineWidth = .65;
-      ctx.beginPath();
-      for (let lat=-60;lat<=60;lat+=30) drawLine(lat,true);
-      for (let lon=-180;lon<180;lon+=30) drawLine(lon,false);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
-
     drawLighting(ctx) {
       const {cx,cy,radius,width,height,lighting,lightingCtx} = this;
       const halo = clamp(radius*.11,12,54);
@@ -560,6 +939,144 @@
       ctx.restore();
     }
 
+    cacheTelemetry() {
+      const {mode,cx,cy,radius,width,height,basis}=this;
+      this.grid=new Path2D();
+      for (const line of this.graticules[mode==='radar' ? 0 : 1]) {
+        let visible=false;
+        for (const point of line) {
+          const [x,y,z]=this.project(point);
+          if (z>.025) {
+            if (visible) this.grid.lineTo(x,y);
+            else this.grid.moveTo(x,y);
+          }
+          visible=z>.025;
+        }
+      }
+      this.dotPaths=[new Path2D(),new Path2D(),new Path2D()];
+      if (mode==='radar') {
+        for (const point of this.dots) {
+          const depth=dot(point,basis[2]);
+          if (depth<.035) continue;
+          const x=cx+radius*dot(point,basis[0]), y=cy-radius*dot(point,basis[1]);
+          if (x<0 || y<0 || x>width || y>height) continue;
+          const band=depth>.67 ? 2 : depth>.29 ? 1 : 0;
+          const size=clamp(radius*.00265,.68,1.35)*(0.53+band*.235);
+          this.dotPaths[band].rect(Math.round(x)-size,Math.round(y)-size,2*size,2*size);
+        }
+      }
+    }
+
+    drawTelemetry(ctx) {
+      const {cx,cy,radius,baseRadius,colors,mode,motionTime}=this;
+      const tactical=mode==='radar';
+      const ink=colors.radar;
+      ctx.save();
+      ctx.strokeStyle=ink+(tactical ? '39' : '26');
+      ctx.lineWidth=.66;
+      ctx.stroke(this.grid);
+      this.dotPaths.forEach((path,i) => {
+        ctx.fillStyle=ink+['47','82','b7'][i];
+        ctx.fill(path);
+      });
+      if (radius>baseRadius*1.7) { ctx.restore(); return; }
+
+      const bezel=radius+9;
+      for (const [offset,opacity] of [[-4,tactical ? '57' : '38'],[7,tactical ? '43' : '25']]) {
+        ctx.strokeStyle=ink+opacity;
+        circle(ctx,cx,cy,bezel+offset);
+        ctx.stroke();
+      }
+      for (const [step,length,opacity] of [[3,2,tactical ? '56' : '30'],[15,5,tactical ? 'b5' : '57']]) {
+        ctx.strokeStyle=ink+opacity;
+        ctx.beginPath();
+        const inner=bezel+5-length, outer=bezel+5;
+        for (let degrees=0;degrees<360;degrees+=step) {
+          if (step===3 && degrees%15===0) continue;
+          const c=Math.cos(degrees*radians), s=Math.sin(degrees*radians);
+          ctx.moveTo(cx+inner*c,cy+inner*s);
+          ctx.lineTo(cx+outer*c,cy+outer*s);
+        }
+        ctx.stroke();
+      }
+      if (tactical && !reducedMotion.matches) {
+        const angle=this.pulseTime*.00042;
+        const sweep=ctx.createConicGradient(angle,cx,cy);
+        sweep.addColorStop(0,'transparent');
+        sweep.addColorStop(.83,'transparent');
+        sweep.addColorStop(.987,ink+'21');
+        sweep.addColorStop(1,ink+'39');
+        ctx.fillStyle=sweep;
+        circle(ctx,cx,cy,radius);
+        ctx.fill();
+        ctx.strokeStyle=ink+'56';
+        ctx.beginPath();
+        ctx.arc(cx,cy,bezel+7,angle-.34,angle);
+        ctx.stroke();
+      }
+
+      for (const [index,tilt,minor,offset] of [[0,-.38,.39,.19],[1,.61,.61,.52]]) {
+        const c=Math.cos(tilt),s=Math.sin(tilt);
+        const orbit=phase => {
+          const u=(1.13+index*.035)*Math.cos(phase), v=minor*Math.sin(phase);
+          return [u*c-v*s,u*s+v*c];
+        };
+        for (const front of [false,true]) {
+          ctx.beginPath();
+          let connected=false;
+          for (let i=0;i<=72;i++) {
+            const angle=i*Math.PI/72+Number(front)*Math.PI;
+            const [x,y]=orbit(angle);
+            if (!front && x*x+y*y<1) { connected=false; continue; }
+            if (connected) ctx.lineTo(cx+radius*x,cy+radius*y);
+            else ctx.moveTo(cx+radius*x,cy+radius*y);
+            connected=true;
+          }
+          ctx.strokeStyle=ink+(front ? (tactical ? '62' : '46') : '31');
+          ctx.stroke();
+        }
+        const travel=(offset+motionTime*(index ? -.000026 : .000042)+1000)%1*Math.PI*2;
+        const [east,north]=orbit(travel);
+        if (travel>=Math.PI || east*east+north*north>=1) {
+          const x=cx+radius*east,y=cy+radius*north;
+          ctx.drawImage(this.beaconGlow[1],x-8,y-8,16,16);
+          ctx.fillStyle=ink;
+          ctx.fillRect(x-1.5,y-1.5,3,3);
+        }
+      }
+      ctx.restore();
+    }
+
+    drawLock(ctx,x,y,now,color,playing) {
+      const t=reducedMotion.matches ? 1 : clamp((now-(this.lockAt ?? -400))/400,0,1);
+      const ease=1-(1-t)**3;
+      const spread=15+12*(1-ease);
+      const length=5+3*ease;
+      ctx.strokeStyle=color;
+      ctx.lineWidth=1.08;
+      ctx.globalAlpha=.60+.31*ease;
+      ctx.beginPath();
+      for (const a of [-1,1]) {
+        for (const b of [-1,1]) {
+          ctx.moveTo(x+a*(spread-length),y+b*spread);
+          ctx.lineTo(x+a*spread,y+b*spread);
+          ctx.lineTo(x+a*spread,y+b*(spread-length));
+        }
+      }
+      ctx.stroke();
+      ctx.globalAlpha=1;
+      if (!playing) return;
+      for (let i=0;i<2;i++) {
+        const wave=reducedMotion.matches ? .22+i*.45 : (this.pulseTime/1740+i/2)%1;
+        ctx.strokeStyle=color;
+        ctx.globalAlpha=.48*(1-wave)**1.45;
+        ctx.lineWidth=.85;
+        circle(ctx,x,y,5+wave*(19+6*this.audioEnergy));
+        ctx.stroke();
+      }
+      ctx.globalAlpha=1;
+    }
+
     projectLights() {
       const {width,height,radius,baseRadius} = this;
       const magnification = 1+.26*smoothstep(1,4,radius/baseRadius);
@@ -576,85 +1093,137 @@
         const y = this.cy-radius*dot(point,this.basis[1])+jitterY*dither*depth;
         if (x<-10 || x>width+10 || y<-10 || y>height+10) continue;
         const size = (1+strength*.8)*magnification;
-        const bloom = (5+strength*3.2)*magnification;
+        const bloom = (9+strength*5.8)*magnification;
         this.visibleLights.push({
-          x:x-size/2,y:y-size/2,size,bx:x-bloom/2,by:y-bloom/2,bloom,
-          metro:strength>=2,alpha:darkness*smoothstep(0,.2,depth),phase:i*2.39996,
+          x,y,size,bloom,
+          metro:strength>=2,alpha:darkness*smoothstep(.025,.24,depth),
         });
       }
     }
 
-    drawNightLights(ctx,now) {
-      const motion = !reducedMotion.matches;
-      ctx.globalCompositeOperation = 'lighter';
+    drawNightLights(ctx,magnet) {
+      ctx.save();
+      circle(ctx,this.cx,this.cy,this.radius);
+      ctx.clip();
+      ctx.globalCompositeOperation='lighter';
       for (const light of this.visibleLights) {
-        if (!light.metro) continue;
-        ctx.globalAlpha = light.alpha*.82;
-        ctx.drawImage(this.cityBloom,light.bx,light.by,light.bloom,light.bloom);
+        const {x,y,size,bloom,alpha,metro}=light;
+        const nearby=magnet ? 1-this.limitDistance(x-magnet[0],y-magnet[1],65) : 0;
+        const boost=nearby*this.hoverAmount;
+        if (metro) {
+          ctx.globalAlpha=Math.min(1,alpha*(.60+boost*.31));
+          ctx.drawImage(this.cityBloom,x-bloom/2,y-bloom/2,bloom,bloom);
+        }
+        ctx.globalAlpha=Math.min(1,alpha*(.84+boost*.25));
+        ctx.drawImage(this.cityCore,x-size/2,y-size/2,size,size);
       }
-      for (const light of this.visibleLights) {
-        ctx.globalAlpha = light.alpha*(motion ? .87+.13*Math.sin(now*.0015+light.phase) : .91);
-        ctx.drawImage(this.cityCore,light.x,light.y,light.size,light.size);
-      }
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
+      ctx.restore();
     }
 
-    drawSignals(now) {
-      const ctx = this.ctx;
-      const {width,height,colors} = this;
+    limitDistance(x,y,radius) {
+      return Math.min(1,(x*x+y*y)/(radius*radius));
+    }
+
+    drawSignals(now,delta) {
+      const {ctx,width,height,colors,mode}=this;
+      const zen=this.zen, tactical=mode==='radar';
       ctx.clearRect(0,0,width,height);
-      this.drawNightLights(ctx,now);
-      const active = activeStation();
-      if (active?.point) this.drawArc(ctx,active.point,now);
-      this.hits = [];
-      for (const station of this.beacons) {
-        const [x,y,z] = this.project(station.point);
+      const interest=zen ? null : hover;
+      if (interest) this.hoverPoint=interest.point;
+      const before=this.hoverAmount || 0;
+      const hovered=interest ? 1 : 0;
+      this.hoverAmount=reducedMotion.matches ? hovered : before+(hovered-before)*(1-Math.exp(-delta/85));
+      const magnet=this.hoverPoint && this.hoverAmount>.02 ? this.project(this.hoverPoint) : null;
+      if (!tactical) this.drawNightLights(ctx,magnet?.[2]>0 ? magnet : null);
+      if (mode!=='orbital') this.drawTelemetry(ctx);
+      const active=activeStation();
+      const focused=pinned?.point ? pinned : active?.point ? active : ui.selected;
+      const signal=tactical ? colors.radar : colors.signal;
+      if (active?.point) {
+        const id=active.urls.find(url => url===ui.device.url) || active.urls[0] || active.name;
+        if (this.activeKey!==id) {
+          this.arcOrigin=this.lastActivePoint;
+          this.lastActivePoint=active.point;
+          this.activeKey=id;
+          if (!this.flight) this.lockAt=now;
+        }
+        this.drawArc(ctx,active.point,signal);
+      }
+      this.hits=[];
+      const stations=zen ? [] : this.beacons;
+      for (const station of stations) {
+        if (!station.point) continue;
+        const [x,y,z]=this.project(station.point);
         if (z<=0 || x<0 || x>width || y<0 || y>height) continue;
         this.hits.push({x,y,station});
-        const selected = !!station.id &&
-          (station.id===active?.id || station.id===ui.selected?.id || station.id===pinned?.id);
-        const color = selected ? colors.signal : colors.accent;
-        const hub = station.count>1;
-        const halo = selected ? 11 : hub ? 8 : 6;
-        ctx.globalCompositeOperation = 'lighter';
-        ctx.drawImage(this.beaconGlow[Number(selected)],x-halo,y-halo,2*halo,2*halo);
-        ctx.globalCompositeOperation = 'source-over';
-        if (hub || selected) {
-          ctx.strokeStyle=color+(selected ? 'af' : '76');
-          ctx.lineWidth=.9;
-          circle(ctx,x,y,6.5);
+        if (focused?.point && dot(station.point,focused.point)>.999995) continue;
+        const growth=station.point===this.hoverPoint ? this.hoverAmount : 0;
+        const color=tactical ? colors.radar : colors.accent;
+        const hub=station.count>1;
+        const halo=(hub ? 8 : 6)+growth*5;
+        ctx.globalCompositeOperation='lighter';
+        ctx.drawImage(this.beaconGlow[0],x-halo,y-halo,2*halo,2*halo);
+        ctx.globalCompositeOperation='source-over';
+        const size=hub ? 2 : 1.35;
+        ctx.fillStyle=color;
+        if (tactical) {
+          ctx.save();
+          ctx.translate(x,y);
+          ctx.rotate(Math.PI/4);
+          ctx.fillRect(-size,-size,2*size,2*size);
+          ctx.restore();
+        } else {
+          circle(ctx,x,y,size);
+          ctx.fill();
+        }
+        if (hub || growth>.04) {
+          ctx.strokeStyle=color+(growth>.12 ? 'bf' : '6c');
+          ctx.lineWidth=.8;
+          circle(ctx,x,y,5.5+growth*3);
           ctx.stroke();
         }
-        if (selected) {
-          ctx.strokeStyle=color+'3b';
-          circle(ctx,x,y,10);
+        if (growth>.04) {
+          ctx.beginPath();
+          ctx.moveTo(x+7,y-7);
+          ctx.lineTo(x+12+growth*7,y-12-growth*7);
+          ctx.lineTo(x+22+growth*7,y-12-growth*7);
           ctx.stroke();
         }
-        ctx.fillStyle = color;
-        circle(ctx,x,y,selected ? 2 : hub ? 1.4 : 1.1);
-        ctx.fill();
-        ctx.fillStyle = selected ? '#eefff8' : '#ffecd0';
-        circle(ctx,x,y,selected ? 1.15 : .65);
-        ctx.fill();
       }
-      if (pinned && !$('beacon-card').hidden) {
-        const hit = this.hits.find(entry => entry.station.id===pinned.id);
+      if (focused?.point) {
+        const [x,y,z]=this.project(focused.point);
+        if (z>0 && x>=0 && x<=width && y>=0 && y<=height) {
+          if (!zen && !this.hits.some(entry => entry.station.id && entry.station.id===focused.id)) {
+            this.hits.push({x,y,station:focused});
+          }
+          const playing=Boolean(active?.point && dot(active.point,focused.point)>.999995);
+          const aura=12+(playing ? 8*this.audioEnergy : 0);
+          ctx.drawImage(this.beaconGlow[1],x-aura,y-aura,2*aura,2*aura);
+          ctx.fillStyle='#f6fff8';
+          circle(ctx,x,y,2.1);
+          ctx.fill();
+          this.drawLock(ctx,x,y,now,signal,playing);
+        }
+      }
+      if (pinned && !beaconCard.hidden) {
+        const hit=this.hits.find(entry => entry.station===pinned || entry.station.id && entry.station.id===pinned.id);
         if (hit) placeBeacon(hit);
         else closeBeacon();
       }
     }
 
-    drawArc(ctx,point,now) {
-      const {cx,cy,radius,basis,colors} = this;
-      const scale = mapScale(this.camera.level);
+    drawArc(ctx,point,color) {
+      const {cx,cy,radius,basis} = this;
+      const scale = radius/this.baseRadius;
       const east = dot(point,basis[0])*scale, north = dot(point,basis[1])*scale;
       const eastOffset = Math.abs(east)>.25 ? -.14*Math.sign(east) : -.51;
       const northOffset = north<-.25 ? .58 : -.58;
       const origin = basis[2].map((value,i) => value+
         (eastOffset*basis[0][i]+northOffset*basis[1][i])/scale);
       const length = Math.hypot(...origin);
-      const start = origin.map(axis => axis/length);
+      const previous=this.arcOrigin;
+      const start=previous && dot(previous,point)<.995 && dot(previous,basis[2])>.22
+        ? previous : origin.map(axis => axis/length);
       const altitude = .16+.08*(1-clamp(dot(start,point),0,1));
       const orbitAt = t => {
         const height = 1+Math.sin(Math.PI*t)*altitude;
@@ -667,10 +1236,10 @@
       };
       const from = orbitAt(0), to = orbitAt(1);
       const gradient = ctx.createLinearGradient(from.x,from.y,to.x,to.y);
-      gradient.addColorStop(0,colors.signal+'18');
-      gradient.addColorStop(.4,colors.signal+'b0');
+      gradient.addColorStop(0,color+'18');
+      gradient.addColorStop(.4,color+'b0');
       gradient.addColorStop(.77,'#eefff8');
-      gradient.addColorStop(1,colors.signal);
+      gradient.addColorStop(1,color);
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -685,8 +1254,8 @@
         }
         visible = p.visible;
       }
-      ctx.strokeStyle = colors.signal+'24';
-      ctx.lineWidth = 5.2;
+      ctx.strokeStyle = color+'31';
+      ctx.lineWidth=3.8+3.8*this.audioEnergy;
       ctx.stroke();
       ctx.strokeStyle = gradient;
       ctx.lineWidth = 1.25;
@@ -694,7 +1263,7 @@
 
       const motion = !reducedMotion.matches;
       if (motion) {
-        const progress = (now/1540)%1;
+        const progress=(this.pulseTime/1590)%1;
         for (let i=6;i>=0;i--) {
           const t = progress-i*.013;
           if (t<0) continue;
@@ -708,20 +1277,6 @@
         }
         ctx.globalAlpha = 1;
       }
-      if (dot(point,basis[2])>=0) {
-        ctx.drawImage(this.beaconGlow[1],to.x-11,to.y-11,22,22);
-        ctx.fillStyle = '#effff9';
-        circle(ctx,to.x,to.y,2.2);
-        ctx.fill();
-        for (let i=0;i<3;i++) {
-          const wave = motion ? (now/1750+i/3)%1 : .18+i*.24;
-          ctx.strokeStyle = colors.signal;
-          ctx.globalAlpha = .58*(1-wave)**1.35;
-          ctx.lineWidth = .9;
-          circle(ctx,to.x,to.y,5+wave*23);
-          ctx.stroke();
-        }
-      }
       ctx.restore();
     }
   }
@@ -732,10 +1287,12 @@
     following:false, manual:false, online:false,
   };
   let globe, pinned, hover, hoverTimer, noticeTimer, followTimer, slotSource;
-  let positionTimer, positionKey, positionRequest, pageOffset=0, stationTotal=0;
+  let positionTimer, positionKey, positionRequest, readoutAt=0, driftQueryAt=0;
+  let pageOffset=0, stationTotal=0, randomRequest;
+  let deviceStation;
   let searchTimer, searchRequest, searchOffset=0, searchTotal=0, banks;
   let previewAttempt=0, fft, audioContext, audioSource, spectrumData;
-  let lastSpectrum=0, lastHistoryCheck=0, reconnectCheck;
+  let lastSpectrum=0, fftAt=0, energyTarget=0, lastHistoryCheck=0, reconnectCheck;
   const beaconCard = $('beacon-card');
   const spectrum = $('spectrum').getContext('2d');
 
@@ -790,10 +1347,9 @@
 
   function activeStation() {
     if (ui.output==='browser' && ui.preview) return ui.preview;
-    if (!ui.device.playing) return null;
+    if (ui.output!=='adv' || !ui.online || !ui.device.playing) return null;
     if (ui.selected?.urls.includes(ui.device.url)) return ui.selected;
-    return globe.beacons.find(station => station.urls.includes(ui.device.url))
-      || (ui.now.location ? normalize(ui.now.location) : null);
+    return deviceStation || globe.beacons.find(station => station.urls.includes(ui.device.url));
   }
 
   function payloadFor(type,station,slot) {
@@ -883,7 +1439,7 @@
 
   async function playStation(station,output=ui.output) {
     ui.selected = station;
-    if (station.point && !ui.following) globe.go(station.lon,station.lat);
+    if (station.point && !ui.following) globe.flyTo(station.lon,station.lat);
     if (output==='browser') await playPreview(station);
     else await sendToADV(station,{slot:station.slot});
   }
@@ -916,6 +1472,7 @@
 
   function beginManualOrbit() {
     ui.manual=true;
+    globe.cancelFlight();
     clearTimeout(followTimer);
     closeBeacon();
     renderFollow();
@@ -933,7 +1490,10 @@
   function syncCamera() {
     const {lon,lat,zoom} = ui.device;
     if (ui.following && !ui.manual && ui.online && [lon,lat,zoom].every(Number.isFinite)) {
-      if (globe.target.lon!==wrap(lon) || globe.target.lat!==lat || globe.target.level!==zoom) globe.go(lon,lat,zoom);
+      const target=globe.target;
+      if (target.lon!==wrap(lon) || target.lat!==clamp(lat,-89.8,89.8) || target.level!==zoom) {
+        globe.flyTo(lon,lat,zoom,{lock:false});
+      }
     }
   }
 
@@ -942,20 +1502,28 @@
     $('follow').lastChild.textContent=ui.following && ui.manual ? ' Follow paused' : ' Follow ADV';
   }
 
-  function updateOrbit(camera) {
-    const {lon,lat,level} = camera;
-    const signed = (value,positive,negative) => Math.abs(value).toFixed(1)+'°'+(value>=0 ? positive : negative);
-    $('coordinates').textContent = `${signed(lat,'N','S')}  ${signed(lon,'E','W')}`;
-    $('zoom-label').textContent = mapScale(level).toFixed(1)+'×';
-    $('zoom-out').disabled=level<.005;
-    $('zoom-in').disabled=level>6.995;
-    const key = [lon.toFixed(2),lat.toFixed(2),Math.round(level)].join('/');
+  function updateOrbit(camera,now) {
+    const {lon,lat,level}=camera;
+    if (now-readoutAt>70 || !readoutAt || !globe.drifting && !globe.flight && !globe.pointers.size) {
+      readoutAt=now;
+      const signed=(value,positive,negative) => Math.abs(value).toFixed(1)+'°'+(value>=0 ? positive : negative);
+      $('coordinates').textContent=`${signed(lat,'N','S')}  ${signed(lon,'E','W')}`;
+      $('zoom-label').textContent=(globe.radius/globe.baseRadius).toFixed(1)+'×';
+      $('zoom-out').disabled=level<.005;
+      $('zoom-in').disabled=level>6.995;
+    }
+    if (globe.zen || globe.flight) return;
+    if (globe.drifting) {
+      if (now-driftQueryAt<2500 || pageOffset>0) return;
+      driftQueryAt=now;
+    }
+    const key=[lon.toFixed(2),lat.toFixed(2),Math.max(0,Math.round(level))].join('/');
     if (key===positionKey) return;
     positionKey=key;
     pageOffset=0;
     clearTimeout(positionTimer);
     positionRequest?.abort();
-    positionTimer=setTimeout(action(requestBeacons),180);
+    positionTimer=setTimeout(action(requestBeacons),globe.drifting ? 0 : 180);
   }
 
   function renderBeaconPage() {
@@ -1029,7 +1597,7 @@
   }
 
   function hoverBeacon(hit) {
-    if (pinned || hit?.station===hover) return;
+    if (globe.zen || pinned || hit?.station===hover) return;
     clearTimeout(hoverTimer);
     if (!hit) {
       hoverTimer=setTimeout(closeBeacon,310);
@@ -1040,9 +1608,11 @@
   }
 
   function selectBeacon(hit) {
+    if (globe.zen) return;
     if (!hit || pinned===hit.station) { closeBeacon(); return; }
     clearTimeout(hoverTimer);
     pinned=hit.station;
+    if (pinned.point && !ui.following) globe.flyTo(pinned.lon,pinned.lat);
     action(showBeacon)(hit);
   }
 
@@ -1238,6 +1808,12 @@
     $('signal').setAttribute('aria-label',online && Number.isFinite(device.rssi) ? `Wi-Fi ${device.rssi} dBm` : 'Wi-Fi signal unavailable');
     $('play').textContent=play ? '■' : '▶';
     $('play').title=play ? 'Stop' : 'Play';
+    $('play').setAttribute('aria-label',$('play').title);
+    $('zen-play').textContent=$('play').textContent;
+    $('zen-play').setAttribute('aria-label',$('play').title);
+    $('zen-station').textContent=$('station-name').textContent;
+    $('zen-track').textContent=title || '';
+    $('zen-track').hidden=!title;
     $('handoff').hidden=!preview;
     const volume=browser ? Math.round(100*ui.browserVolume) : device.vol ?? 50;
     if (document.activeElement!==$('volume')) $('volume').value=volume;
@@ -1251,14 +1827,31 @@
     }
   }
 
+  function sampleAudio(now) {
+    const preview=ui.output==='browser' && ui.preview && !audio.paused && audio.readyState>=2;
+    if (preview && fft) {
+      if (now-fftAt>=32) {
+        fftAt=now;
+        fft.getByteFrequencyData(spectrumData);
+        let power=0;
+        for (let i=1;i<=30;i++) power+=spectrumData[i]*(i<8 ? 2 : 1);
+        energyTarget=power/(37*255);
+      }
+      return energyTarget;
+    }
+    if (ui.output==='adv' && ui.online && ui.device.playing) {
+      return .24+.11*Math.sin(now*.0023)+.065*Math.sin(now*.0051+.9);
+    }
+    return 0;
+  }
+
   function drawSpectrum(now) {
-    if (now-lastSpectrum<32 || !$('twin').open) return;
+    if (now-lastSpectrum<32 || globe.zen || !$('twin').open) return;
     lastSpectrum=now;
     const preview=ui.output==='browser' && ui.preview && !audio.paused;
     const adv=ui.output==='adv' && ui.online && ui.device.playing;
     const {width,height}=spectrum.canvas;
     spectrum.clearRect(0,0,width,height);
-    if (preview && fft) fft.getByteFrequencyData(spectrumData);
     for (let i=0;i<22;i++) {
       const value=preview && fft ? spectrumData[Math.round(2+1.31*i+i*i*.17)]/255
         : adv ? .18+.64*Math.abs(Math.sin(now*.0043+i*1.62)*Math.cos(now*.0018+i*.72)) : 0;
@@ -1283,7 +1876,17 @@
   function acceptState(packet) {
     ui.device=packet.device || {};
     ui.now=packet.nowplaying || {};
+    const location=ui.now.location;
+    deviceStation=location ? normalize({...location,url:ui.device.url,name:ui.device.station || ui.now.station})
+      : null;
     advanceClock();
+    if (randomRequest && Date.now()-randomRequest.at>15000) randomRequest=null;
+    if (randomRequest && ui.online && ui.device.playing &&
+        (ui.device.url!==randomRequest.url || !randomRequest.playing)) {
+      randomRequest=null;
+      const {lon,lat}=deviceStation || ui.device;
+      if (!ui.following && [lon,lat].every(Number.isFinite)) globe.flyTo(lon,lat);
+    }
     if (ui.online) { applyTheme(ui.device.theme); syncCamera(); }
     renderDevice();
     renderPresets(packet.presets);
@@ -1343,7 +1946,14 @@
 
   async function randomStation() {
     if (ui.output==='adv') {
-      await command({cmd:'random'});
+      const {url,playing}=ui.device;
+      const request={url,playing,at:Date.now()};
+      randomRequest=request;
+      try { await command({cmd:'random'}); }
+      catch (error) {
+        if (randomRequest===request) randomRequest=null;
+        throw error;
+      }
       return;
     }
     const {station}=await api('/api/device/random');
@@ -1351,8 +1961,57 @@
     await playStation(normalize(station),'browser');
   }
 
+  const styleButtons=document.querySelectorAll('[data-globe-style]');
+  const zenPanels=[...workspace.querySelectorAll('.masthead,.readout,.map-strip,.panels')];
+  const stylePreference='roamer.globeStyle';
+
+  function setGlobeStyle(mode,persist=true) {
+    globe.mode=modes.includes(mode) ? mode : 'hybrid';
+    workspace.dataset.style=globe.mode;
+    styleButtons.forEach(button => button.setAttribute('aria-pressed',
+      String(button.dataset.globeStyle===globe.mode)));
+    if (persist) {
+      try { localStorage.setItem(stylePreference,globe.mode); } catch {}
+    }
+    if (globe.earth) globe.drawSpace(globe.sceneCtx);
+    globe.invalidate=true;
+  }
+
+  function setZen(show) {
+    if (show===globe.zen) return;
+    globe.zen=show;
+    workspace.dataset.zen=String(show);
+    toggle('zen',show);
+    zenPanels.forEach(panel => panel.inert=show);
+    $('zen-controls').inert=!show;
+    closeBeacon();
+    globe.interact();
+    globe.setLayout();
+    const target=globe.target;
+    if (show) {
+      globe.beforeZenLevel=target.level;
+      if (target.level>0) globe.flyTo(target.lon,target.lat,0,{lock:false});
+    } else if (globe.beforeZenLevel!==target.level) {
+      globe.flyTo(target.lon,target.lat,globe.beforeZenLevel,{lock:false});
+    }
+    requestAnimationFrame(() => {
+      if (globe.zen===show) (show ? $('zen-exit') : $('zen')).focus({preventScroll:true});
+    });
+  }
+
   globe=new OrbitalGlobe($('globe'));
   globe.setPalette();
+  let savedMode;
+  try { savedMode=localStorage.getItem(stylePreference); } catch {}
+  setGlobeStyle(savedMode,false);
+  styleButtons.forEach(button => button.onclick=() => setGlobeStyle(button.dataset.globeStyle));
+  $('zen').onclick=() => setZen(true);
+  $('zen-exit').onclick=() => setZen(false);
+  $('zen-play').onclick=() => $('play').click();
+  $('zen-random').onclick=() => $('random').click();
+  for (const event of ['pointerdown','wheel','keydown']) {
+    document.addEventListener(event,() => globe.interact(),{capture:true,passive:true});
+  }
   if (portrait.matches) {
     $('drawer').open=false;
     $('twin').open=false;
@@ -1370,6 +2029,7 @@
   });
   $('follow').onclick=() => {
     ui.following=!ui.following;
+    globe.interact();
     ui.manual=false;
     clearTimeout(followTimer);
     syncCamera();
@@ -1380,7 +2040,7 @@
   beaconCard.addEventListener('pointerleave',() => { if (!pinned) hoverTimer=setTimeout(closeBeacon,310); });
   $('zoom-in').onclick=() => { beginManualOrbit(); globe.zoom(1); endManualOrbit(); };
   $('zoom-out').onclick=() => { beginManualOrbit(); globe.zoom(-1); endManualOrbit(); };
-  $('home').onclick=() => { beginManualOrbit(); globe.go(home.lon,home.lat,home.level); endManualOrbit(); };
+  $('home').onclick=() => { beginManualOrbit(); globe.flyTo(home.lon,home.lat,home.level); endManualOrbit(); };
   $('previous-beacons').onclick=action(() => pageBeacons(-1));
   $('next-beacons').onclick=action(() => pageBeacons(1));
 
@@ -1433,6 +2093,7 @@
     else if (ui.output==='adv' && ui.device.playing) await command({cmd:'stop'});
     else if (chosenStation()) await playStation(chosenStation());
     else {
+      if (globe.zen) setZen(false);
       $('drawer').open=true;
       selectTab('search');
       $('search').focus();
@@ -1465,11 +2126,15 @@
   }
   document.addEventListener('keydown',action(async event => {
     if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey
-        || event.target.matches('input,select,textarea,[contenteditable=true]') || $('slot-dialog').open) return;
+        || (event.target.closest?.('input,select,textarea') || event.target.isContentEditable) || $('slot-dialog').open) return;
     const key=event.key.toLowerCase();
-    if (key==='escape') closeBeacon();
-    if (key==='b') await pageBeacons(1);
-    if (key==='v') await pageBeacons(-1);
+    if (key==='escape') {
+      if (globe.zen) setZen(false);
+      else closeBeacon();
+    }
+    if (key==='b' && !globe.zen) await pageBeacons(event.shiftKey ? -1 : 1);
+    if (key==='v') setGlobeStyle(modes[(modes.indexOf(globe.mode)+1)%modes.length]);
+    if (key==='f') setZen(!globe.zen);
     if (key==='x') await randomStation();
     const digit=/^(?:Digit|Numpad)([1-9])$/.exec(event.code)?.[1] || (/^[1-9]$/.test(key) ? key : null);
     if (digit) await useSlot(Number(digit),event.shiftKey);
