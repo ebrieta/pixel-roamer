@@ -180,14 +180,15 @@
 
     float cityIntensity(vec2 uv) {
       vec3 sampleColor = texture2D(nightMap,uv).rgb;
-      // Reject the blue terrain baked into Black Marble while retaining bright neutral cores.
-      return max(max(sampleColor.r-0.83*sampleColor.b-0.012,0.0),
-                 smoothstep(0.23,0.70,sampleColor.r)*sampleColor.r);
+      // Clean 4K Black Marble has pitch-black oceans/land and crisp warm-gold city filaments.
+      return max(max(sampleColor.r,sampleColor.g),sampleColor.b*0.7);
     }
 
     float cloudDensity(vec2 uv) {
       vec4 sampleColor = texture2D(clouds,uv);
-      return sampleColor.r*sampleColor.a;
+      float raw = sampleColor.r*sampleColor.a;
+      // Strip faint ocean floor in daily satellite JPEGs so only crisp real clouds appear.
+      return smoothstep(0.16,0.88,raw);
     }
 
     void main() {
@@ -235,13 +236,19 @@
         color+=day*dayFactor;
       }
       if (nightMask>0.0) {
-        float core=cityIntensity(uv);
-        vec2 d=vec2(1.1/2048.0,1.1/1024.0);
-        float bloom=cityIntensity(uv+vec2(d.x,0.0))+cityIntensity(uv-vec2(d.x,0.0))
-          +cityIntensity(uv+vec2(0.0,d.y))+cityIntensity(uv-vec2(0.0,d.y));
-        float intensity=1.0-exp(-8.5*core);
-        vec3 gold=mix(vec3(1.0,0.73,0.33),vec3(1.0,0.96,0.84),intensity*intensity);
-        color+=(gold*intensity+vec3(1.0,0.61,0.24)*0.21*bloom)*nightMask;
+        float raw=cityIntensity(uv);
+        // Preserve diamond-sharp coastal webs and pinpoint towns without blowing out midtones.
+        float pinpoint=pow(smoothstep(0.03,0.96,raw),1.16);
+        vec2 d=vec2(0.65/4096.0,0.65/2048.0);
+        float microHalo=0.25*(
+          cityIntensity(uv+vec2(d.x,0.0))+cityIntensity(uv-vec2(d.x,0.0))+
+          cityIntensity(uv+vec2(0.0,d.y))+cityIntensity(uv-vec2(0.0,d.y))
+        );
+        vec3 warmAmber=vec3(1.0,0.72,0.30);
+        vec3 hotCore=vec3(1.0,0.96,0.86);
+        vec3 gold=mix(warmAmber,hotCore,smoothstep(0.45,0.95,pinpoint));
+        float aura=pow(smoothstep(0.22,1.0,microHalo),2.1)*0.20;
+        color+=(gold*(pinpoint*1.32)+vec3(1.0,0.64,0.22)*aura)*nightMask;
       }
       float twilight=(light+0.10)*8.0;
       color+=vec3(0.017,0.044,0.10)*exp(-twilight*twilight);
@@ -266,9 +273,14 @@
         this.initialize();
         this.invalidate();
       });
-      Promise.all(['day.jpg','night.jpg','clouds.png','spec.jpg'].map(async name => {
+      Promise.all([
+        '/remote/textures/earth_day.jpg',
+        '/remote/textures/earth_night.jpg',
+        '/remote/textures/clouds-live.jpg',
+        '/remote/textures/earth_spec.jpg',
+      ].map(async src => {
         const image=new Image();
-        image.src='/remote/textures/earth_'+name;
+        image.src=src;
         await image.decode();
         return image;
       })).then(images => {
@@ -315,15 +327,20 @@
 
     uploadTextures() {
       const gl=this.gl;
+      const aniso=gl.getExtension('EXT_texture_filter_anisotropic') ||
+        gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+      const maxAniso=aniso ? Math.min(8,gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) : 0;
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
       this.images.forEach((image,unit) => {
         gl.activeTexture(gl.TEXTURE0+unit);
         gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
         gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
         gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
         gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        if (aniso && maxAniso>1) gl.texParameterf(gl.TEXTURE_2D,aniso.TEXTURE_MAX_ANISOTROPY_EXT,maxAniso);
         gl.uniform1i(this.samplers[unit],unit);
       });
     }

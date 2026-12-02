@@ -4,6 +4,7 @@ Binds to 127.0.0.1. Scheduled recordings use the configured data directory.
 import argparse
 import collections
 import copy
+import datetime
 import http.server
 import json
 import os
@@ -1170,12 +1171,87 @@ REMOTE_FILES.update({
     '/remote/remote.js': (catalog.ROOT/'tools/web/remote.js', 'text/javascript'),
     '/remote/textures/earth_day.jpg': (catalog.ROOT/'tools/web/textures/earth_day.jpg', 'image/jpeg'),
     '/remote/textures/earth_night.jpg': (catalog.ROOT/'tools/web/textures/earth_night.jpg', 'image/jpeg'),
-    '/remote/textures/earth_clouds.png': (catalog.ROOT/'tools/web/textures/earth_clouds.png', 'image/png'),
+    '/remote/textures/earth_clouds.jpg': (catalog.ROOT/'tools/web/textures/earth_clouds.jpg', 'image/jpeg'),
     '/remote/textures/earth_spec.jpg': (catalog.ROOT/'tools/web/textures/earth_spec.jpg', 'image/jpeg'),
     '/remote/legacy': (catalog.ROOT/'tools/remote/index.html', 'text/html'),
     '/remote/legacy.css': (catalog.ROOT/'tools/remote/remote.css', 'text/css'),
     '/remote/land.json': (catalog.ROOT/'assets/ne_110m_land.geojson', 'application/json'),
 })
+
+LIVE_CLOUDS_URL = 'https://clouds.matteason.co.uk/images/2048x1024/clouds.jpg'
+LIVE_CLOUDS_MAX_AGE = 86400  # Daily satellite cloud refresh (24 hours)
+
+
+class LiveCloudCache:
+    """Daily-refreshed satellite cloud texture with zero-failure bundled fallback."""
+    def __init__(self, cache_path, fallback_path):
+        self.cache_path = pathlib.Path(cache_path) if cache_path is not None else None
+        self.fallback_path = pathlib.Path(fallback_path)
+        self.lock = threading.Lock()
+        self.updated_at = None
+        if self.cache_path and self.cache_path.exists():
+            try:
+                mtime = self.cache_path.stat().st_mtime
+                self.updated_at = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).isoformat()
+            except OSError:
+                pass
+
+    def _is_stale(self):
+        if self.cache_path is None: return False
+        try:
+            st = self.cache_path.stat()
+            return st.st_size < 16384 or (time.time() - st.st_mtime) >= LIVE_CLOUDS_MAX_AGE
+        except OSError:
+            return True
+
+    def refresh(self):
+        if self.cache_path is None: return False
+        try:
+            req = urllib.request.Request(LIVE_CLOUDS_URL, headers={'User-Agent': 'PixelRoamer/0.26'})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read(4 * 1024 * 1024 + 1)
+            if len(data) < 16384 or len(data) > 4 * 1024 * 1024 or not data.startswith(b'\xff\xd8\xff'):
+                raise ValueError('unexpected cloud image payload')
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=self.cache_path.parent, delete=False) as f:
+                    tmp = pathlib.Path(f.name)
+                    f.write(data)
+                tmp.replace(self.cache_path)
+                tmp = None
+            finally:
+                if tmp is not None:
+                    try: tmp.unlink(missing_ok=True)
+                    except OSError: pass
+            with self.lock:
+                self.updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            print(f'[clouds] updated daily live satellite cloud map ({len(data)//1024} KiB)', flush=True)
+            return True
+        except Exception as exc:
+            print(f'[clouds] daily refresh skipped ({exc}); using cached/bundled map', file=sys.stderr, flush=True)
+            return False
+
+    def run_daily(self, stop):
+        if self._is_stale():
+            self.refresh()
+        while not stop.wait(LIVE_CLOUDS_MAX_AGE):
+            self.refresh()
+
+    def read(self):
+        if self.cache_path is not None:
+            try:
+                data = self.cache_path.read_bytes()
+                if len(data) >= 16384 and data.startswith(b'\xff\xd8\xff'):
+                    return data, 'live'
+            except OSError:
+                pass
+        return self.fallback_path.read_bytes(), 'bundled'
+
+    def status(self):
+        with self.lock:
+            live = self.cache_path is not None and self.cache_path.exists()
+            return {'cloudsSource': 'live' if live else 'bundled', 'cloudsUpdatedAt': self.updated_at}
 
 
 def _land_data():
@@ -1242,7 +1318,7 @@ def _banks_data(store):
 
 
 def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcode_kbps=0,
-                  refresh_hours=0,catalog_path=None,data_dir=None):
+                  refresh_hours=0,catalog_path=None,data_dir=None,live_clouds=False):
     catalog_path=pathlib.Path(catalog_path) if catalog_path is not None else None
     events=EventStream()
     state=NowPlayingState(events.publish,catalog_path.with_name('presets.json') if catalog_path else None)
@@ -1250,6 +1326,8 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
     preview_state=NowPlayingState(events.publish)
     media_path=re.compile(r'/api/recordings/([0-9a-f]{32})/(audio|download|clip)')
     audit_dir=pathlib.Path(data_dir)/'audit' if data_dir is not None else None
+    cloud_cache=LiveCloudCache(pathlib.Path(data_dir)/'live_clouds.jpg' if data_dir is not None else None,
+                               catalog.ROOT/'tools/web/textures/earth_clouds.jpg')
     refresh_lock=threading.Lock()
     relay_lock=threading.Lock()
     active_relays=set()
@@ -1471,6 +1549,15 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             match = media_path.fullmatch(path.path)
             if match:
                 self.send_recording(match,path.query,head=True)
+            elif path.path=='/remote/textures/clouds-live.jpg':
+                body,src=cloud_cache.read()
+                info=cloud_cache.status()
+                self.send_response(200);self.send_header('Content-Type','image/jpeg')
+                self.send_header('Cache-Control','public, max-age=3600')
+                self.send_header('X-Clouds-Source',src)
+                if info['cloudsUpdatedAt']:self.send_header('X-Clouds-Updated',info['cloudsUpdatedAt'])
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
             elif path.path in REMOTE_FILES:
                 self.send_remote(path.path)
             else:
@@ -1543,6 +1630,17 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             match = media_path.fullmatch(path.path)
             if match:
                 self.send_recording(match,path.query);return
+            if path.path=='/remote/textures/clouds-live.jpg':
+                body,src=cloud_cache.read()
+                info=cloud_cache.status()
+                self.send_response(200);self.send_header('Content-Type','image/jpeg')
+                self.send_header('Cache-Control','public, max-age=3600')
+                self.send_header('X-Clouds-Source',src)
+                if info['cloudsUpdatedAt']:self.send_header('X-Clouds-Updated',info['cloudsUpdatedAt'])
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                if self.command!='HEAD':self.wfile.write(body)
+                return
             if path.path in REMOTE_FILES:
                 self.send_remote(path.path);return
             if path.path in geo_sources:
@@ -1703,6 +1801,8 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
         raise
     if refresh_hours>0:
         threading.Thread(target=refresh_periodically,args=(server.refresh_stop,),daemon=True).start()
+    if live_clouds and data_dir is not None:
+        threading.Thread(target=cloud_cache.run_daily,args=(server.refresh_stop,),daemon=True).start()
     return server
 
 if __name__=='__main__':
@@ -1728,7 +1828,8 @@ if __name__=='__main__':
     source=next(p for p in (path,bundled,catalog.ROOT/'assets/catalog.json') if p.exists())
     data=json.loads(source.read_text(encoding='utf-8'))
     server=create_server((a.bind,a.port),Store(data),relay_buffer_kb=a.relay_buffer_kb,
-                         transcode_kbps=a.transcode_kbps,refresh_hours=a.refresh_hours,catalog_path=path,data_dir=a.data_dir)
+                         transcode_kbps=a.transcode_kbps,refresh_hours=a.refresh_hours,
+                         catalog_path=path,data_dir=a.data_dir,live_clouds=True)
     print(f'Pixel Roamer: http://{a.bind}:{a.port}/index.html  (relay: /relay?url=... buffer={a.relay_buffer_kb}KiB catalog={len(data["stations"])} stations)',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
