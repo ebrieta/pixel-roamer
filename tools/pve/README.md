@@ -17,7 +17,7 @@ docker compose --env-file tools/pve/.env -f tools/pve/compose.yaml up -d --build
 docker compose --env-file tools/pve/.env -f tools/pve/compose.yaml logs -f
 ```
 
-容器使用 host 网络，默认监听 `0.0.0.0:8767`。将该端口限制在可信局域网内，手机遥控接口无需登录。
+容器使用 host 网络，默认监听 `0.0.0.0:8767`。请将该端口限制在可信局域网内（切勿直接暴露到公网或不可信网段）：默认无登录，手机遥控、预约录音、录音下载与预设接口均可直接访问。如需跨网段或受限访问，可先通过 PVE 防火墙 / 反向代理限制来源，并可选设置环境变量 `ROAMER_API_TOKEN`（启用后遥控写操作、预设更新与录音列表/下载须携带 `Authorization: Bearer <token>` 或 `X-Roamer-Token: <token>`）。
 
 - `BIND`、`PORT` 设置监听地址和端口。
 - `RELAY_BUFFER_KB` 设置每条中继的内存缓冲，默认 `512` KiB。
@@ -88,7 +88,7 @@ http://<你的PVE容器IP>:8767
 
 ## 固件遥控接口
 
-固件通过 `GET /api/device/poll?since=<seq>` 获取最新指令。响应为 `{"seq":N,"cmd":{"cmd":"tune",...},"title":"..."}`，已读时 `cmd` 为 `null`，曲名仍会随响应返回。每次服务重启后序号从 0 开始，固件须接受序号回退并重新同步。快速连续提交时只发送最新指令。
+固件首次连接通过 `GET /api/device/poll?since=0&init=1` 同步当前队列尾序号（不重放重启前的历史指令），随后按 `GET /api/device/poll?since=<seq>` 严格按 FIFO 顺序逐条领取指令，队列未空时自动快速连续排空。响应为 `{"seq":N,"cmd":{"cmd":"tune",...},"title":"..."}`，已读时 `cmd` 为 `null`，曲名仍会随响应返回。每次服务重启后序号从 0 开始，固件接受序号回退并重新同步。
 
 `volume` 的 `value: -1` 和 `value: 1` 表示减或加一档。`mute` 和 `rec` 未带值时切换状态。`eq` 的值为 `FLAT`、`VOICE` 或 `WARM`，`sleep` 的值为 `0`、`15`、`30`、`45` 或 `60`（分钟）。设备通过 `POST /api/device/state` 发布实际状态。
 

@@ -64,6 +64,11 @@ small { color:var(--muted); }
 .switch { background:var(--panel); font-size:.76rem; border-radius:20px; white-space:nowrap; }
 .switch span { margin-right:3px; }
 .readout { position:absolute; left:50%; top:89px; transform:translateX(-50%); display:flex; gap:10px; align-items:center; color:var(--muted); white-space:nowrap; pointer-events:none; }
+.readout:has(#region-caption:not([hidden])) { text-shadow:0 1px 4px #000,0 0 9px #000; }
+#region-caption { position:absolute; top:calc(100% + 10px); left:50%; translate:-50% 0; display:flex; flex-direction:column; align-items:center; gap:3px; max-width:calc(100vw - 24px); pointer-events:none; }
+#region-caption[hidden] { display:none; }
+#region-caption .region-place { font:500 15px/1.2 system-ui,-apple-system,sans-serif; color:#f2f6fb; letter-spacing:.03em; }
+#region-caption .region-sub { font:400 11px/1.2 system-ui,-apple-system,sans-serif; color:#9eb2c4; letter-spacing:.04em; }
 .readout-separator { height:10px; width:1px; background:var(--line); }
 .map-strip { position:absolute; left:50%; bottom:22px; transform:translateX(-50%); display:flex; align-items:center; gap:12px; color:var(--muted); white-space:nowrap; }
 .legend, .map-controls { display:flex; align-items:center; gap:6px; }
@@ -185,6 +190,7 @@ dialog::backdrop { background:#0008; }
   .directory-content { max-height:36dvh; }
   .twin-body { max-height:46dvh; }
   .map-strip { left:auto; right:8px; top:88px; bottom:auto; transform:none; gap:5px; }
+  .workspace:has(#region-caption:not([hidden])) .map-strip { margin-top:14px; }
   .notice { bottom:auto; top:127px; }
 }
 @media (max-height:680px) and (min-width:801px) { .twin-body { max-height:calc(100dvh - 147px); } }

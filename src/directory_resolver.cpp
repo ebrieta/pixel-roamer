@@ -623,7 +623,7 @@ void serviceRemote() {
     static uint64_t lastSeq=0;
     static uint32_t lastPoll=0,lastPost=0,sentRevision=0,lastPresetPost=0,session=0,lastCommandAt=0;
     static uint32_t endpoint=0;
-    static bool pollFailed=false,catchUp=false,commandSeen=false,presetsDirty=false;
+    static bool pollFailed=false,catchUp=false,commandSeen=false,presetsDirty=false,synced=false,drainQueue=false;
     uint32_t revision=0,currentSession=0,currentEndpoint=0;
     bool pending=false,interacting=false;
     remoteScratch.base[0]=0;
@@ -646,7 +646,7 @@ void serviceRemote() {
     if(session!=currentSession){
         if(endpoint!=currentEndpoint){
             endpoint=currentEndpoint;
-            lastSeq=0;catchUp=false;commandSeen=false;
+            lastSeq=0;catchUp=false;commandSeen=false;synced=false;drainQueue=false;
         }
         session=currentSession;
         lastPoll=now-3500;lastPost=now-3500;lastPresetPost=now-1500;
@@ -663,12 +663,18 @@ void serviceRemote() {
     size_t len=strlen(remoteScratch.base);
     while(len&&remoteScratch.base[len-1]=='/')--len;
     const bool active=interacting||(commandSeen&&now-lastCommandAt<15000);
-    const uint32_t pollInterval=streaming?(pollFailed?10000u:active?3000u:8000u)
-                                         :(pollFailed?8000u:active?2500u:4500u);
+    const uint32_t pollInterval=drainQueue?250u:
+        (streaming?(pollFailed?10000u:active?3000u:8000u)
+                  :(pollFailed?8000u:active?2500u:4500u));
     if(!pending&&!remoteExploreQueued.load()&&now-lastPoll>=pollInterval){
         lastPoll=now;
-        snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=%" PRIu64,
-                 int(len),remoteScratch.base,catchUp?uint64_t{0}:lastSeq);
+        if(!synced){
+            snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=0&init=1",
+                     int(len),remoteScratch.base);
+        } else {
+            snprintf(remoteScratch.url,sizeof(remoteScratch.url),"%.*s/api/device/poll?since=%" PRIu64,
+                     int(len),remoteScratch.base,catchUp?uint64_t{0}:lastSeq);
+        }
         remoteScratch.doc.clear();
         pollFailed=!remoteHttp(remoteScratch.url,remoteScratch.ioBuf,sizeof(remoteScratch.ioBuf))||
             deserializeJson(remoteScratch.doc,remoteScratch.ioBuf,DeserializationOption::NestingLimit(5))||
@@ -677,17 +683,28 @@ void serviceRemote() {
             const uint64_t seq=remoteScratch.doc["seq"].as<uint64_t>();
             xSemaphoreTake(asyncMutex,portMAX_DELAY);
             if(remoteEnabled&&remoteSession==session){
-                const bool restarted=seq<lastSeq&&!catchUp;
-                if(restarted){sentRevision=0;presetsDirty=true;remotePresetsResync.store(true,std::memory_order_release);}
-                if(seq!=lastSeq||catchUp)decodeRemote(remoteScratch.doc["cmd"],remotePending);
-                else remotePending.action=catalog::RemoteAction::None;
-                const bool haveCommand=remotePending.action!=catalog::RemoteAction::None;
-                catchUp=restarted&&seq!=0&&!haveCommand;
-                lastSeq=seq;
-                if(haveCommand){lastCommandAt=now;commandSeen=true;}
+                if(!synced){
+                    synced=true;
+                    catchUp=false;
+                    drainQueue=false;
+                    lastSeq=seq;
+                    remotePending.action=catalog::RemoteAction::None;
+                } else {
+                    const bool restarted=seq<lastSeq&&!catchUp;
+                    if(restarted){sentRevision=0;presetsDirty=true;remotePresetsResync.store(true,std::memory_order_release);}
+                    if(seq!=lastSeq||catchUp)decodeRemote(remoteScratch.doc["cmd"],remotePending);
+                    else remotePending.action=catalog::RemoteAction::None;
+                    const bool haveCommand=remotePending.action!=catalog::RemoteAction::None;
+                    catchUp=restarted&&seq!=0&&!haveCommand;
+                    drainQueue=haveCommand;
+                    lastSeq=seq;
+                    if(haveCommand){lastCommandAt=now;commandSeen=true;}
+                }
                 strlcpy(remoteTitle,remoteScratch.doc["title"]|"",sizeof(remoteTitle));
             }
             xSemaphoreGive(asyncMutex);
+        } else {
+            drainQueue=false;
         }
         return;
     }

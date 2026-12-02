@@ -173,10 +173,61 @@ def test_scheduler_restart(directory):
         recorder.close()
 
 
+def test_unrecovered_drop_marks_partial(directory):
+    """If an upstream drops inside the recording window and fails to reconnect before
+    the deadline, the captured clip must be reported as partial rather than complete."""
+    source = (ROOT/'assets/test-tone.mp3').read_bytes()
+    offset, _ = catalog.mp3_sync(source)
+    short_chunk = source[offset:offset+4096]
+    attempts = [0]
+
+    import threading
+    class DropHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.end_headers()
+                self.wfile.write(short_chunk)
+                self.wfile.flush()
+            else:
+                self.send_response(503)
+                self.end_headers()
+        def log_message(self, *args): pass
+
+    upstream = ThreadingHTTPServer(('127.0.0.1', 0), DropHandler)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    recorder = Recorder(directory, allow_private=True)
+    try:
+        job = recorder.add(dict(
+            name='Drop Test',
+            url=f'http://127.0.0.1:{upstream.server_port}/drop.mp3',
+            start=time.time() - 0.1,
+            duration=1,
+        ))
+        recorder.tick()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap = recorder.snapshot()
+            if snap['recordings'] and snap['recordings'][0]['status'] != 'recording':
+                break
+            time.sleep(0.05)
+        rec = recorder.snapshot()['recordings'][0]
+        assert rec['status'] == 'partial', f"expected partial after unrecovered drop, got {rec}"
+        assert rec['error'] and rec['bytes'] > 0
+        assert recorder.get(rec['id'])[1].is_file()
+    finally:
+        recorder.close()
+        upstream.shutdown(); upstream.server_close()
+
+
 if __name__ == '__main__':
     test_recurrence()
     with tempfile.TemporaryDirectory() as directory:
         test_capture(Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         test_scheduler_restart(Path(directory))
-    print('PASS weekly DST, restart recovery, ICY MP3 and ADTS recording, waveform, HTTP range and clips')
+    with tempfile.TemporaryDirectory() as directory:
+        test_unrecovered_drop_marks_partial(Path(directory))
+    print('PASS weekly DST, restart recovery, partial drop guard, ICY MP3 and ADTS recording, waveform, HTTP range and clips')

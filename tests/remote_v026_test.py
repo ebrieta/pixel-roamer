@@ -23,6 +23,10 @@ def main():
         globe = json_request(base, '/api/remote/globe')
         assert globe['total'] == 3
         assert {row[0] for row in globe['points']} == {'jazz', 'rock'}
+        assert all(len(row) == 4 and 0 <= row[3] <= 5 for row in globe['points'])
+        vp = json_request(base, '/api/remote/viewport?lon=139.69&lat=35.69&radius=8&limit=20')
+        assert vp['total'] == 1 and vp['stations'][0]['id'] == 'jazz' and vp['stations'][0]['b'] == 2
+        json_request(base, '/api/remote/viewport?lon=999&lat=0', status=400)
         for query, expected in (
             ('q=blue+japan&city=toKyo&genre=jazz', ['jazz']),
             ('city=london', ['rock']),

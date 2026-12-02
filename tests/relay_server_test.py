@@ -298,13 +298,20 @@ def test_metadata_and_remote():
                     poll=json_request(base,'/api/device/poll?since=1')
                     assert poll['cmd']==cmd and second.startswith(poll['title'])
                     assert json_request(base,'/api/device/poll?since=2')['title']==second
-                    for seq,data in enumerate((
+                    queued=(
                         {'cmd':'volume','value':-1},{'cmd':'volume','value':1},
                         {'cmd':'eq','value':'FLAT'},{'cmd':'mute'},{'cmd':'sleep','value':0},
                         {'cmd':'rec'},{'cmd':'random'},{'cmd':'stop'}
-                    ),3):
+                    )
+                    for seq,data in enumerate(queued,3):
                         assert json_request(base,'/api/remote/cmd',data)['seq']==seq
-                    assert json_request(base,'/api/device/poll?since=2')['cmd']=={'cmd':'stop'}
+                    # Commands must drain strictly in FIFO order, and init=1 must sync without replay.
+                    assert json_request(base,'/api/device/poll?since=0&init=1')['cmd'] is None
+                    assert json_request(base,'/api/device/poll?since=0&init=1')['seq']==10
+                    for expected_seq,expected_cmd in enumerate(queued,3):
+                        got=json_request(base,f'/api/device/poll?since={expected_seq-1}')
+                        assert got['seq']==expected_seq and got['cmd']==expected_cmd,got
+                    assert json_request(base,'/api/device/poll?since=10')['cmd'] is None
                     assert json_request(base,'/api/history/clear',{})=={'ok':True}
                     assert json_request(base,'/api/history')['items']==[]
                     json_request(base,'/api/device/state',{'playing':False})

@@ -283,6 +283,7 @@ class Recorder:
         codec = None
         target = temp = None
         error = ''
+        last_drop = ''
         # Reopen on upstream drops within the original wall-clock window. A new
         # validated response starts on a frame boundary.
         while not self.stop.is_set() and time.monotonic() < deadline:
@@ -324,14 +325,16 @@ class Recorder:
                             size += len(block)
                             seconds += length
                     if not error:
+                        # Cleanly reached the scheduled deadline (recovered from any earlier drop).
+                        last_drop = ''
                         break
                     if error == 'Recording reached the file size limit':
                         break
             except (OSError, ValueError, catalog.SourceError) as exc:
-                error = str(exc)[:180]
+                last_drop = str(exc)[:180]
                 self.stop.wait(min(.35, max(0, deadline - time.monotonic())))
-                if time.monotonic() < deadline:
-                    error = ''
+        if not error and last_drop:
+            error = last_drop
         status = 'complete'
         if self.stop.is_set():
             status, error = 'interrupted', 'Relay stopped before the recording finished'

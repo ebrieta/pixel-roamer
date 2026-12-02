@@ -279,6 +279,10 @@ def hls_audio(url,stop):
             elif not line.startswith('#'):segments.append((_hls_url(url,line),init))
         if next_sequence is None and not end:
             next_sequence=sequence+max(0,len(segments)-3)
+        elif segments and next_sequence is not None and sequence+len(segments)<next_sequence:
+            # Upstream live stream restarted and rolled back its media sequence (e.g. 300 -> 0).
+            next_sequence=sequence+max(0,len(segments)-3)
+            last_init=None
         for n,(segment,init) in enumerate(segments,sequence):
             if stop.is_set():return
             if next_sequence is not None and n<next_sequence:continue

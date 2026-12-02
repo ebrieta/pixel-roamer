@@ -5,6 +5,7 @@ import argparse
 import collections
 import copy
 import datetime
+import hmac
 import http.server
 import json
 import os
@@ -79,9 +80,23 @@ CITY_HINTS=(
     ('hong kong',114.17,22.32,None),('rthk',114.17,22.32,None),('香港',114.17,22.32,None),
     ('taipei',121.56,25.03,None),('台北',121.56,25.03,None),('臺北',121.56,25.03,None),('taichung',120.67,24.15,'TW'),('kaohsiung',120.30,22.63,'TW'),
     ('tokyo',139.69,35.69,None),('東京',139.69,35.69,None),('shibuya',139.70,35.66,None),('j-wave',139.73,35.66,None),
+    ('setagaya',139.65,35.65,'JP'),('shinjuku',139.70,35.69,'JP'),('ginza',139.77,35.67,'JP'),('akihabara',139.77,35.70,'JP'),
+    ('roppongi',139.73,35.66,'JP'),('ikebukuro',139.71,35.73,'JP'),('musashino',139.56,35.71,'JP'),('fuchu',139.48,35.67,'JP'),
+    ('yokohama',139.64,35.44,'JP'),('横浜',139.64,35.44,'JP'),('kawasaki',139.70,35.53,'JP'),
+    ('kamakura',139.55,35.32,'JP'),('鎌倉',139.55,35.32,'JP'),('shonan',139.47,35.33,'JP'),('湘南',139.47,35.33,'JP'),
+    ('chiba',140.12,35.61,'JP'),('千葉',140.12,35.61,'JP'),('saitama',139.65,35.86,'JP'),('埼玉',139.65,35.86,'JP'),
     ('osaka',135.50,34.69,None),('大阪',135.50,34.69,None),('kyoto',135.77,35.01,None),('京都',135.77,35.01,None),
-    ('nagoya',136.91,35.18,'JP'),('fukuoka',130.40,33.59,'JP'),('sapporo',141.35,43.06,'JP'),('okinawa',127.68,26.21,'JP'),
-    ('seoul',126.98,37.57,None),('busan',129.08,35.18,'KR'),('singapore',103.85,1.35,None),
+    ('kobe',135.20,34.69,'JP'),('神戸',135.20,34.69,'JP'),('nagoya',136.91,35.18,'JP'),('名古屋',136.91,35.18,'JP'),
+    ('fukuoka',130.40,33.59,'JP'),('福岡',130.40,33.59,'JP'),('sapporo',141.35,43.06,'JP'),('札幌',141.35,43.06,'JP'),
+    ('hokkaido',141.35,43.06,'JP'),('北海道',141.35,43.06,'JP'),('sendai',140.87,38.27,'JP'),('仙台',140.87,38.27,'JP'),
+    ('hiroshima',132.46,34.39,'JP'),('広島',132.46,34.39,'JP'),('okinawa',127.68,26.21,'JP'),('naha',127.68,26.21,'JP'),
+    ('shizuoka',138.38,34.98,'JP'),('niigata',139.04,37.92,'JP'),('kanazawa',136.66,36.56,'JP'),('kumamoto',130.71,32.80,'JP'),
+    ('kagoshima',130.56,31.60,'JP'),('okayama',133.92,34.66,'JP'),('takamatsu',134.04,34.34,'JP'),('matsumoto',137.97,36.24,'JP'),
+    ('seoul',126.98,37.57,None),('incheon',126.71,37.46,'KR'),('busan',129.08,35.18,'KR'),('daegu',128.60,35.87,'KR'),
+    ('singapore',103.85,1.35,None),('macau',113.54,22.20,None),('澳门',113.54,22.20,None),
+    ('dalian',121.61,38.91,'CN'),('大连',121.61,38.91,'CN'),('ningbo',121.55,29.87,'CN'),('宁波',121.55,29.87,'CN'),
+    ('zhengzhou',113.62,34.75,'CN'),('郑州',113.62,34.75,'CN'),('jinan',117.00,36.65,'CN'),('济南',117.00,36.65,'CN'),
+    ('hefei',117.23,31.82,'CN'),('合肥',117.23,31.82,'CN'),('fuzhou',119.30,26.08,'CN'),('福州',119.30,26.08,'CN'),
     ('bangkok',100.50,13.76,None),('jakarta',106.85,-6.21,None),('manila',120.98,14.60,None),('kuala lumpur',101.69,3.14,None),
     ('london',-0.13,51.51,'GB'),('bbc',-0.13,51.51,'GB'),('manchester',-2.24,53.48,'GB'),('edinburgh',-3.19,55.95,'GB'),('glasgow',-4.25,55.86,'GB'),
     ('dublin',-6.26,53.35,'IE'),('paris',2.35,48.86,'FR'),('lyon',4.84,45.76,'FR'),('marseille',5.37,43.30,'FR'),
@@ -99,6 +114,70 @@ CITY_HINTS=(
     ('sydney',151.21,-33.87,'AU'),('melbourne',144.96,-37.81,'AU'),('brisbane',153.03,-27.47,'AU'),('perth',115.86,-31.95,'AU'),
     ('auckland',174.76,-36.85,'NZ'),('johannesburg',28.05,-26.20,'ZA'),('cape town',18.42,-33.92,'ZA'),('cairo',31.24,30.04,'EG'),('dubai',55.27,25.20,'AE'),
 )
+
+# Real weighted major city anchors per country (lon, lat, weight) so stations without raw
+# GPS coordinates land accurately on real urban light clusters instead of oceans or mountains.
+COUNTRY_CITIES={
+    'JP':((139.69,35.69,42),(135.50,34.69,18),(136.91,35.18,10),(130.40,33.59,8),(141.35,43.06,7),(139.64,35.44,6),(135.77,35.01,5),(140.87,38.27,4)),
+    'CN':((116.40,39.90,22),(121.47,31.23,20),(113.26,23.13,12),(114.06,22.54,10),(104.07,30.67,8),(120.15,30.27,7),(114.31,30.59,6),(118.80,32.06,5),(106.55,29.56,5),(108.94,34.34,5)),
+    'TW':((121.56,25.03,55),(120.67,24.15,25),(120.30,22.63,20)),
+    'KR':((126.98,37.57,58),(129.08,35.18,18),(126.71,37.46,12),(128.60,35.87,12)),
+    'US':((-74.01,40.71,18),(-118.24,34.05,15),(-87.63,41.88,11),(-122.42,37.77,9),(-96.80,32.78,8),(-80.19,25.76,8),(-122.33,47.61,7),(-71.06,42.36,7),(-84.39,33.75,6),(-97.74,30.27,6),(-104.99,39.74,5)),
+    'CA':((-79.38,43.65,36),(-73.57,45.50,24),(-123.12,49.28,20),(-114.07,51.05,10),(-75.70,45.42,10)),
+    'GB':((-0.13,51.51,42),(-2.24,53.48,16),(-1.90,52.48,14),(-3.19,55.95,10),(-4.25,55.86,10),(-2.59,51.45,8)),
+    'FR':((2.35,48.86,44),(4.84,45.76,16),(5.37,43.30,14),(1.44,43.60,10),(7.26,43.71,8),(-0.58,44.84,8)),
+    'DE':((13.40,52.52,24),(11.58,48.14,18),(9.99,53.55,16),(6.96,50.94,16),(8.68,50.11,14),(9.18,48.78,12)),
+    'IT':((12.50,41.90,30),(9.19,45.46,28),(14.27,40.85,14),(7.69,45.07,10),(11.26,43.77,9),(11.34,44.49,9)),
+    'ES':((-3.70,40.42,34),(2.17,41.39,30),(-0.38,39.47,14),(-5.98,37.39,12),(-2.93,43.26,10)),
+    'PT':((-9.14,38.72,62),(-8.61,41.15,38)),
+    'NL':((4.90,52.37,48),(4.48,51.92,28),(5.12,52.09,24)),
+    'BE':((4.35,50.85,55),(4.40,51.22,25),(3.72,51.05,20)),
+    'CH':((8.54,47.37,45),(6.14,46.20,30),(7.45,46.95,25)),
+    'AT':((16.37,48.21,62),(15.44,47.07,20),(13.05,47.80,18)),
+    'SE':((18.07,59.33,55),(11.97,57.71,28),(13.00,55.61,17)),
+    'NO':((10.75,59.91,58),(5.32,60.39,24),(10.39,63.43,18)),
+    'DK':((12.57,55.68,65),(10.20,56.16,35)),
+    'FI':((24.94,60.17,62),(23.76,61.50,22),(22.27,60.45,16)),
+    'PL':((21.01,52.23,36),(19.94,50.06,22),(17.04,51.11,16),(16.93,52.41,14),(18.65,54.35,12)),
+    'GR':((23.73,37.98,68),(22.94,40.64,32)),
+    'TR':((28.98,41.01,52),(32.86,39.93,26),(27.14,38.42,22)),
+    'RU':((37.62,55.76,48),(30.34,59.93,26),(82.93,55.01,10),(60.61,56.84,8),(49.12,55.79,8)),
+    'UA':((30.52,50.45,48),(24.03,49.84,22),(30.72,46.48,16),(36.23,49.99,14)),
+    'RO':((26.10,44.43,55),(23.62,46.77,25),(21.23,45.75,20)),
+    'AU':((151.21,-33.87,36),(144.96,-37.81,32),(153.03,-27.47,16),(115.86,-31.95,10),(138.60,-34.93,6)),
+    'NZ':((174.76,-36.85,55),(174.78,-41.29,28),(172.64,-43.53,17)),
+    'BR':((-46.63,-23.55,38),(-43.17,-22.91,26),(-47.88,-15.79,14),(-43.94,-19.92,12),(-51.22,-30.03,10)),
+    'MX':((-99.13,19.43,46),(-103.35,20.66,24),(-100.31,25.69,20),(-117.04,32.51,10)),
+    'AR':((-58.38,-34.60,64),(-64.19,-31.42,20),(-60.65,-32.95,16)),
+    'CO':((-74.07,4.71,48),(-75.56,6.25,28),(-76.53,3.45,24)),
+    'CL':((-70.67,-33.45,72),(-71.62,-33.05,16),(-73.05,-36.83,12)),
+    'IN':((72.88,19.08,26),(77.21,28.61,26),(77.59,12.97,18),(80.27,13.08,15),(88.36,22.57,15)),
+    'ID':((106.85,-6.21,54),(112.75,-7.25,24),(107.62,-6.91,12),(115.22,-8.65,10)),
+    'TH':((100.50,13.76,75),(98.99,18.79,25)),
+    'VN':((106.70,10.78,52),(105.85,21.03,36),(108.20,16.05,12)),
+    'PH':((120.98,14.60,72),(123.89,10.32,28)),
+    'MY':((101.69,3.14,72),(100.33,5.41,28)),
+    'ZA':((28.05,-26.20,50),(18.42,-33.92,32),(31.02,-29.86,18)),
+    'EG':((31.24,30.04,72),(29.92,31.20,28)),
+    'SA':((46.68,24.71,52),(39.19,21.49,32),(50.10,26.43,16)),
+    'AE':((55.27,25.20,68),(54.37,24.45,32)),
+    'IE':((-6.26,53.35,72),(-8.47,51.90,28)),
+    'CZ':((14.44,50.08,72),(16.61,49.20,28)),
+    'HU':((19.04,47.50,82),(21.63,47.53,18)),
+}
+
+
+def _pick_country_city(cc, uid):
+    cities=COUNTRY_CITIES.get(cc)
+    if not cities:return None
+    total=sum(w for _,_,w in cities)
+    u=(_hash_unit(uid,313)+1.0)*0.5*total
+    acc=0.0
+    for clo,cla,w in cities:
+        acc+=w
+        if u<=acc:
+            return clo,cla
+    return cities[0][0],cities[0][1]
 
 def _hash_unit(text,salt):
     h=2166136261^salt
@@ -173,6 +252,21 @@ def _load_curated_presets():
 
 CURATED_STATIONS,CURATED_IDS=_load_curated_presets()
 
+def _genre_bucket(genre):
+    g=(genre or '').casefold()
+    if any(k in g for k in ('electro','dance','house','techno','trance','edm','ambient','chill','lofi','lo-fi','synth','club','dubstep','dnb','drum')):
+        return 1
+    if any(k in g for k in ('jazz','blues','soul','funk','r&b','rnb','lounge','swing','bossa')):
+        return 2
+    if any(k in g for k in ('rock','metal','punk','indie','alt','grunge','guitar')):
+        return 3
+    if any(k in g for k in ('classic','opera','symphon','piano','acoustic','folk','world','baroque','orchestr')):
+        return 4
+    if any(k in g for k in ('news','talk','sport','public','info','business','culture','podcast')):
+        return 5
+    return 0
+
+
 class Store:
     def __init__(self,data):
         self.lock=threading.Lock();self.data=data;self.health={};self.failed={};self.checks={};self.pending=set();self.probes=concurrent.futures.ThreadPoolExecutor(max_workers=2)
@@ -213,7 +307,7 @@ class Store:
                 if position:
                     lo, la, exact = position
                     item.update(lon=round(lo, 3), lat=round(la, 3), approximate=not exact)
-                    points.append([uid, item['lon'], item['lat']])
+                    points.append([uid, item['lon'], item['lat'], _genre_bucket(item['genre'])])
                 item['timezone'] = station_timezone(station)
                 text = {key: str(item[key]).casefold() for key in ('name', 'city', 'genre', 'country', 'cc')}
                 text['all'] = ' '.join((*text.values(),*city_hints))
@@ -233,6 +327,47 @@ class Store:
                    and all(term in text['all'] or alias in text['all'] for term,alias in terms)]
         return {'total': len(matches), 'stations': matches[offset:offset+24]}
 
+    def web_viewport(self, longitude, latitude, radius_deg=12.0, limit=320):
+        a=math.radians(latitude);sa,ca=math.sin(a),math.cos(a);lo0=math.radians(longitude)
+        rad=max(0.4,min(55.0,float(radius_deg)))
+        front=math.cos(math.radians(rad))
+        lim=max(1,min(400,int(limit)))
+        now=time.monotonic()
+        with self.lock:
+            geo_index=list(self._geo_index)
+            failed=dict(self.failed)
+        entries,_=self._web_index()
+        visible=[]
+        for s,lo,la,sl,cl,lr,exact,qrank in geo_index:
+            dot=sl*sa+cl*ca*math.cos(lr-lo0)
+            if dot<front:continue
+            urls=s.get('urls',[])
+            bad=1 if (urls and all(failed.get(u,0)>now for u in urls[:2])) else 0
+            visible.append((bad,-dot,qrank,s['id'],s,lo,la))
+        total=len(visible)
+        visible.sort(key=lambda item:(item[0],item[1],item[2],item[3]))
+        out=[]
+        for _,_,_,uid,s,lo,la in visible[:lim]:
+            entry=entries.get(uid)
+            info=entry[0] if entry else None
+            label=info['name'] if info else s.get('name','')
+            genre=s.get('genre') or ''
+            out.append({
+                'id':uid,
+                'n':_readable_label(s)[0],
+                'name':label,
+                'city':info['city'] if info else '',
+                'country':s.get('country',''),
+                'cc':(s.get('countryCode') or '??')[:2].upper(),
+                'g':(genre or 'RADIO')[:18].upper(),
+                'b':_genre_bucket(genre),
+                'lo':round(lo,3),
+                'la':round(la,3),
+                'br':int(s.get('bitrate',128)),
+                'u':s.get('urls',[])[:2],
+            })
+        return {'total':total,'stations':out}
+
     @staticmethod
     def _build_geo_index(data):
         stations=list(data.get('stations',[]))
@@ -251,18 +386,25 @@ class Store:
                 lo,la,exact=float(s['longitude']),float(s['latitude']),True
             else:
                 lo=la=None;exact=False
-                hay=(s.get('name','')+' '+s.get('genre','')).casefold()
+                hay=(s.get('name','')+' '+s.get('genre','')+' '+s.get('homepage','')).casefold()
                 for kw,clo,cla,req_cc in CITY_HINTS:
                     if (req_cc is None or req_cc==cc) and kw in hay:
-                        lo=clo+_hash_unit(uid,17)*0.12
-                        la=cla+_hash_unit(uid,53)*0.10
+                        lo=clo+_hash_unit(uid,17)*0.045
+                        la=cla+_hash_unit(uid,53)*0.035
                         break
                 if lo is None:
-                    base=COUNTRY_COORDS.get(cc)
-                    if not base:continue
-                    clo,cla,spread=base
-                    lo=clo+_hash_unit(uid,101)*spread
-                    la=cla+_hash_unit(uid,211)*spread*0.65
+                    city_xy=_pick_country_city(cc,uid)
+                    if city_xy is not None:
+                        clo,cla=city_xy
+                        lo=clo+_hash_unit(uid,101)*0.055
+                        la=cla+_hash_unit(uid,211)*0.045
+                    else:
+                        base=COUNTRY_COORDS.get(cc)
+                        if not base:continue
+                        clo,cla,spread=base
+                        tight=min(spread,0.35)
+                        lo=clo+_hash_unit(uid,101)*tight
+                        la=cla+_hash_unit(uid,211)*tight*0.75
                 lo=((lo+180.0)%360.0)-180.0
                 la=max(-78.0,min(78.0,la))
             la_r=math.radians(la);lo_r=math.radians(lo)
@@ -417,12 +559,18 @@ class Store:
             cells.setdefault(key,[]).append((qrank,dist2,s['id'],s,lo,la))
         for bucket in cells.values():
             bucket.sort(key=lambda item:(item[0],item[1],item[2]))
-        # Start near the view center, then choose cells farthest from those already shown.
-        # Keep one deterministic order for all pages, including subsequent passes through dense cells.
+        # Balance real city-hub density with spatial spread so major radio metropolises
+        # (Tokyo, Osaka, London, Paris, Beijing, Shanghai) surface first instead of isolated
+        # 1-station outliers glued to the outer rim of the visibility cone.
         pending={key:math.inf for key in cells}
         hub_keys=[]
         if pending:
-            key=min(pending,key=lambda k:(cells[k][0][1],k))
+            center_scale=(radius*0.42)**2
+            key=max(pending,key=lambda k:(
+                (1.0+0.55*math.log1p(len(cells[k])))/(1.0+cells[k][0][1]/max(center_scale,1.0)),
+                len(cells[k]),
+                k,
+            ))
             while pending:
                 hub_keys.append(key)
                 del pending[key]
@@ -430,7 +578,11 @@ class Store:
                     distance=(other[0]-key[0])**2+(other[1]-key[1])**2
                     pending[other]=min(pending[other],distance)
                 if pending:
-                    key=max(pending,key=lambda k:(pending[k],len(cells[k]),k))
+                    key=max(pending,key=lambda k:(
+                        min(math.sqrt(pending[k]),4.5)*(1.0+1.1*math.log1p(len(cells[k])))/(1.0+0.35*cells[k][0][1]/max(center_scale*2.5,1.0)),
+                        len(cells[k]),
+                        k,
+                    ))
         ordered=[]
         for level in range(max(map(len,cells.values()),default=0)):
             for key in hub_keys:
@@ -891,10 +1043,20 @@ class NowPlayingState:
         else:self.publish('state')
         return seq
 
-    def poll(self,since):
+    def poll(self,since,*,init=False):
         with self.lock:
-            packet=dict(seq=self.seq,cmd=self.commands[-1][1] if since<self.seq else None,
-                        title='' if self.device.get('playing') is False else self.current['title'])
+            title='' if self.device.get('playing') is False else self.current['title']
+            if init:
+                packet=dict(seq=self.seq,cmd=None,title=title)
+            elif since<self.seq:
+                # Deliver queued commands strictly in FIFO order so rapid clicks never drop actions.
+                nxt=next(((s,c) for s,c in self.commands if s>since),None)
+                if nxt is not None:
+                    packet=dict(seq=nxt[0],cmd=nxt[1],title=title)
+                else:
+                    packet=dict(seq=self.seq,cmd=None,title=title)
+            else:
+                packet=dict(seq=self.seq,cmd=None,title=title)
         budget=POLL_LIMIT-len(_json_bytes(dict(packet,title='')))
         title=packet['title']
         while title and len(_json_bytes(title))-2>budget:title=title[:-1]
@@ -1204,14 +1366,20 @@ class LiveCloudCache:
         except OSError:
             return True
 
+    @staticmethod
+    def _valid_jpeg(data):
+        return (16384 <= len(data) <= 4 * 1024 * 1024
+                and data.startswith(b'\xff\xd8\xff')
+                and b'\xff\xd9' in data[-64:])
+
     def refresh(self):
         if self.cache_path is None: return False
         try:
             req = urllib.request.Request(LIVE_CLOUDS_URL, headers={'User-Agent': 'PixelRoamer/0.26'})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 data = resp.read(4 * 1024 * 1024 + 1)
-            if len(data) < 16384 or len(data) > 4 * 1024 * 1024 or not data.startswith(b'\xff\xd8\xff'):
-                raise ValueError('unexpected cloud image payload')
+            if not self._valid_jpeg(data):
+                raise ValueError('unexpected or truncated cloud JPEG payload')
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = None
             try:
@@ -1242,7 +1410,7 @@ class LiveCloudCache:
         if self.cache_path is not None:
             try:
                 data = self.cache_path.read_bytes()
-                if len(data) >= 16384 and data.startswith(b'\xff\xd8\xff'):
+                if self._valid_jpeg(data):
                     return data, 'live'
             except OSError:
                 pass
@@ -1544,10 +1712,21 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                         remaining -= len(block)
                 except (BrokenPipeError,ConnectionResetError):
                     pass
+        def require_api_token(self):
+            expected=os.environ.get('ROAMER_API_TOKEN','').strip()
+            if not expected:return True
+            token=(self.headers.get('X-Roamer-Token') or '').strip()
+            if not token:
+                auth=(self.headers.get('Authorization') or '').strip()
+                if auth.lower().startswith('bearer '):token=auth[7:].strip()
+            if token and hmac.compare_digest(token,expected):return True
+            self.json({'error':'API token required'},401)
+            return False
         def do_HEAD(self):
             path = urllib.parse.urlsplit(self.path)
             match = media_path.fullmatch(path.path)
             if match:
+                if not self.require_api_token():return
                 self.send_recording(match,path.query,head=True)
             elif path.path=='/remote/textures/clouds-live.jpg':
                 body,src=cloud_cache.read()
@@ -1572,6 +1751,8 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
             if origin and (origin not in ('http://'+self.headers.get('Host',''),
                                          'https://'+self.headers.get('Host',''))):
                 self.json({'error':'Cross-origin request rejected'},403);return
+            if path!='/api/device/state' and not self.require_api_token():
+                return
             try:
                 if path=='/api/history/clear':
                     for source in (state,browser_state,preview_state):source.clear()
@@ -1625,10 +1806,12 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                     self.json({'error':'No catalog audit report available'},404)
                 return
             if path.path=='/api/recordings':
+                if not self.require_api_token():return
                 recorder = self.server.recorder
                 self.json(recorder.snapshot() if recorder else {'enabled':False,'jobs':[],'recordings':[]});return
             match = media_path.fullmatch(path.path)
             if match:
+                if not self.require_api_token():return
                 self.send_recording(match,path.query);return
             if path.path=='/remote/textures/clouds-live.jpg':
                 body,src=cloud_cache.read()
@@ -1656,6 +1839,15 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 self.json(relay_health());return
             if path.path=='/api/remote/globe':
                 self.json(store._web_index()[1]);return
+            if path.path=='/api/remote/viewport':
+                q=urllib.parse.parse_qs(path.query)
+                try:
+                    lon=float(q.get('lon',['0'])[0]);lat=float(q.get('lat',['0'])[0])
+                    rad=float(q.get('radius',['12'])[0]);lim=int(q.get('limit',['320'])[0])
+                    if not (-180<=lon<=180 and -90<=lat<=90 and 0.1<=rad<=90):raise ValueError
+                    self.json(store.web_viewport(lon,lat,rad,lim))
+                except ValueError:self.json({'error':'Invalid viewport coordinates'},400)
+                return
             if path.path=='/api/remote/search':
                 q = urllib.parse.parse_qs(path.query)
                 try:
@@ -1674,9 +1866,11 @@ def create_server(address,store,allow_private=False,relay_buffer_kb=512,transcod
                 self.json(history());return
             if path.path=='/api/device/poll':
                 try:
-                    since=urllib.parse.parse_qs(path.query,keep_blank_values=True).get('since',['0'])
+                    qs=urllib.parse.parse_qs(path.query,keep_blank_values=True)
+                    since=qs.get('since',['0'])
                     if len(since)!=1 or not re.fullmatch('[0-9]{1,20}',since[0]):raise ValueError()
-                    self.json(state.poll(int(since[0])))
+                    init_flag=qs.get('init')==['1']
+                    self.json(state.poll(int(since[0]),init=init_flag))
                 except ValueError:self.json({'error':'Invalid command sequence'},400)
                 return
             if path.path=='/api/device/search':

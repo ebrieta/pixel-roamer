@@ -12,7 +12,7 @@
   <main class="workspace" data-style="orbital">
     <canvas id="globe-background" class="globe-surface" aria-hidden="true"></canvas>
     <canvas id="globe-earth" class="globe-surface" aria-hidden="true"></canvas>
-    <canvas id="globe" tabindex="0" aria-label="Interactive radio globe. Use arrow keys to orbit and plus or minus to zoom."></canvas>
+    <canvas id="globe" tabindex="0" aria-label="Interactive radio globe. Use arrow keys to orbit and plus or minus to zoom. At close zoom, use Up and Down to tune stations and Enter to play."></canvas>
 
     <header class="masthead">
       <a class="wordmark" href="/remote"><span class="orbit-mark" aria-hidden="true"></span><span>PIXEL<span class="brand-light">ROAMER</span><small>ORBITAL RADIO</small></span></a>
@@ -30,6 +30,7 @@
 
     <div class="readout" aria-label="Globe coordinates">
       <span id="coordinates">—</span><span class="readout-separator"></span><span id="utc">— UTC</span>
+      <span id="region-caption" hidden></span>
     </div>
 
     <div id="beacon-card" class="beacon-card panel" hidden>

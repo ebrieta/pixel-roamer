@@ -119,4 +119,29 @@ class RelayTests(unittest.TestCase):
             connection,response=request('/stream/not-a-station');self.assertEqual(response.status,404);response.read();connection.close()
         finally:server.shutdown();server.server_close();thread.join()
 
+    def test_hls_sequence_rollback_recovers(self):
+        """HLS live playlists that reset #EXT-X-MEDIA-SEQUENCE (e.g. 300 -> 0) must re-anchor."""
+        manifests = [
+            ('http://hls.test/live.m3u8', ['#EXTM3U', '#EXT-X-TARGETDURATION:1', '#EXT-X-MEDIA-SEQUENCE:300', 'a.ts', 'b.ts', 'c.ts']),
+            ('http://hls.test/live.m3u8', ['#EXTM3U', '#EXT-X-TARGETDURATION:1', '#EXT-X-MEDIA-SEQUENCE:0', 'r0.ts', 'r1.ts']),
+        ]
+        idx = [0]
+        def fake_manifest(_opener, _url):
+            cur = manifests[min(idx[0], len(manifests) - 1)]
+            idx[0] += 1
+            return cur
+        def fake_read(_opener, seg_url, _limit):
+            return seg_url, seg_url.rsplit('/', 1)[-1].encode()
+        stop = threading.Event()
+        got = []
+        with patch.object(catalog, '_hls_manifest', side_effect=fake_manifest), \
+             patch.object(catalog, '_read_hls', side_effect=fake_read), \
+             patch.object(stop, 'wait', side_effect=lambda _t: len(got) >= 5):
+            for chunk in catalog.hls_audio('http://hls.test/live.m3u8', stop):
+                got.append(chunk)
+                if len(got) >= 5:
+                    stop.set()
+        self.assertEqual(got, [b'a.ts', b'b.ts', b'c.ts', b'r0.ts', b'r1.ts'])
+
+
 if __name__=='__main__':unittest.main(verbosity=2)
